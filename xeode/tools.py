@@ -1,0 +1,392 @@
+"""The tools the model can call. Each returns a short string; errors are strings too."""
+from __future__ import annotations
+
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Protocol
+
+from . import patch as patches
+from . import sandbox
+from .config import Config, home, write_atomic
+from .journal import GIT, Journal, State, git_root
+from .output import clean, clip_line, estimate, preview
+from .session import Failures, Session
+
+SENSITIVE = ("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*", ".netrc", ".npmrc",
+             ".pypirc", "credentials", "credentials.json", ".git-credentials", "*.keychain*", ".env", ".env.*")
+NOT_SENSITIVE = (".env.example", ".env.sample", ".env.template", "*.pub")
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
+             "target", ".next", ".tox"}
+MAX_FILE = 5_000_000
+MAX_OUTPUT = 20_000_000
+MAX_MATCHES, MAX_PER_FILE, MAX_FILES = 60, 12, 150
+
+
+class ToolError(Exception):
+    pass
+
+
+class UI(Protocol):
+    def show_diff(self, diff: str) -> None: ...
+    def activity(self, text: str) -> None: ...
+    def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]: ...
+
+
+def is_sensitive(path: Path) -> bool:
+    name = path.name.lower()
+    match = lambda patterns: any(fnmatch.fnmatch(name, p) for p in patterns)
+    return match(SENSITIVE) and not match(NOT_SENSITIVE)
+
+
+class Toolbox:
+    def __init__(self, session: Session, config: Config, ui: UI, journal: Journal):
+        self.session, self.config, self.ui, self.journal = session, config, ui, journal
+        self.root = session.root
+        self.failures = Failures(self.root)
+        self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
+        self._checkpointed = 0
+
+    def forget(self) -> None:
+        """Call when earlier results leave the context."""
+        self.seen.clear()
+
+    def call(self, item: dict) -> str:
+        name = item["name"].rsplit(".", 1)[-1]
+        try:
+            if item["type"] == "custom_tool_call":
+                if name != "patch":
+                    raise ToolError(f"unknown tool {name}")
+                return self.patch(item.get("input") or "")
+            method = {"read": self.read, "search": self.search, "run": self.run,
+                      "note_failure": self.note_failure}.get(name)
+            if method is None:
+                raise ToolError(f"unknown tool {name}")
+            args = json.loads(item.get("arguments") or "{}")
+            if not isinstance(args, dict):
+                raise ToolError("arguments must be an object")
+            return method(**{k: v for k, v in args.items() if v is not None})
+        except (ToolError, patches.PatchError) as e:
+            return f"error: {e}"
+        except (TypeError, ValueError) as e:
+            return f"error: bad arguments: {e}"
+        except OSError as e:
+            return f"error: {e.strerror or e}"
+
+    # -- paths ------------------------------------------------------------
+
+    def _inside(self, path: Path) -> bool:
+        return path == self.root or self.root in path.parents
+
+    def _readable(self, name: str) -> Path:
+        if saved := self.session.resolve(name):
+            if not saved.exists():
+                raise ToolError(f"{name} doesn't exist")
+            return saved
+        path = Path(os.path.realpath(self.root / os.path.expanduser(name)))
+        if home().resolve() in path.parents:
+            raise ToolError("xeode's own files are off limits")
+        reason = None if self._inside(path) else "outside the project"
+        if is_sensitive(path):
+            reason = "a file that may hold secrets"
+        if reason and path.exists():
+            ok, why = self.ui.confirm(f"Read {path} ({reason})?", key=f"read:{path}", auto=False)
+            if not ok:
+                raise ToolError(f"the user declined reading {name}{why}")
+        return path
+
+    def _writable(self, name: str) -> Path:
+        path = self.root / name
+        real = Path(os.path.realpath(path.parent)) / path.name
+        if not self._inside(real) or real == self.root:
+            raise ToolError(f"{name} is outside the project")
+        if any(part.lower() == ".git" for part in real.relative_to(self.root).parts):
+            raise ToolError(f"{name}: git's own files can't be edited")
+        if real.is_symlink():
+            raise ToolError(f"{name} is a symlink; edit its target instead")
+        if real.is_dir():
+            raise ToolError(f"{name} is a directory")
+        return real
+
+    def _name(self, path: Path) -> str:
+        return str(path.relative_to(self.root)) if self._inside(path) else str(path)
+
+    @staticmethod
+    def _text(path: Path) -> str:
+        if path.stat().st_size > MAX_FILE:
+            raise ToolError("file is too large to read; use run with a filter")
+        data = path.read_bytes()
+        if b"\0" in data[:8000]:
+            raise ToolError("binary file")
+        return data.decode("utf-8", "replace")
+
+    # -- read -------------------------------------------------------------
+
+    def read(self, path: str, start: int = 1, end: int | None = None) -> str:
+        target = self._readable(path)
+        if target.is_dir():
+            return self.search(path=path)
+        if not target.exists():
+            raise ToolError(f"{path} doesn't exist")
+        text = self._text(target)
+        lines = text.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        total = len(lines)
+        start = max(1, start)
+        end = min(total, end or total)
+        self.ui.activity(f"read {path}:{start}-{end}")
+        if not total:
+            return f"{path} is empty"
+        if start > end:
+            raise ToolError(f"{path} has {total} lines")
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        known, ranges = self.seen.get(target, ("", []))
+        ranges = ranges if known == digest else []
+        if any(a <= start and end <= b for a, b in ranges):
+            return f"{path}:{start}-{end} is unchanged since you read it above"
+        shown, budget = [], self.config.read_tokens
+        for line in lines[start - 1:end]:
+            line = clip_line(line)
+            budget -= estimate(line)
+            if budget < 0 and shown:
+                break
+            shown.append(line)
+        last = start + len(shown) - 1
+        self.seen[target] = (digest, self._merge([*ranges, (start, last)]))
+        note = "" if last == end else f"\n[stopped at line {last} of {total}; read from {last + 1} for more]"
+        where = f"{path}:{start}-{last}" + (f" of {total}" if last < total or start > 1 else "")
+        return f"{where}\n" + "\n".join(shown) + note
+
+    @staticmethod
+    def _merge(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        merged: list[tuple[int, int]] = []
+        for a, b in sorted(ranges):
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+            else:
+                merged.append((a, b))
+        return merged
+
+    # -- search -----------------------------------------------------------
+
+    def _files(self, base: Path) -> list[Path]:
+        if base.is_file():
+            return [base]
+        if git_root(base):
+            out = subprocess.run([*GIT, "-C", str(base), "ls-files", "-z", "-co", "--exclude-standard"],
+                                 capture_output=True)
+            if out.returncode == 0:
+                names = out.stdout.decode("utf-8", "surrogateescape").split("\0")
+                return sorted({base / n for n in names if n and (base / n).is_file()})
+        found = []
+        for folder, dirs, names in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            found += [Path(folder) / n for n in sorted(names)]
+        return found
+
+    def search(self, pattern: str = "", path: str = ".", glob: str = "", context: int = 0) -> str:
+        base = self._readable(path)
+        if not base.exists():
+            raise ToolError(f"{path} doesn't exist")
+        self.ui.activity(f"search {pattern!r} in {path}" + (f" ({glob})" if glob else "") if pattern
+                         else f"list {path}" + (f" ({glob})" if glob else ""))
+        name = (lambda f: path) if base.is_file() else self._name
+        files = [f for f in self._files(base) if not glob or fnmatch.fnmatch(name(f), glob)
+                 or fnmatch.fnmatch(f.name, glob) or fnmatch.fnmatch(name(f), glob.replace("**/", ""))]
+        if not pattern:
+            if not files:
+                return "no files"
+            more = f"\n[{len(files) - MAX_FILES} more; narrow with path or glob]" if len(files) > MAX_FILES else ""
+            return "\n".join(name(f) for f in files[:MAX_FILES]) + more
+        try:
+            regex = re.compile(pattern)
+        except re.error as e:
+            raise ToolError(f"invalid regex: {e}")
+        out, matches, extra_files, budget = [], 0, 0, self.config.read_tokens
+        deadline = time.monotonic() + 20
+        for file in files:
+            if time.monotonic() > deadline:
+                out.append("[stopped after 20 seconds; narrow the search]")
+                break
+            if base != file and is_sensitive(file):
+                continue
+            try:
+                lines = self._text(file).split("\n")
+            except (ToolError, OSError):
+                continue
+            hits = [i for i, line in enumerate(lines) if regex.search(line)]
+            if not hits:
+                continue
+            if matches >= MAX_MATCHES or budget <= 0:
+                extra_files += 1
+                continue
+            keep = hits[:min(MAX_PER_FILE, MAX_MATCHES - matches)]
+            matches += len(keep)
+            context = max(0, min(int(context), 10))
+            wanted = sorted({j for i in keep for j in range(max(0, i - context), min(len(lines), i + context + 1))})
+            block = [name(file)] + [f"{j + 1}: {clip_line(lines[j], 200)}" for j in wanted]
+            if len(hits) > len(keep):
+                block.append(f"[{len(hits) - len(keep)} more in this file]")
+            budget -= estimate("\n".join(block))
+            out.append("\n".join(block))
+        if extra_files:
+            out.append(f"[matches in {extra_files} more files; narrow the search]")
+        return "\n".join(out) or "no matches"
+
+    # -- patch ------------------------------------------------------------
+
+    def _checkpoint(self) -> None:
+        """One git checkpoint per turn, before the first change."""
+        if self._checkpointed != self.journal.turn:
+            self.journal.checkpoint("start")
+            self._checkpointed = self.journal.turn
+
+    def patch(self, text: str) -> str:
+        plan: dict[Path, tuple[State, str | None]] = {}  # path -> (state before, new text or None to delete)
+        texts: dict[Path, str | None] = {}
+
+        def current(path: Path) -> str | None:
+            if path not in texts:
+                texts[path] = self._text(path) if path.exists() else None
+                plan[path] = (self.journal.state(path), texts[path])
+            return texts[path]
+
+        def put(path: Path, new: str | None) -> None:
+            texts[path] = new
+            plan[path] = (plan[path][0], new)
+
+        for change in patches.parse(text):
+            path = self._writable(change.path)
+            old = current(path)
+            if change.kind == "add":
+                if old is not None:
+                    raise ToolError(f"{change.path} already exists; use Update File")
+                put(path, change.content)
+                continue
+            if old is None:
+                raise ToolError(f"{change.path} doesn't exist")
+            if change.kind == "delete":
+                put(path, None)
+                continue
+            new = patches.apply_hunks(change.path, old, change.hunks)
+            if change.move_to:
+                target = self._writable(change.move_to)
+                if current(target) is not None:
+                    raise ToolError(f"{change.move_to} already exists")
+                put(target, new)
+                plan[target] = (State(mode=plan[path][0].mode), new)
+                put(path, None)
+            else:
+                put(path, new)
+
+        originals = {p: (self.journal.blobs / b.blob).read_bytes().decode("utf-8", "replace") if b.blob else ""
+                     for p, (b, _) in plan.items()}
+        diff, counts = [], []
+        for path, (_, new) in plan.items():
+            lines = list(difflib.unified_diff(
+                originals[path].splitlines(), (new or "").splitlines(), self._name(path),
+                self._name(path) if new is not None else "(deleted)", lineterm="", n=3))
+            diff += lines
+            added = sum(1 for line in lines[2:] if line.startswith("+"))
+            removed = sum(1 for line in lines[2:] if line.startswith("-"))
+            counts.append(f"{self._name(path)} +{added} -{removed}" + (" (deleted)" if new is None else ""))
+        self.ui.show_diff("\n".join(diff))
+        ok, why = self.ui.confirm(f"Apply this change to {len(plan)} file(s)?", key="edits", auto=True)
+        if not ok:
+            raise ToolError(f"the user declined this change{why}")
+        for path, (before, _) in plan.items():
+            if self.journal.state(path).blob != before.blob:
+                raise ToolError(f"{self._name(path)} changed while waiting for approval; read it again")
+        self._checkpoint()
+        for path, (before, new) in plan.items():
+            data = None if new is None else new.encode("utf-8", "surrogateescape")
+            after = State() if data is None else State(self.journal.put(data), before.mode)
+            # Journal first: undo can then handle a crash between the two steps.
+            self.journal.record(self._name(path), before if before.blob else State(), after)
+            if data is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(path, data, before.mode)
+        return "applied: " + ", ".join(counts)
+
+    # -- run --------------------------------------------------------------
+
+    def run(self, command: str, timeout: int = 0, network: bool = False) -> str:
+        if not command.strip():
+            raise ToolError("empty command")
+        timeout = max(1, min(int(timeout) or self.config.command_timeout, 1800))
+        question = f"Run{' WITH NETWORK ACCESS' if network else ''}: {command}"
+        if not self.journal.is_git:
+            question += "\n(not a git repo, so /undo can't reverse what commands change)"
+        ok, why = self.ui.confirm(question, key=f"run:{network}:{command}", auto=not network)
+        if not ok:
+            raise ToolError(f"the user declined this command{why}")
+        try:
+            args = sandbox.command(command, self.root, self.session.tmp, private=home(), network=bool(network),
+                                   writable=self.config.writable_paths)
+        except sandbox.SandboxUnavailable as e:
+            raise ToolError(str(e))
+        self._checkpoint()
+        before = self.journal.snapshot()
+        try:
+            text, status = self._execute(args, timeout)
+        finally:
+            self.journal.record_trees(before, self.journal.snapshot())
+        full = clean(text)
+        failed = status != "exit 0"
+        short, cut = preview(full, self.config.output_fail_tokens if failed else self.config.output_ok_tokens)
+        parts = [status] if failed or not short else []
+        if short:
+            parts.append(short)
+        if cut:
+            parts.append(f"[full output: {self.session.save_output(full)}, {full.count(chr(10)) + 1} lines]")
+        return "\n".join(parts)
+
+    def _execute(self, args: list[str], timeout: int) -> tuple[str, str]:
+        raw = self.session.dir / "running.txt"
+        status = ""
+        with open(raw, "wb") as sink:
+            process = subprocess.Popen(args, cwd=self.root, env=sandbox.environment(self.session.tmp),
+                                       stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            try:
+                deadline = time.monotonic() + timeout
+                while process.poll() is None:
+                    if time.monotonic() > deadline:
+                        status = f"timed out after {timeout}s and was stopped"
+                        break
+                    if raw.stat().st_size > MAX_OUTPUT:
+                        status = "stopped: too much output"
+                        break
+                    time.sleep(0.02)
+            finally:
+                # Also ends anything the command left running in the background.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                process.wait()
+        text = raw.read_bytes().decode("utf-8", "replace")
+        raw.unlink()
+        return text, status or f"exit {process.returncode}"
+
+    # -- memory -----------------------------------------------------------
+
+    def note_failure(self, note: str) -> str:
+        self.failures.add(note)
+        self.ui.activity(f"noted: {note}")
+        return "noted"
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.session.tmp, ignore_errors=True)
+        self.session.tmp.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -122,7 +122,8 @@ class Client:
         if "prompt_cache" in refused:
             def strip(value):
                 if isinstance(value, dict):
-                    return {k: strip(v) for k, v in value.items() if k != "prompt_cache_breakpoint"}
+                    return {k: strip(v) for k, v in value.items()
+                            if k not in ("prompt_cache_breakpoint", "prompt_cache_options")}
                 return [strip(v) for v in value] if isinstance(value, list) else value
             body = strip(body)
         return body

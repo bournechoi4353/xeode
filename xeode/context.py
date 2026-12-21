@@ -1,0 +1,109 @@
+"""What the model sees: a fixed prefix plus an append-only list of items."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from .output import estimate
+
+CALLS = {"function_call": "function_call_output", "custom_tool_call": "custom_tool_call_output"}
+DROPPED = "[removed by the user to save space]"
+
+
+def message(role: str, text: str) -> dict:
+    kind = "output_text" if role == "assistant" else "input_text"
+    return {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+
+def text_of(item: dict) -> str:
+    kind = item.get("type")
+    if kind == "message":
+        content = item.get("content") or ""
+        return content if isinstance(content, str) else "".join(p.get("text", "") for p in content)
+    if kind == "function_call":
+        return f"{item['name']} {item.get('arguments', '')}"
+    if kind == "custom_tool_call":
+        return f"{item['name']}\n{item.get('input', '')}"
+    if kind in CALLS.values():
+        return str(item.get("output", ""))
+    return ""
+
+
+@dataclass
+class Entry:
+    id: int
+    item: dict
+    tokens: int
+    pinned: bool = False
+
+    @property
+    def section(self) -> str:
+        kind = self.item.get("type")
+        if kind == "message":
+            return {"user": "your messages", "assistant": "replies"}.get(self.item["role"], "rules and project notes")
+        if kind in CALLS:
+            return "tool calls"
+        return "tool results" if kind in CALLS.values() else "reasoning"
+
+    @property
+    def label(self) -> str:
+        return " ".join(text_of(self.item).split())[:90] or self.item.get("type", "")
+
+
+class Context:
+    def __init__(self) -> None:
+        self.prefix: list[dict] = []
+        self.entries: list[Entry] = []
+        self._next = 1
+        self._measured: tuple[int, int] | None = None  # (tokens, number of entries counted)
+
+    def reset(self, prefix: list[dict], items: list[dict]) -> None:
+        self.prefix, self.entries, self._measured = prefix, [], None
+        self.add(items)
+
+    def add(self, items: list[dict], reasoning_tokens: int = 0) -> None:
+        for item in items:
+            tokens = reasoning_tokens if item.get("type") == "reasoning" else estimate(text_of(item)) + 4
+            if item.get("type") == "reasoning":
+                reasoning_tokens = 0  # the API gives one total per reply
+            self.entries.append(Entry(self._next, item, tokens))
+            self._next += 1
+
+    def measured(self, tokens: int) -> None:
+        """Record the real size, as reported by the API for everything up to now."""
+        self._measured = (tokens, len(self.entries))
+
+    def items(self) -> list[dict]:
+        return self.prefix + [e.item for e in self.entries]
+
+    def prefix_tokens(self) -> int:
+        return sum(estimate(text_of(i)) + 4 for i in self.prefix)
+
+    def tokens(self, tools: list[dict]) -> int:
+        if self._measured:
+            base, count = self._measured
+            return base + sum(e.tokens for e in self.entries[count:])
+        return self.prefix_tokens() + estimate(json.dumps(tools)) + sum(e.tokens for e in self.entries)
+
+    def find(self, entry_id: int) -> Entry | None:
+        return next((e for e in self.entries if e.id == entry_id), None)
+
+    def drop(self, entry: Entry) -> None:
+        """Blank an item's text but keep its place, so call/result pairs stay valid."""
+        item = dict(entry.item)
+        if item.get("type") in CALLS.values():
+            item["output"] = DROPPED
+        elif item.get("type") == "message" and item["role"] == "user":
+            item = message("user", DROPPED)
+        else:
+            raise ValueError("Only tool results and your messages can be dropped.")
+        entry.item, entry.tokens, entry.pinned = item, estimate(DROPPED), False
+        self._measured = None
+
+    def unanswered(self) -> list[dict]:
+        done = {e.item.get("call_id") for e in self.entries if e.item.get("type") in CALLS.values()}
+        return [e.item for e in self.entries if e.item.get("type") in CALLS and e.item["call_id"] not in done]
+
+
+def result(call: dict, output: str) -> dict:
+    return {"type": CALLS[call["type"]], "call_id": call["call_id"], "output": output}

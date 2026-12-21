@@ -1,0 +1,153 @@
+"""Sessions on disk. Every event is appended and synced as it happens, so a crash loses nothing."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from .config import home
+from .context import CALLS, Context, result, text_of
+
+INTERRUPTED = "Interrupted before a result was recorded. Check the current state before repeating this."
+
+
+def _append(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", errors="backslashreplace") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue  # the last write was cut short
+    return rows
+
+
+def project_dir(root: Path) -> Path:
+    name = re.sub(r"[^\w-]", "_", root.name) or "root"
+    path = home() / "projects" / f"{name}-{hashlib.sha256(str(root).encode()).hexdigest()[:8]}"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+class Failures:
+    """Approaches that didn't work, kept per project across sessions."""
+
+    def __init__(self, root: Path):
+        self.path = project_dir(root) / "failures.jsonl"
+
+    def add(self, note: str) -> None:
+        note = " ".join(note.split())[:400]
+        if note and note not in self.all():
+            _append(self.path, json.dumps({"date": time.strftime("%Y-%m-%d"), "note": note}) + "\n")
+
+    def all(self) -> list[str]:
+        return [row["note"] for row in _jsonl(self.path)]
+
+
+class Session:
+    def __init__(self, root: Path, session_id: str | None = None):
+        self.root = root
+        self.id = session_id or time.strftime("%Y%m%d-%H%M%S-") + os.urandom(2).hex()
+        self.dir = project_dir(root) / "sessions" / self.id
+        self.outputs, self.tmp = self.dir / "outputs", self.dir / "tmp"
+        for path in (self.outputs, self.tmp):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.events, self.transcript = self.dir / "events.jsonl", self.dir / "log.txt"
+        self.context = Context()
+        self.settings: dict = {}
+        self.last_reply = 0.0
+        self._load()
+
+    # -- loading ----------------------------------------------------------
+
+    def _load(self) -> None:
+        for event in _jsonl(self.events):
+            self._apply(event)
+        missing = [result(call, INTERRUPTED) for call in self.context.unanswered()]
+        if missing:
+            self.add(missing)
+
+    def _apply(self, event: dict) -> None:
+        kind, context = event["e"], self.context
+        if kind == "reset":
+            context.reset(event["prefix"], event["items"])
+        elif kind == "add":
+            context.add(event["items"], event.get("reasoning", 0))
+            if event.get("measured"):
+                context.measured(event["measured"])
+                self.last_reply = event["ts"]
+        elif kind == "set":
+            self.settings.update(event["values"])
+        elif entry := context.find(event["id"]):
+            if kind == "pin":
+                entry.pinned = event["on"]
+            elif kind == "drop":
+                context.drop(entry)
+
+    # -- changes ----------------------------------------------------------
+
+    def _write(self, event: dict) -> None:
+        event = {"ts": time.time()} | event
+        _append(self.events, json.dumps(event) + "\n")
+        self._apply(event)
+
+    def add(self, items: list[dict], **extra) -> None:
+        self._write({"e": "add", "items": items} | extra)
+        for item in items:
+            if text := text_of(item):
+                who = item.get("role") or ("call" if item["type"] in CALLS else "result")
+                _append(self.transcript, f"--- {who}\n{text}\n")
+
+    def reset(self, prefix: list[dict], items: list[dict]) -> None:
+        self._write({"e": "reset", "prefix": prefix, "items": items})
+
+    def set(self, **values) -> None:
+        self._write({"e": "set", "values": values})
+
+    def pin(self, entry_id: int, on: bool) -> None:
+        self._write({"e": "pin", "id": entry_id, "on": on})
+
+    def drop(self, entry_id: int) -> None:
+        self._write({"e": "drop", "id": entry_id})
+
+    # -- saved output -----------------------------------------------------
+
+    def save_output(self, text: str) -> str:
+        number = len(list(self.outputs.iterdir())) + 1
+        (self.outputs / str(number)).write_text(text, errors="backslashreplace")
+        return f"@out/{number}"
+
+    def resolve(self, path: str) -> Path | None:
+        """Map the short names used in context to real files."""
+        if path == "@log":
+            return self.transcript
+        match = re.fullmatch(r"@out/(\d+)", path)
+        return self.outputs / match[1] if match else None
+
+    # -- listing ----------------------------------------------------------
+
+    @staticmethod
+    def recent(root: Path, limit: int = 10) -> list[tuple[str, str]]:
+        """(id, first message) for saved sessions, newest first."""
+        found = []
+        base = project_dir(root) / "sessions"
+        for path in sorted(base.iterdir(), reverse=True) if base.exists() else []:
+            title = next((text_of(i) for e in _jsonl(path / "events.jsonl") if e["e"] == "add"
+                          for i in e["items"] if i.get("role") == "user"), None)
+            if title:
+                found.append((path.name, " ".join(title.split())[:70]))
+            if len(found) == limit:
+                break
+        return found

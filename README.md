@@ -21,8 +21,27 @@ Needs Python 3.12 or later and git.
     xeode --auto              don't ask before project edits and sandboxed commands
     xeode probe               check which token-saving options your account accepts
 
-Type `/help` inside for commands. `/context` shows what is using space, `/cost` shows
-tokens used, and `/undo` reverses the last turn's file changes.
+Type `/` inside for commands. The ones worth knowing first:
+
+| | |
+|---|---|
+| `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or an image |
+| `!command`, `!!command` | run it yourself; `!!` also shows the output to the model |
+| `/plan`, `/go` | look without changing files, then carry out the plan (Shift-Tab toggles) |
+| `/undo`, `/redo`, `/rewind` | reverse file changes, or go back to an earlier message |
+| `/btw question` | ask something without adding it to the conversation |
+| `/check pytest -q` | run after edits; only failures are sent to the model |
+| `/why`, `/cost`, `/context` | what used the tokens, totals, and what is in context |
+| `/map` | show a map of the code; `/map on` adds about 1,000 tokens to new sessions |
+| `/theme`, `/vim`, `/alerts` | colours, vim keys, and a bell or notification when work finishes |
+
+xeode asks before a message that would send over 20,000 uncached tokens
+(`warn_tokens` in the config).
+
+Your own commands are Markdown prompts in `.xeode/commands/NAME.md` (shared with the
+project) or `~/.xeode/commands/NAME.md`. `$ARGUMENTS` and `$1` to `$9` are filled in, and
+a `description:` header is shown in the menu. Custom themes go in
+`~/.xeode/themes/NAME.toml`, for example `accent = "1;35"`.
 
 With `-p`, anything needing approval is refused unless you add `--auto`.
 
@@ -37,6 +56,9 @@ request. Settings are in `~/.xeode/config.toml`.
   edits, but not changes made by commands.
 - In a git repo, checkpoints are kept as `refs/xeode/*`. They can include untracked files
   that aren't ignored, and are not pushed by a normal `git push`.
+- `!command` runs in your own shell: it isn't sandboxed, and `/undo` doesn't cover it.
+- `/rewind` can't go back past a summary. The full log is still kept.
+- Whether images work depends on the model. A refused image is removed from the session.
 - Session logs in `~/.xeode` contain your prompts and tool output, readable only by you.
 
 ## Develop

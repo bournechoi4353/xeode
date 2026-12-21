@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .config import home
-from .context import CALLS, Context, result, text_of
+from .context import CALLS, Context, result, text_of, typed
 
 INTERRUPTED = "Interrupted before a result was recorded. Check the current state before repeating this."
 
@@ -68,6 +68,7 @@ class Session:
         self.context = Context()
         self.settings: dict = {}
         self.last_reply = 0.0
+        self.turn = 0
         self._load()
 
     # -- loading ----------------------------------------------------------
@@ -84,17 +85,22 @@ class Session:
         if kind == "reset":
             context.reset(event["prefix"], event["items"])
         elif kind == "add":
-            context.add(event["items"], event.get("reasoning", 0))
+            context.add(event["items"], event.get("reasoning", 0), event.get("turn", 0))
+            self.turn = max(self.turn, event.get("turn", 0))
             if event.get("measured"):
                 context.measured(event["measured"])
                 self.last_reply = event["ts"]
         elif kind == "set":
+            if event["values"].get("model", self.settings.get("model")) != self.settings.get("model"):
+                context.cached = 0  # each model has its own cache
             self.settings.update(event["values"])
         elif entry := context.find(event["id"]):
             if kind == "pin":
                 entry.pinned = event["on"]
             elif kind == "drop":
                 context.drop(entry)
+            elif kind == "rewind":
+                context.rewind(entry)
 
     # -- changes ----------------------------------------------------------
 
@@ -122,6 +128,15 @@ class Session:
     def drop(self, entry_id: int) -> None:
         self._write({"e": "drop", "id": entry_id})
 
+    def rewind(self, entry_id: int) -> None:
+        self._write({"e": "rewind", "id": entry_id})
+
+    def saved(self, kind: str, tokens: int) -> None:
+        """Count tokens kept out of context (an estimate)."""
+        if tokens > 0:
+            totals = self.settings.get("saved", {})
+            self.set(saved=totals | {kind: totals.get(kind, 0) + tokens})
+
     # -- saved output -----------------------------------------------------
 
     def save_output(self, text: str) -> str:
@@ -145,7 +160,7 @@ class Session:
         base = project_dir(root) / "sessions"
         for path in sorted(base.iterdir(), reverse=True) if base.exists() else []:
             title = next((text_of(i) for e in _jsonl(path / "events.jsonl") if e["e"] == "add"
-                          for i in e["items"] if i.get("role") == "user"), None)
+                          for i in e["items"] if typed(i)), None)
             if title:
                 found.append((path.name, " ".join(title.split())[:70]))
             if len(found) == limit:

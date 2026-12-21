@@ -1,58 +1,175 @@
-"""Terminal output and approval questions."""
+"""Terminal output and approval questions.
+
+Everything is printed once into normal scrollback. The only line ever redrawn is the
+working indicator, so scrolling, selecting and searching keep working.
+"""
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import threading
+import time
+from contextlib import contextmanager
 
+from . import themes
+from .markdown import Markdown
 from .output import safe
 
 DIFF_LINES = 200
+FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def short(count: int) -> str:
+    """12345 -> 12.3k"""
+    if count < 1000:
+        return str(count)
+    return f"{count / 1000:.1f}k" if count < 999_950 else f"{count / 1_000_000:.1f}M"
 
 
 class Terminal:
     def __init__(self, *, auto: bool = False, interactive: bool | None = None, quiet: bool = False):
         self.auto, self.quiet = auto, quiet
         self.interactive = sys.stdin.isatty() if interactive is None else interactive
-        self.colour = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        plain = "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
+        self.colour = sys.stdout.isatty() and not plain
+        self.animated = self.colour and sys.stderr.isatty()
         self.allowed: set[str] = set()
         self._streaming = False
+        self.alerts, self.alert_after = "off", 15
+        self.waiting_since = time.monotonic()  # when the user last did something
+        self.use_theme("default")
+        self._lock = threading.RLock()
+        self._indicator = False  # the working line is on screen
 
-    def paint(self, code: str, text: str) -> str:
-        return f"\x1b[{code}m{text}\x1b[0m" if self.colour else text
+    def use_theme(self, name: str) -> None:
+        self.theme = themes.load(name)
+        self._markdown = Markdown(self.theme["strong"], self.theme["code"])
+
+    def paint(self, role: str, text: str) -> str:
+        code = self.theme.get(role)
+        return f"\x1b[{code}m{text}\x1b[0m" if self.colour and code else text
+
+    def alert(self, text: str) -> None:
+        """Get the user's attention, if they've been waiting long enough to have looked away."""
+        if not self.animated or self.alerts == "off" or time.monotonic() - self.waiting_since < self.alert_after:
+            return
+        sys.stderr.write("\a")
+        sys.stderr.flush()
+        if self.alerts == "desktop" and sys.platform == "darwin":
+            script = 'on run a\ndisplay notification (item 1 of a) with title "xeode"\nend run'
+            try:
+                subprocess.Popen(["/usr/bin/osascript", "-e", script, text], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+
+    # -- working indicator ------------------------------------------------
+
+    @contextmanager
+    def busy(self, label: str):
+        """Show that work is going on until the block ends."""
+        if not self.animated or self.quiet:
+            yield
+            return
+        stop, began = threading.Event(), time.monotonic()
+        label = " ".join(safe(label).split())
+
+        def spin():
+            frame = 0
+            while not stop.wait(0.1):
+                with self._lock:
+                    if self._streaming or stop.is_set():
+                        continue
+                    text = f"{FRAMES[frame % len(FRAMES)]} {label} {time.monotonic() - began:.0f}s, Ctrl-C stops"
+                    try:
+                        width = os.get_terminal_size(sys.stderr.fileno()).columns
+                    except OSError:
+                        width = 80
+                    if len(text) >= width:
+                        text = f"{text[0]} working {time.monotonic() - began:.0f}s"[:max(1, width - 1)]
+                    sys.stderr.write(f"\r\x1b[2m{text}\x1b[0m\x1b[K")
+                    sys.stderr.flush()
+                    self._indicator = True
+                    frame += 1
+
+        thread = threading.Thread(target=spin, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            with self._lock:
+                self._clear()
+
+    def _clear(self) -> None:
+        if self._indicator:
+            sys.stderr.write("\r\x1b[K")
+            sys.stderr.flush()
+            self._indicator = False
+
+    # -- output -----------------------------------------------------------
+
+    def _print(self, text: str, file=None) -> None:
+        with self._lock:
+            self.end_stream()
+            print(text, file=file or sys.stdout, flush=True)
 
     def stream(self, text: str) -> None:
-        self._streaming = True
-        sys.stdout.write(safe(text))
-        sys.stdout.flush()
+        """Print reply text as it arrives. An empty string means the message is finished."""
+        with self._lock:
+            if not text:
+                return self.end_stream()
+            self._clear()
+            self._streaming = True
+            sys.stdout.write(self._markdown.feed(safe(text)) if self.colour else safe(text))
+            sys.stdout.flush()
 
     def end_stream(self) -> None:
-        if self._streaming:
-            print()
-        self._streaming = False
+        with self._lock:
+            self._clear()
+            if self._streaming:
+                print(self._markdown.close() if self.colour else "", flush=True)
+            self._streaming = False
 
     def info(self, text: str) -> None:
-        self.end_stream()
-        print(safe(text))
+        self._print(safe(text))
 
     def activity(self, text: str) -> None:
         if not self.quiet:
-            self.end_stream()
-            print(self.paint("2", f"  {safe(text)[:200]}"), file=sys.stderr)
+            self._print(self.paint("dim", f"  {safe(text)[:200]}"), sys.stderr)
 
     def warn(self, text: str) -> None:
-        self.end_stream()
-        print(self.paint("33", safe(text)), file=sys.stderr)
+        self._print(self.paint("warn", safe(text)), sys.stderr)
 
     def show_diff(self, diff: str) -> None:
         if self.quiet:
             return
-        self.end_stream()
         lines = safe(diff).split("\n")
-        for line in lines[:DIFF_LINES] if self.auto else lines:
-            code = "1" if line.startswith(("+++", "---")) else {"+": "32", "-": "31", "@": "36"}.get(line[:1])
-            print(self.paint(code, line) if code else line)
-        if self.auto and len(lines) > DIFF_LINES:
-            print(f"[{len(lines) - DIFF_LINES} more lines]")
+        approved = self.auto or "edits" in self.allowed
+        shown = lines[:DIFF_LINES] if approved else lines
+        roles = {"+": "add", "-": "remove", "@": "hunk"}
+        painted = [self.paint("strong" if line.startswith(("+++ ", "--- ")) else roles.get(line[:1], ""), line)
+                   for line in shown]
+        if len(shown) < len(lines):
+            painted.append(f"[{len(lines) - len(shown)} more lines]")
+        self._print("\n".join(painted))
+
+    # -- questions --------------------------------------------------------
+
+    def ask(self, question: str) -> bool:
+        """A yes/no question about cost. Without anyone to ask, the work goes ahead."""
+        if not self.interactive or self.auto:
+            return True
+        self._print(self.paint("strong", safe(question)))
+        while True:
+            try:
+                answer = input("[y]es, [n]o: ").strip().lower()
+            except EOFError:
+                return False
+            if answer in ("y", "yes", "n", "no"):
+                return answer[0] == "y"
 
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]:
         """Ask before acting. Returns (allowed, note for the model)."""
@@ -62,14 +179,16 @@ class Terminal:
             return True, ""
         if not self.interactive:
             return False, " (nobody is available to approve it)"
-        self.end_stream()
-        print(self.paint("1", safe(question)))
+        self.alert("Waiting for your approval")
+        self._print(self.paint("strong", safe(question)))
         choices = "[y]es, [n]o" + (", [a]lways this session" if key else "") + ", or type what to do instead: "
         while True:
             try:
                 answer = input(choices).strip()
             except EOFError:
                 return False, ""
+            finally:
+                self.waiting_since = time.monotonic()
             if answer.lower() in ("y", "yes"):
                 return True, ""
             if key and answer.lower() in ("a", "always"):

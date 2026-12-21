@@ -68,6 +68,14 @@ TOOLS = [{
                   ["note"], note=_text),
     ]}]
 
+PLAN_ON = """\
+Plan mode is on: project files are read-only, for commands too. Look at what you need, then reply with a short \
+plan: files to change, approach, how it will be checked, and any questions. Don't write the full code."""
+PLAN_OFF = "Plan mode is off. You can change files again."
+CHECK_ON = "After you change files and finish, xeode runs `{}` and shows you failures only. Don't run it yourself."
+CHECK_OFF = "The automatic check is off. Run relevant checks yourself."
+SIDE_QUESTION = "Side question. Answer briefly from what you already know here; you can't use tools. "
+
 SUMMARY_REQUEST = """\
 Context is being cleared to save tokens. Write the notes needed to continue without it; anything you leave out \
 is only findable by searching @log. Use at most 500 words, no preamble, and these headings (skip empty ones):

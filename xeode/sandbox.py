@@ -30,9 +30,10 @@ def _real(path: str | Path) -> str:
     return os.path.realpath(os.path.expanduser(path))
 
 
-def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=()) -> str:
+def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=(),
+            readonly: bool = False) -> str:
     """Later rules win, so exceptions come last."""
-    writes = [f"(subpath {_quote(_real(p))})" for p in (root, tmp, *writable)]
+    writes = [f"(subpath {_quote(_real(p))})" for p in ((tmp,) if readonly else (root, tmp, *writable))]
     secrets = [f"(subpath {_quote(_real(Path.home() / p))})" for p in PRIVATE_DIRS]
     secrets += [f"(literal {_quote(_real(Path.home() / p))})" for p in PRIVATE_FILES]
     secrets.append(f"(subpath {_quote(_real(private))})")
@@ -61,10 +62,11 @@ def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=())
     ])
 
 
-def command(script: str, root: Path, tmp: Path, *, private: Path, network=False, writable=()) -> list[str]:
+def command(script: str, root: Path, tmp: Path, *, private: Path, network=False, writable=(),
+            readonly=False) -> list[str]:
     if sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"):
         raise SandboxUnavailable("Commands need the macOS sandbox, which isn't available here.")
-    rules = profile(root, tmp, private=private, network=network, writable=writable)
+    rules = profile(root, tmp, private=private, network=network, writable=writable, readonly=readonly)
     return ["/usr/bin/sandbox-exec", "-p", rules, "/bin/bash", "-c", script]
 
 

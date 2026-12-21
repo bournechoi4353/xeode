@@ -18,7 +18,7 @@ def error(status, code, param=None):
 def test_streamed_reply_and_usage():
     api, seen = FakeAPI(completed(message("hello"))), []
     reply = api.client().complete(BODY, seen.append)
-    assert reply.text == "hello" and seen == ["hello"]
+    assert reply.text == "hello" and seen == ["hello", ""]  # "" marks the end
     assert (reply.usage.input, reply.usage.cached, reply.usage.output, reply.usage.reasoning) == (100, 40, 10, 4)
     assert reply.usage.fresh == 70
     assert api.bodies[0]["store"] is False and api.bodies[0]["stream"] is True

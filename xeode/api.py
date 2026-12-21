@@ -143,6 +143,8 @@ class Client:
                         on_text(event["delta"])
                     elif kind == "response.output_item.done":
                         items[event["output_index"]] = event["item"]
+                        if event["item"].get("type") == "message":
+                            on_text("")  # the message is finished; tool calls may follow
                     elif kind == "response.completed":
                         final = event["response"]
                         ordered = [items[i] for i in sorted(items)] or final.get("output") or []

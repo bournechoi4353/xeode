@@ -12,7 +12,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import ContextManager, Protocol
 
 from . import patch as patches
 from . import sandbox
@@ -28,6 +28,7 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cach
              "target", ".next", ".tox"}
 MAX_FILE = 5_000_000
 MAX_OUTPUT = 20_000_000
+SAVED_CAP = 10_000  # credit at most this per result; nobody would send megabytes
 MAX_MATCHES, MAX_PER_FILE, MAX_FILES = 60, 12, 150
 
 
@@ -39,6 +40,7 @@ class UI(Protocol):
     def show_diff(self, diff: str) -> None: ...
     def activity(self, text: str) -> None: ...
     def warn(self, text: str) -> None: ...
+    def busy(self, label: str) -> ContextManager: ...
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]: ...
 
 
@@ -55,6 +57,10 @@ class Toolbox:
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
         self._checkpointed = 0
+
+    @property
+    def planning(self) -> bool:
+        return bool(self.session.settings.get("plan"))
 
     def forget(self) -> None:
         """Call when earlier results leave the context."""
@@ -160,6 +166,7 @@ class Toolbox:
         known, ranges = self.seen.get(target, ("", []))
         ranges = ranges if known == digest else []
         if any(a <= start and end <= b for a, b in ranges):
+            self.session.saved("not repeated", min(estimate("\n".join(lines[start - 1:end])), self.config.read_tokens))
             return f"{path}:{start}-{end} is unchanged since you read it above"
         shown, budget = [], self.config.read_tokens
         for line in lines[start - 1:end]:
@@ -186,7 +193,7 @@ class Toolbox:
 
     # -- search -----------------------------------------------------------
 
-    def _files(self, base: Path) -> list[Path]:
+    def files(self, base: Path) -> list[Path]:
         if base.is_file():
             return [base]
         if git_root(base):
@@ -208,7 +215,7 @@ class Toolbox:
         self.ui.activity(f"search {pattern!r} in {path}" + (f" ({glob})" if glob else "") if pattern
                          else f"list {path}" + (f" ({glob})" if glob else ""))
         name = (lambda f: path) if base.is_file() else self._name
-        files = [f for f in self._files(base) if not glob or fnmatch.fnmatch(name(f), glob)
+        files = [f for f in self.files(base) if not glob or fnmatch.fnmatch(name(f), glob)
                  or fnmatch.fnmatch(f.name, glob) or fnmatch.fnmatch(name(f), glob.replace("**/", ""))]
         if not pattern:
             if not files:
@@ -259,6 +266,8 @@ class Toolbox:
             self._checkpointed = self.journal.turn
 
     def patch(self, text: str) -> str:
+        if self.planning:
+            raise ToolError("plan mode is on, so files can't be changed; describe the change instead")
         plan: dict[Path, tuple[State, str | None]] = {}  # path -> (state before, new text or None to delete)
         texts: dict[Path, str | None] = {}
 
@@ -308,7 +317,7 @@ class Toolbox:
             removed = sum(1 for line in lines[2:] if line.startswith("-"))
             counts.append(f"{self._name(path)} +{added} -{removed}" + (" (deleted)" if new is None else ""))
         self.ui.show_diff("\n".join(diff))
-        ok, why = self.ui.confirm(f"Apply this change to {len(plan)} file(s)?", key="edits", auto=True)
+        ok, why = self.ui.confirm(f"Apply {', '.join(counts)}?", key="edits", auto=True)
         if not ok:
             raise ToolError(f"the user declined this change{why}")
         for path, (before, _) in plan.items():
@@ -334,28 +343,43 @@ class Toolbox:
             raise ToolError("empty command")
         timeout = max(1, min(int(timeout) or self.config.command_timeout, 1800))
         question = f"Run{' WITH NETWORK ACCESS' if network else ''}: {command}"
-        if not self.journal.is_git:
+        if self.planning:
+            question += "\n(plan mode: it can't change project files)"
+        elif not self.journal.is_git:
             question += "\n(not a git repo, so /undo can't reverse what commands change)"
-        ok, why = self.ui.confirm(question, key=f"run:{network}:{command}", auto=not network)
+        ok, why = self.ui.confirm(question, key=f"run:{network}:{self.planning}:{command}", auto=not network)
         if not ok:
             raise ToolError(f"the user declined this command{why}")
+        return self.trim(*self.execute(command, timeout, bool(network)))
+
+    def execute(self, command: str, timeout: int, network: bool = False) -> tuple[str, str]:
+        """Run in the sandbox and journal what changed. Returns (status, raw output)."""
         try:
-            args = sandbox.command(command, self.root, self.session.tmp, private=home(), network=bool(network),
-                                   writable=self.config.writable_paths)
+            args = sandbox.command(command, self.root, self.session.tmp, private=home(), network=network,
+                                   writable=self.config.writable_paths, readonly=self.planning)
         except sandbox.SandboxUnavailable as e:
             raise ToolError(str(e))
         self._checkpoint()
-        before = self.journal.snapshot()
+        before, began = self.journal.snapshot(), time.monotonic()
         try:
-            text, status = self._execute(args, timeout)
+            with self.ui.busy(f"Running {clip_line(command, 60)}"):
+                text, status = self._execute(args, timeout)
         finally:
             try:
                 self.journal.record_trees(before, self.journal.snapshot())
             except subprocess.SubprocessError:
                 self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")
-        full = clean(text)
-        failed = status != "exit 0"
+        self.ui.activity(f"{status}, {time.monotonic() - began:.1f}s")
+        if status != "exit 0":
+            for line in clean(text).split("\n")[-5:]:
+                self.ui.activity(f"  {line}")
+        return status, text
+
+    def trim(self, status: str, text: str) -> str:
+        """What the model sees of a command: a preview, with the full text saved to a file."""
+        full, failed = clean(text), status != "exit 0"
         short, cut = preview(full, self.config.output_fail_tokens if failed else self.config.output_ok_tokens)
+        self.session.saved("shortened", min(estimate(text), SAVED_CAP) - estimate(short))
         parts = [status] if failed or not short else []
         if short:
             parts.append(short)

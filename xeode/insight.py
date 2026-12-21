@@ -1,0 +1,60 @@
+"""Explain where tokens went, from the local usage log and the current context."""
+from __future__ import annotations
+
+from . import usage
+from .agent import Agent
+from .context import text_of
+from .output import estimate
+from .ui import short
+
+
+def saved(agent: Agent) -> int:
+    return sum(agent.session.settings.get("saved", {}).values())
+
+
+def saved_line(agent: Agent) -> str:
+    kinds = agent.session.settings.get("saved", {})
+    if not kinds:
+        return ""
+    parts = ", ".join(f"{short(n)} {name}" for name, n in kinds.items())
+    return f"kept out of context this session, estimated: {parts}"
+
+
+def why(agent: Agent) -> str:
+    """What the last turn used, what added the most, and what would cut it."""
+    turn = agent.session.turn
+    rows = usage.read(session=agent.session.id, turn=turn) if turn else []
+    if not rows:
+        return "Nothing to explain yet."
+    u = usage.total(rows)
+    lines = [f"Last turn: {short(u.fresh)} new tokens in {u.requests} request{'s' * (u.requests > 1)}",
+             f"  {short(u.input - u.cached):>7}  input not served from cache",
+             f"  {short(u.output - u.reasoning):>7}  replies, edits and tool calls",
+             f"  {short(u.reasoning):>7}  reasoning",
+             f"Plus {short(u.cached)} cached input, which costs far less: the history is re-read on every request."]
+
+    entries = agent.context.entries
+    start = next((i for i, e in enumerate(entries) if e.turn == turn), 0)
+    added = sorted((e for e in entries[start:] if e.item.get("type") != "reasoning" and e.tokens > 200),
+                   key=lambda e: -e.tokens)[:4]
+    if added:
+        lines += ["Largest additions still in context (estimates):",
+                  *(f"  {short(e.tokens):>7}  #{e.id} {e.section}: {e.label[:60]}" for e in added)]
+
+    tips = []
+    first = usage.total(rows[:1])
+    if first.input > 5_000 and first.cached < first.input / 2 and len(usage.read(session=agent.session.id)) > len(rows):
+        tips.append("The first request mostly missed the cache. That happens after about 30 idle minutes, a model "
+                    "change, or /context drop.")
+    if u.reasoning > u.fresh * 0.4 and u.reasoning > 2_000 and agent.session.settings["effort"] not in ("none", "minimal", "low"):
+        tips.append("Reasoning was a large share. /effort low suits simple changes.")
+    if any(r["kind"] == "compact" for r in rows):
+        tips.append("This includes summarizing older context, which makes later requests smaller.")
+    results = [e for e in added if e.section in ("tool results", "attached") and e.tokens > 3_000]
+    if results:
+        tips.append(f"If #{results[0].id} is no longer needed and the session will be long, /context drop {results[0].id}.")
+    if agent.context.entries and u.requests and u.cached / u.requests > agent.config.compact_at * 0.5:
+        tips.append("The history is large. /new for an unrelated task, or /compact to keep going with less.")
+    if len(agent.context.prefix) > 1 and estimate(text_of(agent.context.prefix[1])) > 2_000:
+        tips.append("Project notes (AGENTS.md, PLAN.md, code map) are over 2k tokens and go with every request.")
+    return "\n".join(lines + (["To use less:", *(f"  - {t}" for t in tips)] if tips else []))

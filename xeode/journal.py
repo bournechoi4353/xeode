@@ -142,27 +142,53 @@ class Journal:
             changed.append(relative)
         return changed
 
-    # -- undo -------------------------------------------------------------
+    # -- undo and redo ----------------------------------------------------
 
-    def undo(self) -> list[str]:
-        """Reverse the latest turn that changed files. All or nothing."""
-        entries = self._entries()
-        undone = {e["undo"] for e in entries if "undo" in e}
-        turns = [e["turn"] for e in entries if "path" in e and e["turn"] not in undone]
+    def _turns(self) -> tuple[list[int], list[int]]:
+        """Turns whose changes are in place, and undone turns that can still be redone."""
+        changed, undone, stale = set(), set(), set()
+        for entry in self._entries():
+            if "undo" in entry:
+                undone.add(entry["undo"])
+            elif "redo" in entry:
+                undone.discard(entry["redo"])
+            elif "path" in entry:
+                changed.add(entry["turn"])
+                stale |= undone  # new work replaces what was undone
+        return sorted(changed - undone), sorted(undone - stale)
+
+    def changes(self, turn: int) -> int:
+        return sum(1 for e in self._entries() if "path" in e and e["turn"] == turn)
+
+    def changed_since(self, turn: int) -> bool:
+        return any(t >= turn for t in self._turns()[0])
+
+    def undo(self, since: int | None = None) -> list[str]:
+        """Reverse the latest turn that changed files, or every turn from `since` on. All or nothing."""
+        live, _ = self._turns()
+        return self._shift(live[-1:] if since is None else [t for t in live if t >= since], "undo")
+
+    def redo(self) -> list[str]:
+        """Put back the earliest turn that was undone."""
+        return self._shift(self._turns()[1][:1], "redo")
+
+    def _shift(self, turns: list[int], kind: str) -> list[str]:
         if not turns:
             return []
-        turn = max(turns)
+        steps = [(e["path"], State(**e["before"]), State(**e["after"]))
+                 for e in self._entries() if "path" in e and e["turn"] in turns]
+        if kind == "undo":
+            steps = [(path, after, before) for path, before, after in reversed(steps)]
         planned: dict[str, State] = {}
         originals: dict[str, State] = {}
-        for entry in reversed([e for e in entries if e["turn"] == turn and "path" in e]):
-            path, before, after = entry["path"], State(**entry["before"]), State(**entry["after"])
+        for path, source, goal in steps:
             if path not in planned:
                 planned[path] = originals[path] = self.state(self.root / path)
-            planned[path] = self._reverse(path, planned[path], before, after)
-        self.checkpoint("before-undo")
-        for path, state in planned.items():
+            planned[path] = self._reverse(path, planned[path], goal, source)
+        self.checkpoint(f"before-{kind}")
+        for path in planned:
             if self.state(self.root / path) != originals[path]:
-                raise UndoConflict(f"{path} changed while undoing. Try again.")
+                raise UndoConflict(f"{path} changed in the meantime. Try again.")
         for path, state in planned.items():
             target = self.root / path
             if state.blob == ABSENT:
@@ -170,7 +196,8 @@ class Journal:
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(target, (self.blobs / state.blob).read_bytes(), state.mode)
-        self._append({"turn": turn, "undo": turn})
+        for turn in turns:
+            self._append({"turn": turn, kind: turn})
         return sorted(planned)
 
     def _reverse(self, path: str, current: State, before: State, after: State) -> State:
@@ -179,7 +206,7 @@ class Journal:
         if current.blob == before.blob:
             return current
         conflict = UndoConflict(f"{path} was edited after the agent changed it, and the edits overlap. "
-                                "Nothing was undone.")
+                                "Nothing was changed.")
         if ABSENT in (current.blob, before.blob, after.blob):
             raise conflict
         merged = subprocess.run(

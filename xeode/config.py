@@ -46,6 +46,14 @@ class Config:
     max_steps: int = 50  # model calls per user message
     budget: int = 0  # fresh tokens per session; 0 means no limit
     command_timeout: int = 120
+    check_retries: int = 2  # times a failing /check is sent back to be fixed
+    warn_tokens: int = 20_000  # ask before sending this many uncached tokens; 0 never asks
+    map_tokens: int = 0  # size of the code map in each session's start; 0 leaves it out
+    image_pixels: int = 1024  # images are shrunk to fit this square
+    theme: str = "default"
+    vim: bool = False
+    alerts: str = "bell"  # or "desktop" or "off"
+    alert_after: int = 15  # seconds of work before an alert is worth it
     writable_paths: list[str] = field(default_factory=list)  # extra, for commands
 
     @staticmethod

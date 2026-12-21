@@ -8,6 +8,8 @@ from .output import estimate
 
 CALLS = {"function_call": "function_call_output", "custom_tool_call": "custom_tool_call_output"}
 DROPPED = "[removed by the user to save space]"
+AUTO = "[added by xeode, not typed by the user]"  # starts user-role text such as attached files
+IMAGE_TOKENS = 1_300  # about the most a 1024px image costs; the API's count replaces it
 
 
 def message(role: str, text: str) -> dict:
@@ -29,17 +31,35 @@ def text_of(item: dict) -> str:
     return ""
 
 
+def has_image(item: dict) -> bool:
+    content = item.get("content")
+    return isinstance(content, list) and any(p.get("type") == "input_image" for p in content)
+
+
+def item_tokens(item: dict) -> int:
+    images = sum(p.get("type") == "input_image" for p in item["content"]) if has_image(item) else 0
+    return estimate(text_of(item)) + 4 + images * IMAGE_TOKENS
+
+
+def typed(item: dict) -> bool:
+    """Whether this is something the user typed, rather than text xeode added."""
+    return item.get("role") == "user" and not text_of(item).startswith(AUTO)
+
+
 @dataclass
 class Entry:
     id: int
     item: dict
     tokens: int
     pinned: bool = False
+    turn: int = 0  # set on the message that starts a turn
 
     @property
     def section(self) -> str:
         kind = self.item.get("type")
         if kind == "message":
+            if self.item["role"] == "user" and not typed(self.item):
+                return "attached"
             return {"user": "your messages", "assistant": "replies"}.get(self.item["role"], "rules and project notes")
         if kind in CALLS:
             return "tool calls"
@@ -47,7 +67,7 @@ class Entry:
 
     @property
     def label(self) -> str:
-        return " ".join(text_of(self.item).split())[:90] or self.item.get("type", "")
+        return " ".join(text_of(self.item).removeprefix(AUTO).split())[:90] or self.item.get("type", "")
 
 
 class Context:
@@ -55,23 +75,25 @@ class Context:
         self.prefix: list[dict] = []
         self.entries: list[Entry] = []
         self._next = 1
-        self._measured: tuple[int, int] | None = None  # (tokens, number of entries counted)
+        self._measured: list[tuple[int, int]] = []  # (tokens, number of entries counted), oldest first
+        self.cached = 0  # leading entries the API has probably cached; 0 also means the prefix isn't
 
     def reset(self, prefix: list[dict], items: list[dict]) -> None:
-        self.prefix, self.entries, self._measured = prefix, [], None
+        self.prefix, self.entries, self._measured, self.cached = prefix, [], [], 0
         self.add(items)
 
-    def add(self, items: list[dict], reasoning_tokens: int = 0) -> None:
+    def add(self, items: list[dict], reasoning_tokens: int = 0, turn: int = 0) -> None:
         for item in items:
-            tokens = reasoning_tokens if item.get("type") == "reasoning" else estimate(text_of(item)) + 4
+            tokens = reasoning_tokens if item.get("type") == "reasoning" else item_tokens(item)
             if item.get("type") == "reasoning":
                 reasoning_tokens = 0  # the API gives one total per reply
-            self.entries.append(Entry(self._next, item, tokens))
+            self.entries.append(Entry(self._next, item, tokens, turn=turn))
             self._next += 1
 
     def measured(self, tokens: int) -> None:
         """Record the real size, as reported by the API for everything up to now."""
-        self._measured = (tokens, len(self.entries))
+        self.cached = len(self.entries)
+        self._measured.append((tokens, self.cached))
 
     def items(self) -> list[dict]:
         return self.prefix + [e.item for e in self.entries]
@@ -81,7 +103,7 @@ class Context:
 
     def tokens(self, tools: list[dict]) -> int:
         if self._measured:
-            base, count = self._measured
+            base, count = self._measured[-1]
             return base + sum(e.tokens for e in self.entries[count:])
         return self.prefix_tokens() + estimate(json.dumps(tools)) + sum(e.tokens for e in self.entries)
 
@@ -98,7 +120,18 @@ class Context:
         else:
             raise ValueError("Only tool results and your messages can be dropped.")
         entry.item, entry.tokens, entry.pinned = item, estimate(DROPPED), False
-        self._measured = None
+        self._measured, self.cached = [], min(self.cached, self.entries.index(entry))
+
+    def rewind(self, entry: Entry) -> None:
+        """Forget this entry and everything after it. What stays is unchanged, so it stays cached."""
+        index = self.entries.index(entry)
+        del self.entries[index:]
+        self._measured = [m for m in self._measured if m[1] <= index]
+        self.cached = min(self.cached, index)
+
+    def uncached(self, tools: list[dict]) -> int:
+        """Tokens the next request will probably send at the full rate."""
+        return sum(e.tokens for e in self.entries[self.cached:]) if self.cached else self.tokens(tools)
 
     def unanswered(self) -> list[dict]:
         done = {e.item.get("call_id") for e in self.entries if e.item.get("type") in CALLS.values()}

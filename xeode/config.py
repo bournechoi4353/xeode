@@ -1,0 +1,94 @@
+"""Paths and settings. Nothing secret is stored here."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import tomllib
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+
+def home() -> Path:
+    path = Path(os.environ.get("XEODE_HOME") or Path.home() / ".xeode")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".xeode-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+@dataclass
+class Config:
+    model: str = ""  # chosen at first sign-in from the account's own list
+    effort: str = "medium"
+    verbosity: str = "low"
+    compact_at: int = 60_000  # tokens in context before summarizing
+    cold_compact_at: int = 20_000  # same, when resuming after the cache expired
+    read_tokens: int = 4_000  # most tokens one read may return
+    output_ok_tokens: int = 1_000  # preview size for commands that succeed
+    output_fail_tokens: int = 2_500  # preview size for commands that fail
+    agents_tokens: int = 4_000
+    plan_tokens: int = 1_500
+    failures_tokens: int = 500
+    max_steps: int = 50  # model calls per user message
+    budget: int = 0  # fresh tokens per session; 0 means no limit
+    command_timeout: int = 120
+    writable_paths: list[str] = field(default_factory=list)  # extra, for commands
+
+    @staticmethod
+    def path() -> Path:
+        return home() / "config.toml"
+
+    @classmethod
+    def load(cls) -> "Config":
+        try:
+            raw = tomllib.loads(cls.path().read_text())
+        except FileNotFoundError:
+            return cls()
+        except tomllib.TOMLDecodeError as e:
+            raise SystemExit(f"{cls.path()} is not valid TOML: {e}")
+        config = cls()
+        for f in fields(cls):
+            if f.name in raw:
+                value, default = raw[f.name], getattr(config, f.name)
+                if type(value) is not type(default):
+                    raise SystemExit(f"{cls.path()}: {f.name} should be {type(default).__name__}")
+                setattr(config, f.name, value)
+        return config
+
+    def save(self, key: str) -> None:
+        """Write one setting, leaving the rest of the file (and comments) alone."""
+        line = f"{key} = {json.dumps(getattr(self, key))}"
+        path = self.path()
+        text = path.read_text() if path.exists() else ""
+        pattern = re.compile(rf"^{re.escape(key)}\s*=.*$", re.M)
+        if pattern.search(text):
+            text = pattern.sub(lambda _: line, text, count=1)
+        else:
+            text = line + "\n" + text
+        write_atomic(path, text.encode())
+
+
+def load_state() -> dict:
+    """Small non-secret facts: the host ID and which options the API refused."""
+    try:
+        return json.loads((home() / "state.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(**changes) -> None:
+    write_atomic(home() / "state.json", json.dumps(load_state() | changes).encode())

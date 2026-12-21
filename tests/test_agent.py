@@ -317,3 +317,18 @@ def test_api_error_does_not_corrupt_session(root):
     with pytest.raises(ApiError):
         agent.turn("one")
     assert agent.turn("two") == "ok"
+
+
+def test_non_utf8_files_are_not_corrupted(root):
+    (root / "latin.txt").write_bytes(b"caf\xe9\nb\n")
+    agent, _ = make(root)
+    assert "isn't UTF-8" in agent.tools.call(patch("*** Update File: latin.txt\n-b\n+c"))
+    assert (root / "latin.txt").read_bytes() == b"caf\xe9\nb\n"
+
+
+def test_a_session_opens_in_one_window_only(root):
+    agent, _ = make(root)
+    first, second = (App(agent.client, agent.config, agent.ui, root) for _ in range(2))
+    first.open(agent.session.id)
+    with pytest.raises(ValueError, match="another window"):
+        second.open(agent.session.id)

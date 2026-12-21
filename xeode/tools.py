@@ -38,6 +38,7 @@ class ToolError(Exception):
 class UI(Protocol):
     def show_diff(self, diff: str) -> None: ...
     def activity(self, text: str) -> None: ...
+    def warn(self, text: str) -> None: ...
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]: ...
 
 
@@ -80,6 +81,8 @@ class Toolbox:
             return f"error: bad arguments: {e}"
         except OSError as e:
             return f"error: {e.strerror or e}"
+        except subprocess.SubprocessError:
+            return "error: git couldn't save a checkpoint, so nothing was changed"
 
     # -- paths ------------------------------------------------------------
 
@@ -120,13 +123,18 @@ class Toolbox:
         return str(path.relative_to(self.root)) if self._inside(path) else str(path)
 
     @staticmethod
-    def _text(path: Path) -> str:
+    def _text(path: Path, *, exact: bool = False) -> str:
         if path.stat().st_size > MAX_FILE:
             raise ToolError("file is too large to read; use run with a filter")
         data = path.read_bytes()
         if b"\0" in data[:8000]:
             raise ToolError("binary file")
-        return data.decode("utf-8", "replace")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            if exact:  # writing back a lossy copy would corrupt it
+                raise ToolError(f"{path.name} isn't UTF-8 text, so it can't be patched") from None
+            return data.decode("utf-8", "replace")
 
     # -- read -------------------------------------------------------------
 
@@ -256,7 +264,7 @@ class Toolbox:
 
         def current(path: Path) -> str | None:
             if path not in texts:
-                texts[path] = self._text(path) if path.exists() else None
+                texts[path] = self._text(path, exact=True) if path.exists() else None
                 plan[path] = (self.journal.state(path), texts[path])
             return texts[path]
 
@@ -341,7 +349,10 @@ class Toolbox:
         try:
             text, status = self._execute(args, timeout)
         finally:
-            self.journal.record_trees(before, self.journal.snapshot())
+            try:
+                self.journal.record_trees(before, self.journal.snapshot())
+            except subprocess.SubprocessError:
+                self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")
         full = clean(text)
         failed = status != "exit 0"
         short, cut = preview(full, self.config.output_fail_tokens if failed else self.config.output_ok_tokens)

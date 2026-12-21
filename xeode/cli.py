@@ -48,9 +48,20 @@ class App:
     def __init__(self, client: Client, config: Config, ui: Terminal, root: Path):
         self.client, self.config, self.ui, self.root = client, config, ui, root
         self.agent: Agent | None = None
+        self._lock = None
 
     def open(self, session_id: str | None = None) -> None:
-        self.agent = Agent(self.client, self.config, Session(self.root, session_id), self.ui)
+        session = Session(self.root, session_id)
+        lock = open(session.dir / "lock", "w")
+        try:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:  # Windows: added with the Windows milestone
+            pass
+        except BlockingIOError:
+            lock.close()
+            raise ValueError("That session is open in another window.") from None
+        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), lock
 
     def ask(self, text: str) -> bool:
         """Run one turn. Returns whether it finished."""
@@ -153,8 +164,9 @@ class App:
         self.ui.info("Undone: " + ", ".join(files))
 
     def do_new(self, _):
-        self.agent.tools.cleanup()
+        old = self.agent
         self.open()
+        old.tools.cleanup()
         self.ui.info("New session.")
 
     def do_resume(self, rest):
@@ -167,8 +179,9 @@ class App:
         target = ids[int(rest) - 1] if rest.isdigit() and 0 < int(rest) <= len(ids) else rest
         if target not in ids:
             raise ValueError("No such session. /resume lists them.")
-        self.agent.tools.cleanup()
+        old = self.agent
         self.open(target)
+        old.tools.cleanup()
         self.ui.info(f"Resumed {target}, about {self.agent.context.tokens(TOOLS):,} tokens of context.")
 
     def do_model(self, rest):
@@ -333,6 +346,10 @@ def main(argv: list[str] | None = None) -> int:
         app = App(client, config, ui, root)
         recent = Session.recent(root, 1) if args.last else []
         app.open(recent[0][0] if recent else None)
+        if recent and args.model:
+            app.agent.set_model(args.model)
+        if recent and args.effort:
+            app.agent.set_effort(args.effort)
         if args.print:
             done = app.ask(args.print)
             app.agent.tools.cleanup()
@@ -341,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         ui.info(f"xeode {__version__} in {root}\nUsing ChatGPT plan. /help lists commands.")
         app.loop()
         return 0
-    except (AuthError, ApiError) as e:
+    except (AuthError, ApiError, ValueError) as e:
         ui.warn(str(e))
         return 1
     except KeyboardInterrupt:

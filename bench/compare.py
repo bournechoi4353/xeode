@@ -1,0 +1,177 @@
+"""Run the same small tasks with xeode and with Codex, and compare reported tokens.
+
+    python bench/compare.py codex --codex PATH --model NAME [--runs 2]
+    python bench/compare.py xeode --model NAME [--runs 2]
+    python bench/compare.py report
+
+Uses your real plan allowance. Codex runs as its own program with its own sign-in;
+this script never reads its credentials. Codex's personal config is ignored so
+plugins and MCP servers don't inflate its numbers. Each result is checked by code
+the agents don't see.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RESULTS = Path(__file__).with_name("results.jsonl")
+
+REDIRECT_CHECK = """
+import httpx
+def handler(r):
+    if r.url.host == "a.example": return httpx.Response(302, headers={"location": "https://b.example/"})
+    return httpx.Response(200, json=dict(r.headers))
+c = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+assert "authorization" not in c.get("https://a.example/", headers={"Authorization": "x"}).json()
+"""
+FEATURE_CHECK = """
+import httpx
+R = httpx.Response
+assert R(429, headers={"Retry-After": "7"}).retry_after == 7 and R(429).retry_after is None
+assert R(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}).retry_after is None
+"""
+NOISY_TESTS = """
+import pytest
+from httpx._utils import is_ipv4_hostname
+
+@pytest.mark.parametrize("n", range(1500))
+def test_addresses(n):
+    print("checking", n)
+    assert is_ipv4_hostname(f"10.0.{n // 256}.{n % 256}")
+
+def test_cidr():
+    assert is_ipv4_hostname("10.0.0.0/8")
+"""
+
+TASKS = {
+    "bugfix": {
+        "edit": ("httpx/_client.py", "if not _is_https_redirect(request.url, url):",
+                 "if _is_https_redirect(request.url, url):"),
+        "prompt": "When a request is redirected to a different host, the Authorization header is still sent. "
+                  "Find the cause and fix it, and add a regression test in tests/.",
+        "check": REDIRECT_CHECK},
+    "feature": {
+        "prompt": "Add a `retry_after` property to httpx.Response: the Retry-After header as an int number of "
+                  "seconds, or None if it is missing or isn't a whole number. Add a short test in tests/.",
+        "check": FEATURE_CHECK},
+    "noisy-tests": {
+        "edit": ("httpx/_utils.py", 'IPv4Address(hostname.split("/")[0])', "IPv4Address(hostname)"),
+        "files": {"tests/test_utils.py": NOISY_TESTS},
+        "prompt": "Run `python -m pytest -v` and fix the failing test by correcting the library, not the test.",
+        "check": "from httpx._utils import is_ipv4_hostname as f\nassert f('10.0.0.0/8') and not f('x.example')"},
+}
+
+
+def prepare(task: dict, folder: Path) -> None:
+    import httpx
+    shutil.copytree(Path(httpx.__file__).parent, folder / "httpx", ignore=shutil.ignore_patterns("__pycache__"))
+    (folder / "tests").mkdir()
+    (folder / "conftest.py").write_text("")
+    (folder / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    for name, text in task.get("files", {}).items():
+        (folder / name).write_text(text)
+    if "edit" in task:
+        name, old, new = task["edit"]
+        source = (folder / name).read_text()
+        assert source.count(old) == 1, f"benchmark edit no longer applies to {name}"
+        (folder / name).write_text(source.replace(old, new))
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "start"]):
+        subprocess.run(["git", *args], cwd=folder, check=True)
+
+
+def run_codex(args, prompt: str, folder: Path, env: dict) -> dict:
+    out = subprocess.run(
+        [args.codex, "exec", "--json", "--ephemeral", "--ignore-user-config", "-s", "workspace-write",
+         "-m", args.model, "-c", f'model_reasoning_effort="{args.effort}"', "-C", str(folder), prompt],
+        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=900)
+    total, steps = defaultdict(int), 0
+    for line in out.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        steps += event.get("type") == "item.completed"
+        for key, value in (event.get("usage") or {}).items():
+            total[key] += value if isinstance(value, int) else 0
+        if event.get("type") in ("error", "turn.failed"):
+            print("  codex:", json.dumps(event)[:300])
+    return {"input": total["input_tokens"], "cached": total["cached_input_tokens"], "output": total["output_tokens"],
+            "reasoning": total["reasoning_output_tokens"], "raw": dict(total), "steps": steps}
+
+
+def run_xeode(args, prompt: str, folder: Path, env: dict) -> dict:
+    sys.path.insert(0, str(REPO))
+    from xeode import usage
+    out = subprocess.run([sys.executable, "-m", "xeode", "--auto", "--model", args.model, "--effort", args.effort,
+                          "-p", prompt], cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                         env=env | {"PYTHONPATH": str(REPO)}, timeout=900)
+    if out.returncode:
+        print("  xeode:", out.stderr[-300:])
+    u = usage.total(usage.read(project=str(folder)))
+    return {"input": u.input, "cached": u.cached, "output": u.output, "reasoning": u.reasoning,
+            "cache_write": u.cache_write, "steps": u.requests}
+
+
+def report() -> None:
+    groups = defaultdict(list)
+    for line in RESULTS.read_text().splitlines():
+        row = json.loads(line)
+        groups[row["task"], row["tool"], row["model"], row["effort"]].append(row)
+    print("Averages. 'new' is uncached input plus output.")
+    print(f"{'task':<13}{'tool':<7}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
+    for (task, tool, model, effort), rows in sorted(groups.items()):
+        mean = lambda k: sum(r[k] for r in rows) / len(rows)
+        new = mean("input") - mean("cached") + mean("output")
+        print(f"{task:<13}{tool:<7}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
+              f"{mean('input'):>9,.0f}{mean('cached'):>9,.0f}{mean('output'):>8,.0f}{new:>9,.0f}{mean('seconds'):>6.0f}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tool", choices=["codex", "xeode", "report"])
+    parser.add_argument("--codex", default="codex", help="path to the Codex program")
+    parser.add_argument("--model")
+    parser.add_argument("--effort", default="medium")
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--task", choices=TASKS, action="append")
+    args = parser.parse_args()
+    if args.tool == "report":
+        return report()
+    if not args.model:
+        parser.error("--model is required, so both tools use the same one")
+    runner = {"codex": run_codex, "xeode": run_xeode}[args.tool]
+    env = os.environ | {"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+    lock = threading.Lock()
+
+    def run_task(name: str) -> None:
+        for _ in range(args.runs):  # one after another, so repeats don't compete
+            with tempfile.TemporaryDirectory(prefix="xeode-bench-") as tmp:
+                folder = Path(tmp).resolve() / "project"
+                folder.mkdir()
+                prepare(TASKS[name], folder)
+                start = time.time()
+                row = runner(args, TASKS[name]["prompt"], folder, env)
+                seconds = round(time.time() - start, 1)
+                check = subprocess.run([sys.executable, "-c", TASKS[name]["check"]], cwd=folder, capture_output=True)
+            row |= {"task": name, "tool": args.tool, "model": args.model, "effort": args.effort,
+                    "seconds": seconds, "passed": check.returncode == 0}
+            with lock, open(RESULTS, "a") as f:
+                f.write(json.dumps(row) + "\n")
+                print(json.dumps(row), flush=True)
+
+    # Different tasks are independent, so they run side by side.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(run_task, args.task or TASKS))
+
+
+if __name__ == "__main__":
+    main()

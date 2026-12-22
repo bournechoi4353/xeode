@@ -58,6 +58,7 @@ class Toolbox:
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
         self._checkpointed = 0
+        self.closing = ""  # what the model wrote for the user in advance, once its check has passed
 
     @property
     def planning(self) -> bool:
@@ -73,7 +74,7 @@ class Toolbox:
             if item["type"] == "custom_tool_call":
                 if name != "patch":
                     raise ToolError(f"unknown tool {name}")
-                return self.patch(item.get("input") or "")
+                return self._patch_and_check(item.get("input") or "")
             method = {"read": self.read, "search": self.search, "run": self.run,
                       "note_failure": self.note_failure}.get(name)
             if method is None:
@@ -266,6 +267,35 @@ class Toolbox:
             self.journal.checkpoint("start")
             self._checkpointed = self.journal.turn
 
+    def _patch_and_check(self, text: str) -> str:
+        """Apply a patch, then run the check it ends with. If that passes, its closing message can end the turn."""
+        self.closing = ""
+        text, command, message = patches.split_ending(text)
+        done = self.patch(text)
+        if not command:
+            return done
+        try:
+            status, output = self._run(command)
+        except ToolError as e:
+            return f"{done}\n$ {command}\nerror: {e}"
+        passed = status == "exit 0"
+        if passed and message:
+            last = clip_line(clean(output).split("\n")[-1], 120)
+            self.closing = f"{message}\n\nChecked: `{command}` passed" + (f" ({last})" if last else "")
+        return f"{done}\n$ {command}\n" + ("exit 0\n" if passed else "") + self.trim(status, output)
+
+    def _source(self, name: str) -> str:
+        path = self._readable(name)
+        if not path.is_file():
+            raise ToolError(f"{name} doesn't exist")
+        return self._text(path)
+
+    def _matching(self, glob: str, new: list[Path]) -> list[Path]:
+        """Files a Replace In section covers: the project's own text files, never secrets or links. `new` ones aren't on disk yet."""
+        fits = lambda name: any(fnmatch.fnmatch(name, g) or fnmatch.fnmatch(name, g.replace("**/", ""))
+                                for g in glob.replace(" ", "").split(","))
+        return [f for f in [*self.files(self.root), *new] if fits(self._name(f)) and not is_sensitive(f) and not f.is_symlink()]
+
     def patch(self, text: str) -> str:
         if self.planning:
             raise ToolError("plan mode is on, so files can't be changed; describe the change instead")
@@ -282,7 +312,24 @@ class Toolbox:
             texts[path] = new
             plan[path] = (plan[path][0], new)
 
-        for change in patches.parse(text):
+        for change in patches.parse(patches.expand(text, self._source)):
+            if change.kind == "replace":
+                found = False
+                for path in self._matching(change.path, [p for p in texts if not p.exists()]):
+                    if path in texts and texts[path] is None:  # deleted or moved by this patch
+                        continue
+                    try:
+                        old = texts[path] if path in texts else self._text(path, exact=True)
+                    except ToolError:  # not text
+                        continue
+                    new = patches.replace(old or "", change.hunks)
+                    if new != (old or ""):
+                        found = True
+                        current(self._writable(self._name(path)))
+                        put(path, new)
+                if not found:
+                    raise ToolError(f"Replace In {change.path}: nothing matches")
+                continue
             path = self._writable(change.path)
             old = current(path)
             if change.kind == "add":
@@ -317,8 +364,9 @@ class Toolbox:
             added = sum(1 for line in lines[2:] if line.startswith("+"))
             removed = sum(1 for line in lines[2:] if line.startswith("-"))
             counts.append(f"{self._name(path)} +{added} -{removed}" + (" (deleted)" if new is None else ""))
+        summary = ", ".join(counts[:30]) + (f" and {len(counts) - 30} more files" if len(counts) > 30 else "")
         self.ui.show_diff("\n".join(diff))
-        ok, why = self.ui.confirm(f"Apply {', '.join(counts)}?", key="edits", auto=True)
+        ok, why = self.ui.confirm(f"Apply {summary}?", key="edits", auto=True)
         if not ok:
             raise ToolError(f"the user declined this change{why}")
         for path, (before, _) in plan.items():
@@ -335,11 +383,14 @@ class Toolbox:
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(path, data, before.mode)
-        return "applied: " + ", ".join(counts)
+        return "applied: " + summary
 
     # -- run --------------------------------------------------------------
 
     def run(self, command: str, timeout: int = 0, network: bool = False) -> str:
+        return self.trim(*self._run(command, timeout, network))
+
+    def _run(self, command: str, timeout: int = 0, network: bool = False) -> tuple[str, str]:
         if not command.strip():
             raise ToolError("empty command")
         timeout = max(1, min(int(timeout) or self.config.command_timeout, 1800))
@@ -351,7 +402,7 @@ class Toolbox:
         ok, why = self.ui.confirm(question, key=f"run:{network}:{self.planning}:{command}", auto=not network)
         if not ok:
             raise ToolError(f"the user declined this command{why}")
-        return self.trim(*self.execute(command, timeout, bool(network)))
+        return self.execute(command, timeout, bool(network))
 
     def execute(self, command: str, timeout: int, network: bool = False) -> tuple[str, str]:
         """Run in the sandbox and journal what changed. Returns (status, raw output)."""

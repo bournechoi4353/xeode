@@ -29,6 +29,8 @@ def short(count: int) -> str:
 
 
 class Terminal:
+    fullscreen = False
+
     def __init__(self, *, auto: bool = False, interactive: bool | None = None, quiet: bool = False):
         self.auto, self.quiet = auto, quiet
         self.interactive = sys.stdin.isatty() if interactive is None else interactive
@@ -155,6 +157,26 @@ class Terminal:
     def activity(self, text: str) -> None:
         if not self.quiet:
             self._print(self.paint("dim", f"  {safe(text)[:200]}"), sys.stderr)
+
+    def summary(self, text: str) -> None:
+        """What a turn used, shown after it."""
+        self.activity(text)
+
+    def output(self, text: str) -> None:
+        """Part of the output of a command the user ran."""
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def samples(self) -> None:
+        """Show the current colours."""
+        print(" ".join(self.paint(role, role) for role in self.theme))
+
+    def opened(self, agent) -> None:
+        """A different conversation is now open."""
+
+    def pick(self, title: str, options: list[tuple[str, str]], current: str = "") -> str | None:
+        """Let the user choose from (value, description) pairs. None means this display can't."""
+        return None
 
     def warn(self, text: str) -> None:
         self._print(self.paint("warn", safe(text)), sys.stderr)

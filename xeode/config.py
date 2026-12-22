@@ -36,7 +36,8 @@ class Config:
     effort: str = "medium"
     verbosity: str = "low"
     compact_at: int = 60_000  # tokens in context before summarizing
-    cold_compact_at: int = 20_000  # same, when resuming after the cache expired
+    cold_saves: int = 4_000  # after a break, shorten the history if that sends at least this much less
+    record_tokens: int = 4_000  # most tokens of the shortened history
     read_tokens: int = 4_000  # most tokens one read may return
     output_ok_tokens: int = 1_000  # preview size for commands that succeed
     output_fail_tokens: int = 2_500  # preview size for commands that fail

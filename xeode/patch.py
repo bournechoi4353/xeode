@@ -9,10 +9,18 @@
 *** Add File: path
 +content
 *** Delete File: path
+*** Replace In: glob         (then pairs of lines: -regex, +replacement)
+*** Run: command             (last: checks the change in the same step)
+*** Done: message            (last: what to tell the user if that check passes)
 *** End Patch
+
+"+@copy path a-b" stands for those lines of a file, and "-@cut a-b" for removing them, so moving code doesn't
+mean writing it out. Line numbers are those from before the patch.
 """
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -23,18 +31,78 @@ class PatchError(Exception):
 @dataclass
 class Hunk:
     anchor: str = ""
-    old: list[str] = field(default_factory=list)
-    new: list[str] = field(default_factory=list)
+    body: list[tuple[str, str]] = field(default_factory=list)  # (mark, text), where the mark is " ", "-" or "+"
     at_end: bool = False
+    line: int = 0  # where the old lines were before the patch, when that's known
+
+    @property
+    def changes(self) -> bool:
+        return any(mark != " " for mark, _ in self.body)
+
+    @property
+    def old(self) -> list[str]:
+        return [text for mark, text in self.body if mark != "+"]
+
+    @property
+    def new(self) -> list[str]:
+        return [text for mark, text in self.body if mark != "-"]
 
 
 @dataclass
 class FileChange:
-    kind: str  # add, update or delete
+    kind: str  # add, update, delete or replace
     path: str
     move_to: str = ""
     hunks: list[Hunk] = field(default_factory=list)
     content: str = ""
+
+
+def split_ending(text: str) -> tuple[str, str, str]:
+    """Take the closing "Run" and "Done" off a patch. Returns the patch, the command and the message."""
+    lines = [line for line in text.strip("\n").split("\n") if line.strip() != "*** End Patch"]
+    found = {}
+    for mark in ("*** Done:", "*** Run:"):
+        last = max((i for i, line in enumerate(lines) if line.startswith("*** ")), default=0)
+        if lines[last].startswith(mark):
+            found[mark] = "\n".join(lines[last:]).removeprefix(mark).strip()
+            del lines[last:]
+    if not found:
+        return text, "", ""
+    return "\n".join([*lines, "*** End Patch"]), found.get("*** Run:", ""), found.get("*** Done:", "")
+
+
+def expand(text: str, read: Callable[[str], str]) -> str:
+    """Put in the lines that "+@copy path a-b" and "-@cut a-b" stand for."""
+    out, path = [], ""
+    held: list[str] = []  # the old lines of this change so far
+    begin = 0  # the line number of the first one, once a cut tells
+    for line in text.split("\n"):
+        if header := re.match(r"\*\*\* Update File: (.+)", line):
+            path = header[1].strip()
+        moved = re.fullmatch(r"\+\s*@copy (?P<path>.+) (?P<a>\d+)-(?P<b>\d+)\s*|-\s*@cut (?P<c>\d+)-(?P<d>\d+)\s*", line)
+        if line.startswith(("***", "@@")):
+            held, begin = [], 0
+        elif moved:
+            source, first, last = moved["path"] or path, int(moved["a"] or moved["c"]), int(moved["b"] or moved["d"])
+            lines = read(source).removesuffix("\n").split("\n")
+            if not 1 <= first <= last <= len(lines):
+                raise PatchError(f"{line[1:].strip()}: {source} has {len(lines)} lines")
+            if moved["c"]:
+                begin = begin or max(first - len(held), 0)
+                if begin + len(held) != first or held != [x.rstrip() for x in lines[begin - 1:first - 1]]:
+                    out.append("@@")  # not right below the lines before it, so it's a change of its own
+                    held, begin = [], first
+                out.append(f"*** At: {first}")  # so it's found by number, not by what it says
+                held += [x.rstrip() for x in lines[first - 1:last]]
+            out += [line[0] + x for x in lines[first - 1:last]]
+            continue
+        elif not line.startswith("+"):
+            if begin and [line[1:].rstrip()] != [x.rstrip() for x in read(path).split("\n")[begin - 1 + len(held):][:1]]:
+                out.append("@@")
+                held, begin = [], 0
+            held.append(line[1:].rstrip())
+        out.append(line)
+    return "\n".join(out)
 
 
 def parse(text: str) -> list[FileChange]:
@@ -46,7 +114,9 @@ def parse(text: str) -> list[FileChange]:
     for line in lines[1:-1]:
         change = changes[-1] if changes else None
         header = next((k for k in ("Add", "Update", "Delete") if line.startswith(f"*** {k} File: ")), None)
-        if header:
+        if line.startswith("*** Replace In: "):
+            changes.append(FileChange("replace", line.split(": ", 1)[1].strip()))
+        elif header:
             changes.append(FileChange(header.lower(), line.split(": ", 1)[1].strip()))
             added = []
         elif change is None:
@@ -56,6 +126,13 @@ def parse(text: str) -> list[FileChange]:
                 raise PatchError(f"{change.path}: every line of a new file must start with '+'")
             added.append(line[1:])
             change.content = "\n".join(added) + "\n"
+        elif change.kind == "replace":
+            if line.startswith("-"):
+                change.hunks.append(Hunk(anchor=line[1:]))
+            elif line.startswith("+") and change.hunks:
+                change.hunks[-1].body.append(("+", line[1:]))
+            elif line.strip():
+                raise PatchError(f"Replace In {change.path}: give pairs of lines, -regex and then +replacement")
         elif change.kind == "delete":
             if line.strip():
                 raise PatchError(f"{change.path}: a deleted file has no content")
@@ -69,19 +146,30 @@ def parse(text: str) -> list[FileChange]:
         else:
             if not change.hunks:
                 change.hunks.append(Hunk())
-            hunk, mark, rest = change.hunks[-1], line[:1], line[1:]
-            if mark not in ("", " ", "-", "+"):
+            if at := re.fullmatch(r"\*\*\* At: (\d+)", line):
+                change.hunks[-1].line = change.hunks[-1].line or int(at[1]) - len(change.hunks[-1].old)
+                continue
+            if line[:1] not in ("", " ", "-", "+"):
                 raise PatchError(f"{change.path}: lines must start with ' ', '-' or '+', got: {line[:80]}")
-            if mark != "+":
-                hunk.old.append(rest)
-            if mark != "-":
-                hunk.new.append(rest)
+            change.hunks[-1].body.append((line[:1] or " ", line[1:]))
     if not changes:
         raise PatchError("The patch changes no files")
     for c in changes:
-        if c.kind == "update" and not c.move_to and not any(h.old or h.new for h in c.hunks):
+        if c.kind == "update" and not c.move_to and not any(h.changes for h in c.hunks):
             raise PatchError(f"{c.path}: no changes given")
+        if c.kind == "replace" and not (c.hunks and all(h.anchor and h.new for h in c.hunks)):
+            raise PatchError(f"Replace In {c.path}: give pairs of lines, -regex and then +replacement")
     return changes
+
+
+def replace(text: str, rules: list[Hunk]) -> str:
+    """Apply each rule of a Replace In section to a file's text."""
+    for rule in rules:
+        try:
+            text = re.sub(rule.anchor, "\n".join(rule.new), text, flags=re.M)
+        except (re.error, IndexError) as e:
+            raise PatchError(f"Replace In: {rule.anchor[:80]}: {e}")
+    return text
 
 
 def _find(lines: list[str], want: list[str], start: int, at_end: bool) -> list[int]:
@@ -96,15 +184,47 @@ def _find(lines: list[str], want: list[str], start: int, at_end: bool) -> list[i
     return []
 
 
+def _find_loosely(lines: list[str], hunk: Hunk, start: int) -> list[tuple[int, int, list[str]]]:
+    """Places that match apart from blank lines, which models often miscount: (position, lines covered, new lines)."""
+    want = [text.rstrip() for text in hunk.old if text.strip()]
+    solid = [i for i in range(start, len(lines)) if lines[i].strip()]
+    found = []
+    for s in range(len(solid) - len(want) + 1) if want else ():
+        spots = solid[s:s + len(want)]
+        if [lines[i].rstrip() for i in spots] != want:
+            continue
+        at, new, rest, kept = spots[0], [], iter(spots), True
+        for mark, text in hunk.body:
+            if mark == "+":
+                new.append(text)
+            elif text.strip():
+                spot = next(rest)
+                kept = kept or mark == " "
+                new += lines[at:spot] if kept else []  # blank lines the patch didn't mention
+                new += [lines[spot]] if mark == " " else []
+                at, kept = spot + 1, mark == " "
+            elif at <= spots[-1] and not lines[at].strip():
+                new += [lines[at]] if mark == " " else []
+                at += 1
+        found.append((spots[0], spots[-1] + 1 - spots[0], new))
+    return found
+
+
 def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
     newline = "\r\n" if "\r\n" in original else "\n"
     body = original.replace("\r\n", "\n")
     ends = body.endswith("\n") or not body
     lines = (body[:-1] if body.endswith("\n") else body).split("\n") if body else []
-    cursor = 0
+    cursor, total = 0, len(lines)
     for number, hunk in enumerate(hunks, 1):
         where = f"{path}, change {number}"
-        if hunk.anchor:
+        if not hunk.anchor and not hunk.changes:
+            continue
+        at = hunk.line - 1 + len(lines) - total  # changes go from top to bottom, so all earlier ones are above it
+        if hunk.line and at < cursor:
+            raise PatchError(f"{where}: list the changes to a file from top to bottom")
+        known = hunk.line and [x.rstrip() for x in lines[at:at + len(hunk.old)]] == [x.rstrip() for x in hunk.old]
+        if hunk.anchor and not known:
             spots = _find(lines, [hunk.anchor], cursor, False)
             if not spots:
                 raise PatchError(f"{where}: no line matches '@@ {hunk.anchor[:80]}'")
@@ -114,8 +234,13 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
             # The anchor is sometimes repeated as the first context line.
             if hunk.old and hunk.old[0].strip() == hunk.anchor:
                 cursor -= 1
+        new, covered = hunk.new, len(hunk.old)
         if hunk.old:
-            spots = _find(lines, hunk.old, cursor, hunk.at_end)
+            spots = [at] if known else _find(lines, hunk.old, cursor, hunk.at_end)
+            loose = [] if spots else _find_loosely(lines, hunk, cursor)
+            if len(loose) == 1 or loose and hunk.anchor:
+                at, covered, new = loose[0]
+                spots = [at]
             if not spots:
                 raise PatchError(f"{where}: these lines aren't in the file (read it again):\n"
                                  + "\n".join(hunk.old[:5]))
@@ -124,7 +249,7 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
             at = spots[0]
         else:
             at = cursor if hunk.anchor else len(lines)
-        lines[at:at + len(hunk.old)] = hunk.new
-        cursor = at + len(hunk.new)
+        lines[at:at + covered] = new
+        cursor = at + len(new)
     result = "\n".join(lines) + ("\n" if ends and lines else "")
     return result.replace("\n", newline)

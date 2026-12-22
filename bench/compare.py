@@ -58,6 +58,29 @@ def test_cidr():
     assert is_ipv4_hostname("10.0.0.0/8")
 """
 
+RENAME_CHECK = """
+import ast, pathlib, re, httpx
+text = {p: p.read_text() for p in pathlib.Path("httpx").rglob("*.py")}
+assert not [p for p, t in text.items() if "trust_env" in t], "old name left"
+c = httpx.Client(use_environment=False); assert c.use_environment is False and httpx.AsyncClient().use_environment is True
+assert httpx.create_ssl_context(use_environment=False)
+import inspect; assert "use_environment" in inspect.signature(httpx.get).parameters
+want = 70; got = sum(len(re.findall("use_environment", t)) for t in text.values()); assert got >= want - 4, got
+"""
+SPLIT_CHECK = """
+import ast, httpx, pathlib
+from httpx._models import Headers, Cookies, Request, Response
+from httpx._headers import Headers as H, _obfuscate_sensitive_headers, _normalize_header_key
+from httpx._cookies import Cookies as C
+assert H is Headers is httpx.Headers and C is Cookies is httpx.Cookies
+names = lambda f: {n.name for n in ast.parse(pathlib.Path(f).read_text()).body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
+assert names("httpx/_models.py").isdisjoint({"Headers", "Cookies", "_obfuscate_sensitive_headers", "_normalize_header_key", "_normalize_header_value"}), names("httpx/_models.py")
+import subprocess; old = ast.parse(subprocess.run(["git", "show", "HEAD:httpx/_models.py"], capture_output=True, text=True).stdout)
+body = lambda tree, n: next(ast.dump(x) for x in tree.body if getattr(x, "name", "") == n)
+for f, n in (("_headers", "Headers"), ("_headers", "_normalize_header_value"), ("_cookies", "Cookies")): assert body(old, n) == body(ast.parse(pathlib.Path(f"httpx/{f}.py").read_text()), n), n
+c = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, headers={"set-cookie": "a=b"})))
+c.get("https://x.example/"); assert c.cookies["a"] == "b" and "[secure]" in repr(Headers({"authorization": "x"}))
+"""
 TASKS = {
     "bugfix": {
         "edit": ("httpx/_client.py", "if not _is_https_redirect(request.url, url):",
@@ -74,6 +97,16 @@ TASKS = {
         "files": {"tests/test_utils.py": NOISY_TESTS},
         "prompt": "Run `python -m pytest -v` and fix the failing test by correcting the library, not the test.",
         "check": "from httpx._utils import is_ipv4_hostname as f\nassert f('10.0.0.0/8') and not f('x.example')"},
+    "rename": {
+        "files": {"tests/test_env.py": "import httpx\n\ndef test_env():\n    assert httpx.Client(trust_env=False).trust_env is False\n"},
+        "prompt": "Rename the trust_env option to use_environment everywhere in the package: parameters, attributes, docstrings and tests. "
+                  "Don't keep the old name.",
+        "check": RENAME_CHECK},
+    "split": {
+        "files": {"tests/test_models.py": "import httpx\n\ndef test_headers():\n    assert httpx.Headers({'A': '1'})['a'] == '1'\n\ndef test_cookies():\n    assert httpx.Cookies({'a': 'b'})['a'] == 'b'\n"},
+        "prompt": "httpx/_models.py is too long. Move Headers, with the private helpers that are about headers, to httpx/_headers.py and Cookies to "
+                  "httpx/_cookies.py, without changing how anything works. Importing them from httpx._models must keep working.",
+        "check": SPLIT_CHECK},
 }
 
 
@@ -148,7 +181,7 @@ def report() -> None:
     print("Averages. 'new' is uncached input plus output.")
     print(f"{'task':<16}{'tool':<15}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
     for (task, tool, model, effort), rows in sorted(groups.items()):
-        mean = lambda k: sum(r[k] for r in rows) / len(rows)
+        mean = lambda k: sum(r.get(k, 0) for r in rows) / len(rows)
         new = mean("input") - mean("cached") + mean("output")
         print(f"{task:<16}{tool:<15}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
               f"{mean('input'):>9,.0f}{mean('cached'):>9,.0f}{mean('output'):>8,.0f}{new:>9,.0f}{mean('seconds'):>6.0f}")
@@ -166,6 +199,7 @@ def main() -> None:
     parser.add_argument("--new", action="store_true", help="the programs in newcode.py")
     parser.add_argument("--django")
     parser.add_argument("--python", default=sys.executable, help="the Python the agents and checks use")
+    parser.add_argument("--label", help="name for these results, to compare versions")
     parser.add_argument("--keep", help="save each run's changes in this folder")
     args = parser.parse_args()
     if args.tool == "report":
@@ -195,15 +229,15 @@ def main() -> None:
                 if args.keep:
                     subprocess.run(["git", "add", "-A"], cwd=folder)
                     diff = subprocess.run(["git", "diff", "--cached", "HEAD"], cwd=folder, capture_output=True, text=True).stdout
-                    Path(args.keep, f"{args.tool}-{name}-{n}.diff").write_text(diff)
-            row |= {"task": name, "tool": args.tool, "model": args.model, "effort": args.effort,
+                    Path(args.keep, f"{args.label or args.tool}-{name}-{n}.diff").write_text(diff)
+            row |= {"folder": folder.parent.name, "task": name, "tool": args.label or args.tool, "model": args.model, "effort": args.effort,
                     "seconds": seconds, "passed": check.returncode == 0}
             with lock, open(RESULTS, "a") as f:
                 f.write(json.dumps(row) + "\n")
                 print(json.dumps(row), flush=True)
 
     # Different tasks are independent, so they run side by side.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(run_task, args.task or (heavy.TASKS if args.heavy else newcode.TASKS if args.new else TASKS)))
 
 

@@ -1,0 +1,1160 @@
+"""The full-screen interface: a list of chats, the conversation and a message box.
+
+The agent keeps running on the main thread, so stopping it works exactly as Ctrl-C does elsewhere.
+Everything on screen is drawn, and every key and click handled, on a second thread. The two share
+the list of blocks (under a lock) and a queue of jobs for the main thread.
+"""
+from __future__ import annotations
+
+import _thread
+import asyncio
+import base64
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+from prompt_toolkit.application import Application
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.cursor_shapes import CursorShape, DynamicCursorShapeConfig, ModalCursorShapeConfig
+from prompt_toolkit.data_structures import Point
+from prompt_toolkit.enums import EditingMode
+from prompt_toolkit.filters import Condition, vi_mode
+from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout.controls import BufferControl, UIContent, UIControl
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType
+from prompt_toolkit.output.color_depth import ColorDepth
+
+from . import geode, insight, themes
+from .api import ApiError
+from .auth import AuthError
+from .output import safe
+from .prompt import Complete, history_file
+from .prompts import TOOLS
+from .render import Block, Line, fit, highlight, one_line, plain_text, replay, width_of, wrap
+from .session import Session, saved_events
+from .ui import FRAMES, Terminal, short
+
+SIDE = 32  # width of the chat list
+NARROW = 90  # below this the chat list hides until it's asked for
+MAX_TEXT = 118  # longer lines are hard to read
+MAX_BOX = 8  # lines the message box grows to
+MAX_MENU = 9
+OUTPUT_LIMIT = 60_000  # characters of a command's output kept on screen
+SETTLED = 0.4  # seconds without typing before y, n or a can answer a question
+PAUSE = 1.5  # a question waits this long after the last key, so it doesn't cut into a message
+
+HINTS = "Enter send   / commands   @ files   Tab chats   Shift-Tab plan   Ctrl-N new"
+HELP = """
+Enter          send, or queue the message while xeode is working
+Ctrl-J         new line in your message
+Esc, Ctrl-C    stop the current work
+Tab            go to the chat list: type to search, Enter opens, Ctrl-X deletes
+Ctrl-N         new chat
+Ctrl-B         show or hide the chat list
+Shift-Tab      plan mode on or off
+PgUp, PgDn     scroll, or use the mouse wheel
+Ctrl-Q         quit (chats save themselves)
+Drag over text to copy it. Click a chat, a button or the model name to use it."""
+
+
+@dataclass
+class Question:
+    text: str
+    choices: list[tuple[str, str]]  # (key, label)
+    note: bool  # typing something else is an answer too
+    index: int = 0
+    draft: str = ""  # what was in the message box
+    since: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: tuple[str, str] = ("", "")
+
+
+@dataclass
+class Item:
+    """A line in the menu above the message box."""
+    value: str
+    label: str
+    about: str = ""
+    replaces: int = 0  # characters before the cursor that it completes
+
+
+class Pane(UIControl):
+    """Rows of styled text, drawn afresh each time, whose parts can be clicked."""
+
+    def __init__(self, draw, mouse=None, wheel=None, focusable=False):
+        self.draw, self.mouse, self.wheel, self.focusable = draw, mouse, wheel, focusable
+        self.rows: list[list] = []
+
+    def is_focusable(self) -> bool:
+        return self.focusable
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        rows = self.rows = self.draw(width, height)
+        return UIContent(lambda i: [p[:2] for p in rows[i]], len(rows), Point(0, 0), show_cursor=False)
+
+    def mouse_handler(self, event):
+        x, y, kind = event.position.x, event.position.y, event.event_type
+        if self.wheel and kind in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
+            return self.wheel(-3 if kind == MouseEventType.SCROLL_UP else 3)
+        if self.mouse:
+            return self.mouse(x, y, event)
+        if kind == MouseEventType.MOUSE_UP and (action := self.action(x, y)):
+            return action()
+        return NotImplemented
+
+    def action(self, x: int, y: int):
+        """What clicking here does."""
+        for part in self.rows[y] if y < len(self.rows) else []:
+            x -= len(part[1])
+            if x < 0:
+                return part[2] if len(part) > 2 else None
+        return None
+
+
+def day_of(when: float, now: float | None = None) -> str:
+    """The heading a chat is listed under."""
+    now = time.time() if now is None else now
+    midnight = time.mktime((*time.localtime(now)[:3], 0, 0, 0, 0, 0, -1))
+    if when >= midnight:
+        return "Today"
+    days = int((midnight - when) // 86_400) + 1
+    return "Yesterday" if days == 1 else "Last 7 days" if days <= 7 else time.strftime("%B %Y", time.localtime(when))
+
+
+def copy(text: str, output) -> None:
+    """Put text on the clipboard: this computer's, or over SSH the one the terminal runs on."""
+    tool = {"darwin": ["/usr/bin/pbcopy"], "win32": ["clip"]}.get(sys.platform)
+    if tool and "SSH_TTY" not in os.environ:
+        subprocess.run(tool, input=text.encode("utf-16-le" if sys.platform == "win32" else "utf-8"), check=False)
+    else:
+        output.write_raw(f"\x1b]52;c;{base64.b64encode(text.encode()).decode()}\x07")
+        output.flush()
+
+
+class Screen(Terminal):
+    fullscreen = True
+
+    def __init__(self, *, auto: bool = False, input=None, output=None):
+        self.view: Application | None = None
+        super().__init__(auto=auto, interactive=True)
+        self.colour = self.animated = True
+        self._io = {"input": input, "output": output}
+        self.app = None  # the cli.App
+        self.closed = threading.Event()
+        self._failure: BaseException | None = None
+        # The conversation
+        self.blocks: list[Block] = []
+        self._seen = 0  # how many blocks there were when the current job started
+        self.lines: list[Line] = []
+        self.top: int | None = None  # first line shown; None follows the newest
+        self.page = 10
+        self.anchor = self.span = None  # text being selected
+        self._sliding = False  # the scrollbar is being dragged
+        self._review: Block | None = None  # a change to show from its start, if it's longer than the screen
+        # Work for the main thread
+        self.jobs: deque = deque()
+        self.wake = threading.Event()
+        self.working, self.began, self.label = False, 0.0, ""
+        self.question: Question | None = None
+        self._clicked = False  # the current command came from a click, so its result can be a brief notice
+        # The chat list
+        self.chats: list = []
+        self.current, self.title = "", ""
+        self.sidebar: bool | None = None  # None: shown when there's room
+        self.search, self.cursor, self.side_top = "", 0, 0
+        self.hover = -1
+        # The menu
+        self.items: list[Item] = []
+        self.index = 0
+        self.picking: Question | None = None  # set while the menu is asking something
+        self.files: list[str] = []
+        self.stats: dict = {}
+        self.notice, self.notice_until = "", 0.0
+        self.typed_at = self.pressed_c = 0.0
+
+    # -- called by the agent, on the main thread --------------------------
+
+    def use_theme(self, name: str) -> None:
+        super().use_theme(name)
+        self.style = themes.screen(name)
+        if self.view:
+            self.view.style = self.style
+            self._refresh()
+
+    def _add(self, block: Block) -> None:
+        with self._lock:
+            self._streaming = False
+            self.blocks.append(block)
+        self._refresh()
+
+    def _print(self, text: str, file=None) -> None:
+        self._add(Block("info", safe(text)))
+
+    def stream(self, text: str) -> None:
+        if not text:
+            return self.end_stream()
+        with self._lock:
+            if not self._streaming:
+                self.blocks.append(Block("reply"))
+                self._streaming = True
+            self.blocks[-1].text += safe(text).replace("\t", "    ")
+        self._refresh()
+
+    def end_stream(self) -> None:
+        self._streaming = False
+        self._measure()
+
+    def info(self, text: str) -> None:
+        if self._clicked and "\n" not in text:
+            return self.notify(text)
+        self._add(Block("info", safe(text).expandtabs(4)))
+
+    def warn(self, text: str) -> None:
+        self._add(Block("warn", safe(text)))
+
+    def activity(self, text: str) -> None:
+        row = ("  " if text.startswith("  ") else "") + one_line(text)
+        with self._lock:
+            self._streaming = False
+            if not self.blocks or self.blocks[-1].kind != "steps":
+                self.blocks.append(Block("steps"))
+            self.blocks[-1].rows.append(row)
+        self._measure()
+
+    def summary(self, text: str) -> None:
+        self._add(Block("note", safe(text)))
+
+    def output(self, text: str) -> None:
+        with self._lock:
+            if not self.blocks or self.blocks[-1].kind != "output":
+                self.blocks.append(Block("output"))
+            block = self.blocks[-1]
+            block.text = (block.text + safe(text).expandtabs(4))[-OUTPUT_LIMIT:]
+        self._refresh()
+
+    def samples(self) -> None:
+        self._add(Block("reply", "**Strong**, `code` and plain text."))
+
+    def show_diff(self, diff: str) -> None:
+        if diff:
+            self._add(Block("diff", safe(diff).expandtabs(4), open=not (self.auto or "edits" in self.allowed)))
+
+    def alert(self, text: str) -> None:
+        def ring():
+            Terminal.alert(self, text)
+        self._later(ring)
+
+    @contextmanager
+    def busy(self, label: str):
+        self.label = one_line(label)
+        self._refresh()
+        try:
+            yield
+        finally:
+            self.label = ""
+            self._measure()
+
+    def ask(self, question: str) -> bool:
+        return self.auto or self._question(question, [("y", "Yes"), ("n", "No")])[0] == "y"
+
+    def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]:
+        command = question.startswith("Run")
+        if not ((auto and self.auto) or key in self.allowed):
+            self.alert("Waiting for your approval")
+            always = {"edits": "Always allow edits", "run": "Always allow this command",
+                      "read": "Always allow this file"}.get((key or "").split(":")[0])
+            choices = [("y", "Yes"), *([("a", always)] if always else []), ("n", "No")]
+            try:
+                answer, note = self._question(question, choices, note=True)
+            finally:
+                with self._lock:
+                    for block in self.blocks:
+                        block.open = block.open and block.kind != "diff"
+            if answer == "a":
+                self.allowed.add(key)
+            if answer not in ("y", "a"):
+                self.activity(f"You said no{f': {note}' if note else ''}")
+                return False, f" and said: {note}" if note else ""
+        if command:
+            self.activity(question)
+        return True, ""
+
+    def _question(self, text: str, choices: list, *, note: bool = False) -> tuple[str, str]:
+        """Show a question and wait. Returns (the key chosen, or what was typed instead)."""
+        question = Question(safe(text).expandtabs(4), choices, note)
+        while self.box.text and time.monotonic() - self.typed_at < PAUSE:
+            time.sleep(0.05)
+        long = None
+        if len(wrap([("", question.text)], 60)) > 6:  # too long for the panel, and it has to be readable in full
+            long = Block("ask", question.text)
+            self._add(long)
+
+        def show():
+            question.draft, question.since = self.box.text, time.monotonic()
+            self.question = question
+            self._review = next((b for b in self.blocks[-1:] if b.open), None)
+            self.box.reset()
+            self.view.layout.focus(self.box)
+
+        def hide():
+            self.question = self.top = None
+            self.box.text = question.draft
+            self.box.cursor_position = len(question.draft)
+
+        self._later(show)
+        try:
+            self._wait(question.done)
+        finally:
+            self._later(hide)
+            if long:
+                with self._lock:
+                    self.blocks = [b for b in self.blocks if b is not long]
+            self.waiting_since = time.monotonic()
+        return question.answer
+
+    def pick(self, title: str, options: list[tuple[str, str]], current: str = "") -> str:
+        """Let the user choose from a list. Returns "" if they don't."""
+        question = Question(title, [], False)
+        items = [Item(value, value if not about else f"{value}", about) for value, about in options]
+
+        def show():
+            self.picking, self.items = question, items
+            self.index = next((i for i, item in enumerate(items) if item.value == current), 0)
+
+        def hide():
+            self.picking, self.items = None, []
+
+        self._later(show)
+        try:
+            self._wait(question.done)
+        finally:
+            self._later(hide)
+        return question.answer[0]
+
+    def _wait(self, done: threading.Event) -> None:
+        while not done.wait(0.1):
+            if self.closed.is_set():
+                raise KeyboardInterrupt
+
+    def opened(self, agent) -> None:
+        """Show a chat that was just opened, or that changed under the display."""
+        blocks = replay(saved_events(agent.session.events))
+        with self._lock:
+            self._streaming = False
+            self.blocks = blocks + [b for b in self.blocks[self._seen:] if b.kind == "warn"]
+            self._seen = 0
+            self.top = self.span = self.anchor = None
+        self.current, self.title = agent.session.id, Session.title(agent.session.dir)
+        self._list()
+
+    def _list(self) -> None:
+        """Bring the chat list, title and file names up to date."""
+        agent = self.app.agent
+        self.chats = Session.chats(self.app.root)
+        self.title = Session.title(agent.session.dir)
+        self._measure()
+        self._later(lambda: self.view.output.set_title(f"{self.title or 'New chat'} - xeode"))
+
+        def load():
+            root = self.app.root
+            self.files = [p.relative_to(root).as_posix() for p in agent.tools.files(root)]
+        threading.Thread(target=load, daemon=True).start()
+
+    def _measure(self) -> None:
+        """Work out the usage shown. Done here because the main thread owns the context."""
+        if self.app and self.app.agent:
+            agent = self.app.agent
+            self.title = self.title or Session.title(agent.session.dir)
+            budget = agent.session.settings.get("budget") or 0
+            self.stats = {"used": agent.context.tokens(TOOLS), "limit": self.app.config.compact_at,
+                          "fresh": agent.spent.fresh, "cached": agent.spent.cached, "saved": insight.saved(agent),
+                          "budget": agent.spent.fresh * 100 // budget if budget else None,
+                          "model": agent.model, "effort": agent.session.settings["effort"],
+                          "plan": agent.tools.planning}
+        self._refresh()
+
+    # -- the main thread's loop -------------------------------------------
+
+    def run(self, app) -> None:
+        """Show the interface until the user quits."""
+        self.app = app
+        self._build()
+        ready = threading.Event()
+
+        def show():
+            def begin():
+                asyncio.get_running_loop().set_exception_handler(self._crashed)
+                self.view.create_background_task(self._tick())
+                ready.set()
+            try:
+                self.view.run(pre_run=begin, handle_sigint=False, set_exception_handler=False)
+            except BaseException as e:
+                self._failure = self._failure or e
+            finally:
+                self.closed.set()
+                ready.set()
+                self.wake.set()
+                if self._failure and self.working:  # nobody can see or stop the work any more
+                    self._interrupt()
+
+        # Esc sends this signal. Programs started in the background inherit it switched off.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        thread = threading.Thread(target=show, name="screen", daemon=True)
+        thread.start()
+        ready.wait()
+        try:
+            self.opened(app.agent)
+            going = True
+            while going and not self.closed.is_set():
+                try:
+                    going = self._step()
+                except KeyboardInterrupt:  # pressed just as the work ended
+                    self.working = False
+        finally:
+            self._later(lambda: self.view.is_running and self.view.exit())
+            thread.join(3)
+            signal.signal(signal.SIGINT, previous)
+        if self._failure:
+            raise self._failure
+
+    def _crashed(self, loop, context) -> None:
+        self._failure = context.get("exception") or RuntimeError(context.get("message"))
+        if self.view.is_running:
+            self.view.exit()
+
+    async def _tick(self) -> None:
+        """Keep the spinner and short-lived notices moving."""
+        while True:
+            await asyncio.sleep(0.1)
+            expired = self.notice and time.monotonic() > self.notice_until
+            if expired:
+                self.notice = ""
+            if self.working or expired:
+                self.view.invalidate()
+
+    def _step(self) -> bool:
+        """Do the next job. Returns False to quit."""
+        self.wake.wait(0.5)
+        with self._lock:
+            job = self.jobs.popleft() if self.jobs else None
+            if not self.jobs:
+                self.wake.clear()
+        if job is None:
+            return True
+        kind, value = job
+        if kind == "quit":
+            return False
+        self._seen, self.top = len(self.blocks), None
+        self.began, self.working = time.monotonic(), True
+        going = True
+        try:
+            going = self._do(kind, value)
+        except (ValueError, ApiError, AuthError, OSError) as e:
+            self.notify(str(e))
+        finally:
+            self.working = False
+        if self.app.draft:
+            draft, self.app.draft = self.app.draft, ""
+            self._later(lambda: self._fill(draft))
+        self._list()
+        return going
+
+    def _do(self, kind: str, value: str) -> bool:
+        app = self.app
+        if kind == "send":
+            self._add(Block("user", safe(value).expandtabs(4)))
+            return app.handle(value)
+        if kind == "command":
+            self._clicked = True
+            try:
+                return app.handle(value)
+            finally:
+                self._clicked = False
+        if kind == "new":
+            app.do_new("")
+        elif kind == "open" and value != self.current:
+            app.switch(value)
+        elif kind == "plan":
+            app.toggle_plan()
+        elif kind == "delete":
+            title = next((c.title for c in self.chats if c.id == value), "this chat")
+            text = f"Delete “{fit(title, 50, pad=False)}”? Its messages and /undo history can't be brought back."
+            if self._question(text, [("n", "Keep"), ("y", "Delete")])[0] == "y":
+                app.delete(value)
+                self.notify("Deleted")
+        return True
+
+    # -- shared -----------------------------------------------------------
+
+    def _refresh(self) -> None:
+        if self.view:
+            self.view.invalidate()
+
+    def _later(self, action) -> None:
+        """Run something on the display's thread."""
+        if self.view and self.view.loop and not self.closed.is_set():
+            def act():
+                action()
+                self.view.invalidate()
+            try:
+                self.view.loop.call_soon_threadsafe(act)
+            except RuntimeError:
+                pass  # it has just closed
+
+    def notify(self, text: str, seconds: float = 4) -> None:
+        self.notice, self.notice_until = one_line(text), time.monotonic() + seconds
+        self._refresh()
+
+    def _queue(self, kind: str, value: str = "") -> None:
+        if self.working and kind in ("new", "open", "delete"):
+            return self.notify("xeode is still working in this chat. Esc stops it.")
+        if self.working and kind == "plan":
+            self.notify("Plan mode will change when this finishes.")
+        with self._lock:
+            self.jobs.append((kind, value))
+            self.wake.set()
+        self._refresh()
+
+    def stop(self) -> None:
+        """Interrupt the work on the main thread, as Ctrl-C would."""
+        if not self.working:
+            return
+        with self._lock:  # messages waiting their turn go back to the box instead of being sent
+            waiting = [value for kind, value in self.jobs if kind == "send"]
+            self.jobs.clear()
+        if waiting:
+            draft = self.question.draft if self.question else self.box.text
+            self._later(lambda: self._fill("\n".join([*waiting, draft]).strip("\n")))
+        self.notify("Stopping…", 1)
+        self._interrupt()
+
+    @staticmethod
+    def _interrupt() -> None:
+        if os.name == "posix":
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        else:
+            _thread.interrupt_main()
+
+    def quit(self) -> None:
+        self.stop()
+        self._queue("quit")
+
+    def _fill(self, text: str) -> None:
+        if self.question:
+            self.question.draft = text
+        else:
+            self.box.text = text
+            self.box.cursor_position = len(text)
+            self.items = []
+
+    # -- layout -----------------------------------------------------------
+
+    def _build(self) -> None:
+        config = self.app.config
+        self.box = Buffer(multiline=True, history=FileHistory(str(history_file())), on_text_changed=self._typed)
+        self.completer = Complete(self.app)
+        empty = Condition(lambda: not self.box.text)
+        box = BufferControl(self.box, focusable=True, input_processors=[ConditionalProcessor(
+            AfterInput(self._placeholder, style="class:faint"), empty)])
+        self.list = Pane(self._draw_side, self._click_side, self._wheel_side, focusable=True)
+        self.chat = Pane(self._draw_chat, self._click_chat, self.scroll)
+        main = HSplit([
+            self._pane(self._draw_header, lambda: 3 if self._size().rows >= 30 else 2),
+            Window(self.chat),
+            self._pane(self._draw_status, 1),
+            ConditionalContainer(self._pane(self._draw_question, lambda: len(self._question_rows())),
+                                 Condition(lambda: self.question)),
+            ConditionalContainer(self._pane(self._draw_menu, lambda: min(len(self.items), MAX_MENU)
+                                            + bool(self.picking)), Condition(lambda: self.items or self.picking)),
+            self._pane(lambda w, h: self._edge("╭", "╮"), 1),
+            VSplit([self._pane(lambda w, h: [[("", " " * self._column()[0]), (self._edge_style, "│ ")]] * h,
+                               width=lambda: self._column()[0] + 2),
+                    Window(box, wrap_lines=True),
+                    self._pane(lambda w, h: [[(self._edge_style, " │")]] * h, width=lambda: self._right() + 2)],
+                   height=lambda: self._box_height()),
+            self._pane(lambda w, h: self._edge("╰", "╯"), 1),
+            self._pane(self._draw_hints, 1),
+        ])
+        side = ConditionalContainer(Window(self.list, width=lambda: Dimension.exact(self._side()), style="class:side"),
+                                    Condition(self._side))
+        self.view = Application(
+            layout=Layout(VSplit([side, main], style="class:ground"), focused_element=box), style=self.style, key_bindings=self._keys(),
+            full_screen=True, mouse_support=True, include_default_pygments_style=False, min_redraw_interval=0.03,
+            editing_mode=EditingMode.VI if config.vim else EditingMode.EMACS,
+            cursor=DynamicCursorShapeConfig(lambda: ModalCursorShapeConfig() if config.vim else CursorShape._NEVER_CHANGE),
+            color_depth=ColorDepth.DEPTH_24_BIT if os.environ.get("COLORTERM") in ("truecolor", "24bit")
+            and not os.environ.get("NO_COLOR") else None, **self._io)
+        self.view.ttimeoutlen, self.view.timeoutlen = 0.05, 0.3  # so that Esc acts at once
+
+    def _pane(self, draw, height=None, width=None) -> Window:
+        def exact(size):
+            return None if size is None else lambda: Dimension.exact(size() if callable(size) else size)
+        return Window(Pane(draw, wheel=self.scroll), height=exact(height), width=exact(width))
+
+    def _size(self):
+        return self.view.output.get_size()
+
+    @property
+    def listing(self) -> bool:
+        """Whether the chat list has the keyboard."""
+        return self.view.layout.current_control is self.list
+
+    def _side(self) -> int:
+        columns = self._size().columns
+        shown = columns >= NARROW if self.sidebar is None else self.sidebar
+        return min(SIDE, columns - 10) if shown or self.listing else 0
+
+    def _column(self, width: int | None = None) -> tuple[int, int]:
+        """(space on the left, width) of the text column, centred on wide screens."""
+        width = width or self._size().columns - self._side()
+        room = max(10, min(MAX_TEXT, width - 5))
+        return (width - room) // 2, room
+
+    def _right(self) -> int:
+        pad, room = self._column()
+        return self._size().columns - self._side() - pad - room
+
+    def _box_height(self) -> int:
+        room = max(1, self._column()[1] - 4)
+        rows = sum(1 + width_of(line) // room for line in self.box.text.split("\n"))
+        return Dimension.exact(min(rows, MAX_BOX, max(1, self._size().rows // 3)))
+
+    # -- drawing ----------------------------------------------------------
+
+    @property
+    def _edge_style(self) -> str:
+        return "class:warn" if self.stats.get("plan") else "class:line" if self.listing else "class:edge"
+
+    def _edge(self, left: str, right: str) -> list:
+        pad, room = self._column()
+        label = " Plan mode: files won't change " if self.stats.get("plan") and left == "╭" else ""
+        return [[("", " " * pad), (self._edge_style, f"{left}─"), ("class:warn", label),
+                 (self._edge_style, "─" * (room - 3 - len(label)) + right)]]
+
+    def _placeholder(self) -> str:
+        if self.question:
+            return "Or type what to do instead" if self.question.note else ""
+        if self.picking:
+            return ""
+        if self.working:
+            return "Type your next message; it's sent when this finishes"
+        return "Reply to change the plan, or /go to carry it out" if self.stats.get("plan") and self.blocks \
+            else "Message xeode"
+
+    def _draw_header(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        stats, left = self.stats, []
+        if not self._side():
+            left = [("class:button", "☰ ", self.toggle_sidebar)]
+        model, effort = stats.get("model", ""), stats.get("effort", "")
+        right = [("class:button", f"{model} ▾", lambda: self._queue_command("/model")), ("", "  "),
+                 ("class:button", f"{effort} ▾", lambda: self._queue_command("/effort"))]
+        size = sum(width_of(p[1]) for p in right)
+        used = sum(width_of(p[1]) for p in left)
+        space = room - used - size - 2
+        if space < 8:
+            right, space = [], room - used
+        title = fit(self.title or "New chat", max(0, space))
+        return [*[[]] * (height - 2),
+                [("", " " * pad), *left, ("class:strong", title), ("", "  " * bool(right)), *right],
+                [("class:line", "─" * width)]]
+
+    def _queue_command(self, line: str) -> None:
+        if self.working:
+            return self.notify("xeode is still working. You can change this when it finishes.")
+        self._queue("command", line)
+
+    def _draw_chat(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        self.page = max(1, height - 2)
+        with self._lock:
+            blocks = list(self.blocks)
+        if not blocks:
+            self.lines = []
+            return self._draw_welcome(width, height)
+        lines: list[Line] = [Line([])]
+        start = None
+        for block in blocks:
+            if block is self._review:
+                start, self._review = len(lines), None
+            lines += block.lines(room, self._toggle)
+            lines.append(Line([]))
+        self.lines = lines
+        bottom = max(0, len(lines) - height)
+        if start is not None and start < bottom:
+            self.top = start
+        if self.top is not None and self.top >= bottom:
+            self.top = None
+        top = bottom if self.top is None else max(0, self.top)
+        self._first = top
+        size = max(1, height * height // max(1, len(lines)))
+        thumb = (height - size) * top // bottom if bottom else -height
+        rows = []
+        for y in range(height):
+            parts = lines[top + y].parts if top + y < len(lines) else []
+            if self.span:
+                a, b = sorted(self.span)
+                if a[0] <= top + y <= b[0]:
+                    parts = highlight(parts, a[1] if top + y == a[0] else 0, b[1] if top + y == b[0] else 10**6)
+            used = sum(width_of(p[1]) for p in parts)
+            mark = ("class:thumb", "▐") if thumb <= y < thumb + size else ("", " ")
+            rows.append([("", " " * pad), *parts, ("", " " * (width - pad - used - 1)), mark])
+        return rows
+
+    def _draw_welcome(self, width: int, height: int) -> list:
+        root = self.app.root
+        art = [to_formatted_text(ANSI(row)) for row in geode.rows(self.mono)]
+        text = [[("class:heading", f"What should we build in {root.name}?")], [],
+                [("class:dim", "Ask for a change, a fix or an explanation.")],
+                [("class:dim", "/ lists commands, @ attaches a file, ! runs a command.")],
+                [("class:dim", "Shift-Tab asks for a plan before any file changes.")]]
+        rows = [*art, [], *text] if height >= len(art) + len(text) + 2 else text
+        rows = [[]] * max(0, (height - len(rows)) // 2) + rows
+        out = []
+        for row in rows[:height]:
+            used = sum(width_of(p[1]) for p in row)
+            if used > width:
+                row, used = [(row[0][0], fit(row[0][1], width - 1))], width - 1
+            left = (width - used) // 2
+            out.append([("", " " * left), *row, ("", " " * (width - left - used))])
+        return out + [[("", " " * width)]] * (height - len(out))
+
+    def _draw_status(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        parts, waiting = [], [v for k, v in list(self.jobs) if k == "send"]
+        if self.question:
+            parts = [("class:warn", "● Waiting for you")]
+        elif self.working and not self.picking:
+            seconds = time.monotonic() - self.began
+            label = fit(self.label or "Working", max(10, room - 40), pad=False)
+            parts = [("class:accent", FRAMES[int(seconds * 10) % len(FRAMES)]), ("class:dim", f" {label} "),
+                     ("class:faint", f"{seconds:.0f}s  "), ("class:button", "Esc stops", self.stop)]
+        if waiting:
+            parts.append(("class:dim", f"   {len(waiting)} queued: {fit(one_line(waiting[0]), 30, pad=False)}"))
+        if self.top is not None:
+            used = sum(width_of(p[1]) for p in parts)
+            label = "↓ Newest"
+            parts += [("", " " * max(2, room - used - width_of(label))), ("class:button", label, self.to_end)]
+        return [[("", " " * pad), *parts]]
+
+    def _question_rows(self) -> list:
+        question = self.question
+        if not question:
+            return []
+        room = self._column()[1] - 4
+        lines = wrap([("class:strong", question.text)], room)
+        limit = max(2, min(10, self._size().rows // 3))
+        if len(lines) > limit:
+            lines = [*lines[:limit - 1], Line([("class:dim", "… the rest is in the conversation above")])]
+        rows = [line.parts for line in lines]
+        buttons = []
+        for i, (key, label) in enumerate(question.choices):
+            style = "class:chosen" if i == question.index and not self.box.text else "class:choice"
+            buttons += [(style, f" {label} ", lambda key=key: self._answer(key)), ("class:dim", f" {key}   ")]
+        return [[], *rows, [], buttons, []]
+
+    def _draw_question(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        out = []
+        for row in self._question_rows():
+            used = sum(width_of(p[1]) for p in row)
+            out.append([("", " " * pad), ("class:raised class:warn", "▌ "),
+                        *((f"class:raised {p[0]}", *p[1:]) for p in row),
+                        ("class:raised", " " * max(0, room - used - 2))])
+        return out
+
+    def _draw_menu(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        items, rows = self.items, []
+        if self.picking:
+            rows.append([("", " " * pad), ("class:raised class:strong", fit(f"  {self.picking.text}", room - 30)),
+                         ("class:raised class:faint", f"{'↑↓ Enter chooses, Esc cancels ':>30}")])
+        count = height - len(rows)
+        first = max(0, min(self.index - count + 1 if self.index >= count else 0, len(items) - count))
+        size = min(max([width_of(i.label) for i in items], default=0) + 3, max(20, room * 2 // 3))
+        for n, item in enumerate(items[first:first + count], first):
+            style = "class:picked" if n == self.index else "class:raised"
+            about = fit(item.about, max(0, room - size - 3))
+            choose = (lambda n=n: self._choose(n))
+            rows.append([("", " " * pad), (style, f"  {fit(item.label, size)}", choose),
+                         (f"{style} class:dim", about + " " * (room - size - 2 - width_of(about)), choose)])
+        return rows
+
+    def _draw_hints(self, width: int, height: int) -> list:
+        pad, room = self._column(width)
+        stats = self.stats
+        right = "" if self._side() or not stats else f"{short(stats['used'])} context   Using ChatGPT plan"
+        if self.notice:
+            left = [("class:accent", fit(self.notice, room - len(right) - 2))]
+        else:
+            hints = ("Type to search   ↑↓ Enter open   Ctrl-X delete   Esc back" if self.listing else HINTS).split("   ")
+            while hints and width_of("   ".join(hints)) > room - len(right) - 2:
+                hints.pop()
+            left = [("class:faint", fit("   ".join(hints), max(0, room - len(right) - 2)))]
+        return [[("", " " * pad), *left, ("class:faint", f"  {right}")]]
+
+    # -- the chat list ----------------------------------------------------
+
+    def _found(self) -> list:
+        """Chats to list: all, or those matching the search."""
+        words = self.search.lower().split()
+        return [c for c in self.chats if all(w in c.title.lower() for w in words)]
+
+    def _side_rows(self) -> list[tuple[str, object]]:
+        rows, day = [], None
+        if not self.search and not any(c.id == self.current for c in self.chats):
+            rows, day = [("head", "Today"), ("fresh", None)], "Today"
+        for i, chat in enumerate(self._found()):
+            if day_of(chat.when) != day:
+                day = day_of(chat.when)
+                rows += [("gap", None)] * bool(rows) + [("head", day)]
+            rows.append(("chat", i))
+        return rows or [("head", "Nothing found" if self.search else "No chats yet")]
+
+    def _draw_side(self, width: int, height: int) -> list:
+        listing = self.listing
+        search = [("class:strong", f"  {self.search}"), ("class:accent", "▏")] if listing else [("class:faint", "  Search")]
+        used = sum(width_of(p[1]) for p in search)
+        head = [[], [("class:accent class:strong", "  ◆ xeode")], [],
+                [("", " "), ("class:choice", fit(" + New chat", width - 9), lambda: self._queue("new")),
+                 ("class:choice class:dim", "Ctrl-N ", lambda: self._queue("new"))],
+                [("", " "), *((f"class:raised {s}", t, self.focus_list) for s, t in search),
+                 ("class:raised class:faint", f"{'' if listing else 'Tab ':>{max(0, width - 2 - used)}}", self.focus_list)],
+                []]
+        foot = [[], *self._usage(width)]
+        if height < len(head) + len(foot) + 4:
+            foot = []
+        room = max(1, height - len(head) - len(foot))
+        found, listed = self._found(), self._side_rows()
+        self.cursor = max(0, min(self.cursor, len(found) - 1))
+        if listing and ("chat", self.cursor) in listed:
+            at = listed.index(("chat", self.cursor))
+            self.side_top = min(max(self.side_top, at - room + 1), max(0, at - 1))
+        self.side_top = max(0, min(self.side_top, len(listed) - room))
+        rows = []
+        for n, (kind, value) in enumerate(listed[self.side_top:self.side_top + room], len(head)):
+            if kind == "head":
+                rows.append([("class:faint", f"  {value}")])
+            elif kind == "gap":
+                rows.append([])
+            else:
+                here = kind == "fresh" or found[value].id == self.current
+                title = self.title or "New chat" if kind == "fresh" else found[value].title
+                marked = listing and kind == "chat" and value == self.cursor
+                style = "class:picked" if marked else "class:here" if here else "class:hover" if n == self.hover else ""
+                spin = FRAMES[int(time.monotonic() * 10) % len(FRAMES)] if here and self.working and not (self.question or self.picking) else " "
+                action = None if kind == "fresh" else (lambda chat=found[value].id: self._open(chat))
+                rows.append([(f"{style} class:accent", "▌ " if here else "  ", action),
+                             (style, fit(title, width - 5), action), (f"{style} class:accent", f" {spin} ", action)])
+        rows += [[]] * (room - len(rows))
+        return [[*row, ("", " " * (width - sum(width_of(p[1]) for p in row)))] for row in [*head, *rows, *foot]]
+
+    def _usage(self, width: int) -> list:
+        stats = self.stats
+        if not stats:
+            return []
+        from .cli import bar  # cli imports this module's parent
+        spent = f"  {short(stats['fresh'])} new, {short(stats['cached'])} cached tokens"
+        rows = [[("class:strong", fit(f"  {self.app.root.name}", width - 1))],
+                [("class:dim", "  Context "), ("class:accent", bar(stats["used"], stats["limit"], 8)),
+                 ("class:dim", f" {short(stats['used'])}/{short(stats['limit'])}")],
+                [("class:dim", fit(spent, width - 1))]]
+        if stats["budget"] is not None:
+            rows.append([("class:warn" if stats["budget"] >= 80 else "class:dim", f"  {stats['budget']}% of budget")])
+        return [*rows, [("class:dim", "  Using ChatGPT plan  "),
+                        ("class:button", "/cost", lambda: self._queue_command("/cost"))], []]
+
+    def _open(self, chat: str) -> None:
+        if chat != self.current:
+            self._queue("open", chat)
+        self.focus_box()
+
+    def _wheel_side(self, amount: int) -> None:
+        self.side_top += amount
+
+    def _click_side(self, x: int, y: int, event):
+        if event.event_type == MouseEventType.MOUSE_MOVE:
+            if self.hover == y:
+                return NotImplemented
+            self.hover = y
+        elif event.event_type == MouseEventType.MOUSE_UP and (action := self.list.action(x, y)):
+            action()
+        return None
+
+    def focus_list(self) -> None:
+        self.search, self.items = "", []
+        self.cursor = next((i for i, c in enumerate(self.chats) if c.id == self.current), 0)
+        self.view.layout.focus(self.list)
+
+    def focus_box(self) -> None:
+        self.search = ""
+        self.view.layout.focus(self.box)
+
+    def toggle_sidebar(self) -> None:
+        shown = bool(self._side())
+        if self.listing:
+            self.focus_box()
+        self.sidebar = not shown
+
+    # -- scrolling and selecting ------------------------------------------
+
+    def scroll(self, amount: int) -> None:
+        bottom = max(0, len(self.lines) - self.page - 2)
+        top = (bottom if self.top is None else self.top) + amount
+        self.top = None if top >= bottom else max(0, top)
+
+    def to_end(self) -> None:
+        self.top = None
+
+    def _toggle(self, block: Block) -> None:
+        if self.top is None:  # keep the place that was clicked in view
+            self.top = self._first
+        block.open = not block.open
+
+    def _click_chat(self, x: int, y: int, event):
+        kind, pad, held = event.event_type, self._column()[0], event.button == MouseButton.LEFT
+        if self.hover != -1:
+            self.hover = -1
+            self.view.invalidate()
+        if not self.lines:
+            return NotImplemented
+        if kind == MouseEventType.MOUSE_DOWN:
+            self._sliding = x >= sum(len(p[1]) for p in self.chat.rows[y]) - 1  # on the scrollbar
+        elif kind == MouseEventType.MOUSE_UP and self._sliding:
+            self._sliding = False
+            return None
+        if self._sliding and held:
+            self.top = 0
+            self.scroll(max(0, len(self.lines) - self.page - 2) * y // self.page)
+            return None
+        point = (min(self._first + y, len(self.lines) - 1), max(0, x - pad))
+        if kind == MouseEventType.MOUSE_DOWN:
+            self.anchor, self.span = point, None
+            self.focus_box()
+        elif kind == MouseEventType.MOUSE_MOVE and self.anchor and held:
+            if point == self.anchor and not self.span:
+                return NotImplemented
+            self.span = (self.anchor, point)
+            if y == 0:
+                self.scroll(-1)
+            elif y >= self.page + 1:
+                self.scroll(1)
+        elif kind == MouseEventType.MOUSE_UP or self.span and self.anchor:  # or it was let go elsewhere
+            span, self.anchor = self.span, None
+            if span:
+                if text := plain_text(self.lines, *span):
+                    copy(text, self.view.output)
+                    self.notify("Copied", 2)
+            elif action := self._chat_action(point):
+                action()
+        else:
+            return NotImplemented
+        return None
+
+    def _chat_action(self, point: tuple[int, int]):
+        at = point[1]
+        for part in self.lines[point[0]].parts:
+            at -= len(part[1])
+            if at < 0:
+                return part[2] if len(part) > 2 else None
+        return None
+
+    # -- the message box --------------------------------------------------
+
+    def _typed(self, _) -> None:
+        """Offer commands and files that fit what's being typed."""
+        self.typed_at = time.monotonic()
+        if self.picking:
+            return
+        self.items, self.index = [], 0
+        if self.question or not self.view:
+            return
+        self.completer.files = self.files
+        document = self.box.document
+        found = list(self.completer.get_completions(document, None))
+        self.items = [Item(c.text, c.display_text, c.display_meta_text, -c.start_position) for c in found]
+        if found and found[0].start_position == 0:
+            self.index = -1  # nothing typed yet to say which one is meant
+
+    def _choose(self, number: int | None = None, *, send: bool = True) -> None:
+        """Take a line from the menu."""
+        item = self.items[self.index if number is None else number]
+        if self.picking:
+            self.picking.answer = (item.value, "")
+            self.picking.done.set()
+            return
+        from .cli import COMMANDS
+        self.box.delete_before_cursor(item.replaces)
+        arguments = COMMANDS.get(item.value[1:], ("?",))[0] if item.value.startswith("/") else None
+        ready = send and self.box.document.text_before_cursor.startswith("/") if arguments is None \
+            else send and (not arguments or arguments.startswith("["))
+        self.box.insert_text(item.value if ready else item.value + " ")
+        self.items = []
+        if ready:
+            self._send()
+
+    def _send(self) -> None:
+        text = self.box.text.strip()
+        if text:
+            self.box.append_to_history()
+            self.box.reset()
+            self.items, self.span = [], None
+            self._queue("send", text)
+
+    def _settled(self) -> bool:
+        """Whether a key is an answer to the question, not the tail of something being typed."""
+        now = time.monotonic()
+        return now - max(self.typed_at, self.question.since) > SETTLED
+
+    def _answer(self, key: str, note: str = "") -> None:
+        if self.question:
+            self.question.answer = (key, note)
+            self.question.done.set()
+
+    def _submit(self) -> None:
+        question = self.question
+        if not question:
+            return self._send()
+        text = self.box.text.strip()
+        if not self._settled() if not text else time.monotonic() - question.since < 2 * SETTLED:
+            return  # probably the end of a message begun before the question appeared
+        keys = {key: key for key, _ in question.choices} | {"yes": "y", "no": "n"}
+        if not text:
+            self._answer(question.choices[question.index][0])
+        elif text.lower() in keys:
+            self._answer(keys[text.lower()])
+        elif question.note and len(text) > 1:
+            self._answer("", text)
+
+    # -- keys -------------------------------------------------------------
+
+    def _keys(self) -> KeyBindings:
+        keys = KeyBindings()
+        listing = Condition(lambda: self.listing)
+        menu = Condition(lambda: bool(self.items) and not self.listing)
+        picking = Condition(lambda: bool(self.picking))
+        asking = Condition(lambda: bool(self.question) and not self.box.text and not self.listing)
+        answering = Condition(lambda: bool(self.question) and not self.box.text and self._settled())
+
+        def on(*names, when=None):
+            def wrapped(action):
+                def handler(event):
+                    action()
+                for name in names:
+                    keys.add(*name.split(), **({"filter": when} if when is not None else {}))(handler)
+                return action
+            return wrapped
+
+        # Everywhere
+        on("c-n")(lambda: self._queue("new"))
+        on("c-b")(self.toggle_sidebar)
+        on("c-q")(self.quit)
+        on("s-tab")(lambda: self._queue("plan"))
+        on("pageup")(lambda: self.scroll(-self.page))
+        on("pagedown")(lambda: self.scroll(self.page))
+        on("s-up")(lambda: self.scroll(-3))
+        on("s-down")(lambda: self.scroll(3))
+        on("tab", when=~listing)(self.focus_list)
+
+        @on("c-c")
+        def _():
+            if self.working:
+                self.stop()
+            elif self.listing:
+                self.focus_box()
+            elif self.box.text:
+                self.box.reset()
+            elif time.monotonic() - self.pressed_c < 2:
+                self.quit()
+            else:
+                self.pressed_c = time.monotonic()
+                self.notify("Press Ctrl-C again to quit", 2)
+
+        @on("c-d", when=Condition(lambda: not self.box.text))
+        def _():
+            if self.working:
+                self.notify("xeode is still working. Ctrl-Q stops it and quits.")
+            else:
+                self.quit()
+
+        @on("escape", when=~vi_mode | listing | picking)
+        def _():
+            if self.picking:
+                self.picking.done.set()
+            elif self.listing:
+                self.focus_box()
+            elif self.items:
+                self.items = []
+            else:
+                self.stop()
+
+        # The message box
+        on("enter", when=~listing)(self._submit)
+        for name in ("c-j", "escape enter"):
+            on(name, when=~listing & ~picking)(lambda: self.box.insert_text("\n"))
+
+        def recall(move):
+            move()
+            self.items = []  # an old command shouldn't open the menu
+        on("up", when=~listing)(lambda: recall(self.box.auto_up))
+        on("down", when=~listing)(lambda: recall(self.box.auto_down))
+
+        # Questions
+        for key in ("y", "a", "n"):
+            on(key, when=answering & Condition(lambda key=key: any(k == key for k, _ in self.question.choices)))(
+                lambda key=key: self._answer(key))
+
+        def step(amount):
+            self.question.index = (self.question.index + amount) % len(self.question.choices)
+        on("left", "up", when=asking)(lambda: step(-1))
+        on("right", "down", "tab", when=asking)(lambda: step(1))
+
+        # The menu
+        def move(amount):
+            self.index = (max(self.index, 0 if amount < 0 else -1) + amount) % len(self.items)
+        on("up", when=menu)(lambda: move(-1))
+        on("down", when=menu)(lambda: move(1))
+        on("tab", when=menu)(lambda: self._choose(max(self.index, 0), send=False))
+        on("enter", when=menu & Condition(lambda: self.index >= 0))(self._choose)
+        keys.add(Keys.Any, filter=picking)(lambda event: None)
+        keys.add(Keys.BracketedPaste, filter=picking)(lambda event: None)
+
+        # The chat list
+        @on("enter", when=listing)
+        def _():
+            if found := self._found():
+                self._open(found[self.cursor].id)
+
+        @on("c-x", when=listing)
+        def _():
+            if found := self._found():
+                self._queue("delete", found[self.cursor].id)
+                self.focus_box()
+
+        def aim(amount):
+            self.cursor = max(0, min(self.cursor + amount, len(self._found()) - 1))
+        on("up", when=listing)(lambda: aim(-1))
+        on("down", when=listing)(lambda: aim(1))
+        on("tab", when=listing)(self.focus_box)
+
+        @on("backspace", when=listing)
+        def _():
+            self.search, self.cursor = self.search[:-1], 0
+
+        @keys.add(Keys.Any, filter=listing)
+        def _(event):
+            if event.data.isprintable():
+                self.search, self.cursor = self.search + event.data, 0
+        return keys

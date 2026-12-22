@@ -50,3 +50,14 @@ def test_multi_file_parse():
     kinds = [(c.kind, c.path, c.move_to) for c in parse(
         "*** Begin Patch\n*** Add File: n\n+x\n*** Delete File: d\n*** Update File: u\n*** Move to: v\n*** End Patch")]
     assert kinds == [("add", "n", ""), ("delete", "d", ""), ("update", "u", "v")]
+
+
+def test_blank_lines_may_be_miscounted():
+    text = "a = 1\n\nb = 2\n\n\n\ndef f():\n    x\n    y\n"
+    assert edit(text, " a = 1\n \n \n+new = 0\n+\n b = 2") == text.replace("b = 2", "new = 0\n\nb = 2")
+    assert edit(text, "-b = 2\n+b = 3\n def f():") == text.replace("b = 2", "b = 3")
+    assert edit(text, " def f():\n \n-    x\n     y") == text.replace("    x\n", "")
+    with pytest.raises(PatchError, match="aren't in the file"):
+        edit(text, " a = 1\n def f():\n+z")
+    with pytest.raises(PatchError, match="aren't in the file"):  # two places would fit, so it isn't clear which
+        edit("a\n\nb\na\n\nb\n", " a\n+c\n b")

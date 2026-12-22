@@ -7,11 +7,14 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from .config import home
+from .config import home, write_atomic
 from .context import CALLS, Context, result, text_of, typed
+from .output import safe
 
+TITLE = 70  # characters
 INTERRUPTED = "Interrupted before a result was recorded. Check the current state before repeating this."
 
 
@@ -33,6 +36,17 @@ def _jsonl(path: Path) -> list[dict]:
         except json.JSONDecodeError:
             continue  # the last write was cut short
     return rows
+
+
+def saved_events(path: Path) -> list[dict]:
+    return _jsonl(path)
+
+
+@dataclass
+class Chat:
+    id: str
+    title: str
+    when: float  # last used
 
 
 def project_dir(root: Path) -> Path:
@@ -158,15 +172,43 @@ class Session:
     # -- listing ----------------------------------------------------------
 
     @staticmethod
-    def recent(root: Path, limit: int = 10) -> list[tuple[str, str]]:
-        """(id, first message) for saved sessions, newest first."""
+    def title(folder: Path) -> str:
+        """The name the user gave a session, or its first message. Empty if there's neither."""
+        try:
+            return (folder / "title").read_text(errors="replace").strip()
+        except OSError:
+            pass
+        try:
+            with open(folder / "events.jsonl", errors="replace") as events:
+                for line in events:  # the first message is near the start, so this rarely reads far
+                    if '"user"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if event["e"] == "add" and (text := next((text_of(i) for i in event["items"] if typed(i)), "")):
+                        return " ".join(safe(text).split())[:TITLE]
+        except OSError:
+            pass
+        return ""
+
+    def rename(self, title: str) -> None:
+        write_atomic(self.dir / "title", " ".join(safe(title).split())[:TITLE].encode())
+
+    @staticmethod
+    def chats(root: Path) -> list[Chat]:
+        """Sessions with at least one message, the last used first."""
         found = []
-        base = project_dir(root) / "sessions"
-        for path in sorted(base.iterdir(), reverse=True) if base.exists() else []:
-            title = next((text_of(i) for e in _jsonl(path / "events.jsonl") if e["e"] == "add"
-                          for i in e["items"] if typed(i)), None)
-            if title:
-                found.append((path.name, " ".join(title.split())[:70]))
-            if len(found) == limit:
-                break
-        return found
+        for events in (project_dir(root) / "sessions").glob("*/events.jsonl"):
+            try:
+                found.append((events.stat().st_mtime, events.parent))
+            except OSError:
+                continue  # deleted by another window
+        return [Chat(folder.name, title, when) for when, folder in sorted(found, reverse=True)
+                if (title := Session.title(folder))]
+
+    @staticmethod
+    def recent(root: Path, limit: int = 10) -> list[tuple[str, str]]:
+        """(id, title) of the last sessions used."""
+        return [(chat.id, chat.title) for chat in Session.chats(root)[:limit]]

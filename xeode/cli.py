@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -18,12 +20,13 @@ from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
 from .config import Config, home, load_state, save_state, write_atomic
-from .context import AUTO, message, text_of, typed
+from .context import AUTO, message, text_of
 from .credentials import KeychainStore
 from .journal import UndoConflict, git_root
 from .output import clean, estimate
 from .prompts import TOOLS
-from .session import Session
+from .render import replay
+from .session import Session, project_dir, saved_events
 from .tools import MAX_OUTPUT
 from .ui import Terminal, short
 from .usage import USAGE_URL
@@ -43,8 +46,9 @@ COMMANDS = {  # name: (arguments, description)
     "rewind": ("[N [chat]]", "go back to an earlier message; chat keeps the files"),
     "check": ("[COMMAND|off]", "run this after edits; only failures reach the model"),
     "map": ("[on|off]", "show the code map, or add it to new sessions"),
-    "new": ("", "start a new session"),
-    "resume": ("[N]", "list or reopen earlier sessions"),
+    "new": ("", "start a new chat"),
+    "resume": ("[N]", "list or reopen earlier chats"),
+    "rename": ("NAME", "rename this chat"),
     "model": ("[NAME]", "list or change the model"),
     "effort": ("[LEVEL]", ", ".join(EFFORTS)),
     "theme": ("[NAME]", "list or change colours"),
@@ -54,10 +58,10 @@ COMMANDS = {  # name: (arguments, description)
     "quit": ("", "leave (sessions save themselves)"),
 }
 HELP = "\n".join(f"{f'/{name} {args}':<34}{about}" for name, (args, about) in COMMANDS.items()) + """
-@FILE or @FILE#20-45 attaches a file; @PICTURE.png attaches an image.
+\n@FILE or @FILE#20-45 attaches a file; @PICTURE.png attaches an image.
 !COMMAND runs a command yourself; !!COMMAND also shows its output to the model.
-Your own commands go in .xeode/commands/NAME.md or ~/.xeode/commands/NAME.md.
-Enter sends; Ctrl-J or Esc then Enter adds a line. Ctrl-C stops the current work; Ctrl-D quits."""
+Your own commands go in .xeode/commands/NAME.md or ~/.xeode/commands/NAME.md."""
+KEYS = "Enter sends; Ctrl-J or Esc then Enter adds a line. Ctrl-C stops the current work; Ctrl-D quits."
 MAP_TOKENS = 1_000
 
 
@@ -83,7 +87,13 @@ class App:
 
     def open(self, session_id: str | None = None) -> None:
         session = Session(self.root, session_id)
-        lock = open(session.dir / "lock", "w")
+        lock = self._claim(session.dir)
+        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), lock
+
+    @staticmethod
+    def _claim(folder: Path):
+        """Make sure only one window uses a session."""
+        lock = open(folder / "lock", "w")
         try:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -91,8 +101,30 @@ class App:
             pass
         except BlockingIOError:
             lock.close()
-            raise ValueError("That session is open in another window.") from None
-        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), lock
+            raise ValueError("That chat is open in another window.") from None
+        return lock
+
+    def switch(self, session_id: str | None = None) -> None:
+        """Leave this session for another, or for a new one."""
+        old = self.agent
+        self.open(session_id)
+        old.tools.cleanup()
+        if not old.context.entries:  # nothing was ever said in it
+            shutil.rmtree(old.session.dir, ignore_errors=True)
+        self.ui.opened(self.agent)
+
+    def delete(self, session_id: str) -> None:
+        """Remove a session for good."""
+        if session_id == self.agent.session.id:
+            self.switch()
+        folder = project_dir(self.root) / "sessions" / session_id
+        self._claim(folder).close()
+        shutil.rmtree(folder)
+
+    def close(self) -> None:
+        self.agent.tools.cleanup()
+        if not self.agent.context.entries:
+            shutil.rmtree(self.agent.session.dir, ignore_errors=True)
 
     def ask(self, text: str, action=None) -> bool:
         """Run one turn. Returns whether it finished."""
@@ -129,7 +161,11 @@ class App:
 
     def do_help(self, _):
         mine = [f"{'/' + name:<34}{command.about}" for name, command in self.custom.items() if name not in COMMANDS]
-        self.ui.info("\n".join([HELP, *mine]))
+        if self.ui.fullscreen:
+            from .screen import HELP as keys
+        else:
+            keys = KEYS
+        self.ui.info("\n".join([HELP, keys, *mine]))
 
     def do_context(self, rest):
         context = self.agent.context
@@ -208,6 +244,15 @@ class App:
 
     def do_rewind(self, rest):
         points = self.agent.points()
+        if not rest and points and (rest := self.ui.pick("Go back to just before", [
+                (str(i), " ".join(text_of(e.item).split())[:80]) for i, e in reversed([*enumerate(points, 1)])])):
+            option = self.ui.pick("Go back with", [("files", "undo the file changes made since then too"),
+                                                   ("chat", "keep the files as they are now")])
+            if not option:
+                return
+            rest += " chat" * (option == "chat")
+        elif rest == "" and points:
+            return
         if not rest:
             rows = [f"{i:>3}. {' '.join(text_of(e.item).split())[:80]}" for i, e in enumerate(points, 1)]
             self.ui.info("\n".join([*rows[-20:], "/rewind N goes back to just before that message and restores files; "
@@ -223,6 +268,7 @@ class App:
         except UndoConflict:
             self.draft = ""
             raise
+        self.ui.opened(self.agent)
         self.ui.info("Rewound." + (f" Files restored: {', '.join(files)}. /redo puts them back." if files else
                                    " Files were left alone." if option else " No files needed restoring."))
 
@@ -276,13 +322,15 @@ class App:
         self.ui.info(f"{text or 'No code found to map.'}{size} The map is {state}.")
 
     def do_theme(self, rest):
+        rest = rest or self.ui.pick("Colours", [(name, "") for name in themes.names()], self.config.theme)
+        if rest == "":
+            return
         if rest:
             self.ui.use_theme(rest)
             self.config.theme = rest
             self.config.save("theme")
-        roles = " ".join(self.ui.paint(role, role) for role in self.ui.theme)
         self.ui.info(f"Theme: {self.config.theme}. Available: {', '.join(themes.names())}")
-        print(roles)
+        self.ui.samples()
 
     def do_vim(self, _):
         self.config.vim = not self.config.vim
@@ -290,6 +338,10 @@ class App:
         self.ui.info("Vim keys " + ("on." if self.config.vim else "off."))
 
     def do_alerts(self, rest):
+        rest = rest or self.ui.pick("When long work finishes", [("off", "do nothing"), ("bell", "ring the terminal's bell"),
+                                    ("desktop", "show a notification")], self.config.alerts)
+        if rest == "":
+            return
         if rest:
             if rest not in ("off", "bell", "desktop"):
                 raise ValueError("Choose off, bell or desktop.")
@@ -306,20 +358,23 @@ class App:
             self.ui.warn("Use !COMMAND, or !!COMMAND to show the output to the model.")
             return
         args = [os.environ.get("SHELL") or "/bin/sh", "-c", command]
-        output = bytearray()
-        process = subprocess.Popen(args, cwd=self.root, stdout=subprocess.PIPE if share else None,
-                                   stderr=subprocess.STDOUT if share else None)
+        full = self.ui.fullscreen  # the terminal is taken, so the command can't use it
+        output, decoder = bytearray(), codecs.getincrementaldecoder("utf-8")("replace")
+        process = subprocess.Popen(args, cwd=self.root, stdin=subprocess.DEVNULL if full else None,
+                                   stdout=subprocess.PIPE if share or full else None,
+                                   stderr=subprocess.STDOUT if share or full else None, start_new_session=full)
         try:
-            while share and (chunk := os.read(process.stdout.fileno(), 65536)):
-                sys.stdout.write(chunk.decode("utf-8", "replace"))
-                sys.stdout.flush()
+            while process.stdout and (chunk := os.read(process.stdout.fileno(), 65536)):
+                self.ui.output(decoder.decode(chunk))
                 output += chunk[:max(0, MAX_OUTPUT - len(output))]
             process.wait()
-        except KeyboardInterrupt:  # Ctrl-C reached the command too
+        except KeyboardInterrupt:  # Ctrl-C reached the command too, unless it's in a group of its own
             try:
+                if full:
+                    os.killpg(process.pid, signal.SIGINT)
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL) if full else process.kill()
                 process.wait()
         if process.returncode:
             self.ui.activity(f"exit {process.returncode}")
@@ -329,13 +384,22 @@ class App:
             self.ui.activity(f"added about {short(estimate(shared))} tokens to the conversation")
 
     def do_new(self, _):
-        old = self.agent
-        self.open()
-        old.tools.cleanup()
-        self.ui.info("New session.")
+        self.switch()
+        if not self.ui.fullscreen:
+            self.ui.info("New chat.")
+
+    def do_rename(self, rest):
+        if not rest:
+            raise ValueError("Use /rename NAME.")
+        self.agent.session.rename(rest)
+        self.ui.info(f"This chat is now called {Session.title(self.agent.session.dir)}.")
 
     def do_resume(self, rest):
         recent = [s for s in Session.recent(self.root) if s[0] != self.agent.session.id]
+        if not rest and recent:
+            rest = self.ui.pick("Open", [(str(i), title) for i, (_, title) in enumerate(recent, 1)])
+            if rest == "":
+                return
         if not rest:
             self.ui.info("\n".join(f"{i}. {title}  ({sid})" for i, (sid, title) in enumerate(recent, 1))
                          + "\nUse /resume N." if recent else "No earlier sessions here.")
@@ -343,27 +407,32 @@ class App:
         ids = [sid for sid, _ in recent]
         target = ids[int(rest) - 1] if rest.isdigit() and 0 < int(rest) <= len(ids) else rest
         if target not in ids:
-            raise ValueError("No such session. /resume lists them.")
-        old = self.agent
-        self.open(target)
-        old.tools.cleanup()
-        self.ui.info(f"Resumed {target}, about {self.agent.context.tokens(TOOLS):,} tokens of context.")
-        self.recap()
+            raise ValueError("No such chat. /resume lists them.")
+        self.switch(target)
+        if not self.ui.fullscreen:
+            self.ui.info(f"Resumed {target}, about {self.agent.context.tokens(TOOLS):,} tokens of context.")
+            self.recap()
 
     def recap(self) -> None:
         """Show where a reopened session left off."""
-        for role in ("user", "assistant"):
-            texts = [text_of(e.item) for e in self.agent.context.entries if e.item.get("role") == role
-                     and (role == "assistant" or typed(e.item))]
+        blocks = replay(saved_events(self.agent.session.events))
+        for kind, who in (("user", "You"), ("reply", "xeode")):
+            texts = [b.text for b in blocks if b.kind == kind]
             if texts:
-                self.ui.activity(f"{'You' if role == 'user' else 'xeode'}: {' '.join(texts[-1].split())}")
+                self.ui.activity(f"{who}: {' '.join(texts[-1].split())}")
 
     def do_model(self, rest):
-        if not rest:
-            models = "\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in self.client.models())
-            self.ui.info(f"{models}\nCurrent: {self.agent.model}")
+        models = self.client.models()
+        rest = rest or self.ui.pick("Model", [(m["slug"], m.get("display_name", "")) for m in models], self.agent.model)
+        if rest == "":
             return
-        if rest not in [m["slug"] for m in self.client.models()]:
+        if not rest:
+            self.ui.info("\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in models)
+                         + f"\nCurrent: {self.agent.model}")
+            return
+        if rest == self.agent.model:
+            return
+        if rest not in [m["slug"] for m in models]:
             raise ValueError(f"{rest} isn't available on this account. /model lists the choices.")
         self.agent.set_model(rest)
         self.config.model = rest
@@ -371,6 +440,9 @@ class App:
         self.ui.info(f"Using {rest}. The next request can't reuse the old model's cache.")
 
     def do_effort(self, rest):
+        rest = rest or self.ui.pick("Reasoning effort", [(e, "") for e in EFFORTS], self.agent.session.settings["effort"])
+        if rest == "":
+            return
         if rest:
             if rest not in EFFORTS:
                 raise ValueError("Choose from " + ", ".join(EFFORTS))
@@ -406,15 +478,26 @@ class App:
         done = self.ask(text, action)
         after = self.agent.spent
         if requests := after.requests - before.requests:
-            self.ui.activity(f"{short(after.fresh - before.fresh)} new tokens, {short(after.cached - before.cached)} "
-                             f"cached, {requests} request{'s' * (requests > 1)}, {time.monotonic() - began:.0f}s")
+            self.ui.summary(f"{short(after.fresh - before.fresh)} new tokens, {short(after.cached - before.cached)} "
+                            f"cached, {requests} request{'s' * (requests > 1)}, {time.monotonic() - began:.0f}s")
         if done and not action and self.agent.tools.planning:
-            self.ui.activity("Plan mode: /go carries this out, or reply to change it.")
+            self.ui.summary("Plan mode: /go carries this out, or reply to change it.")
         self.ui.alert("Finished" if done else "Stopped")
 
     def names(self) -> dict[str, str]:
         """Every slash command and what it does."""
         return {n: c.about for n, c in self.custom.items()} | {n: about for n, (_, about) in COMMANDS.items()}
+
+    def handle(self, line: str) -> bool:
+        """Do what one line of input asks. Returns False to quit."""
+        self.custom = commands.load(self.root)
+        if line.startswith("/") and re.match(r"/[\w-]+(\s|$)", line):
+            return self.command(line)
+        if line.startswith("!"):
+            self.shell(line)
+        elif line:
+            self.work(line)
+        return True
 
     def loop(self) -> None:
         from . import prompt
@@ -429,14 +512,19 @@ class App:
                 continue
             except EOFError:
                 break
-            if line.startswith("/") and re.match(r"/[\w-]+(\s|$)", line):
-                if not self.command(line):
-                    break
-            elif line.startswith("!"):
-                self.shell(line)
-            elif line:
-                self.work(line)
-        self.agent.tools.cleanup()
+            if not self.handle(line):
+                break
+
+
+def sign_in(auth: Auth, client: Client, config: Config, ui: Terminal, *, new: bool = False) -> None:
+    first = auth.account() is None
+    record = auth.login(new_account=new)
+    ui.info(f"Signed in as {record.get('email') or 'your account'}.")
+    auth.access_token()  # explains what to do if plan use wasn't allowed
+    if first or new:
+        ui.info(f"You're using your ChatGPT plan. Requests in xeode count toward it. Manage usage: {USAGE_URL}")
+    if not config.model:
+        choose_model(client, config, ui)
 
 
 def choose_model(client: Client, config: Config, ui: Terminal) -> None:
@@ -496,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-c", "--continue", dest="last", action="store_true", help="reopen the latest session")
     parser.add_argument("--auto", action="store_true",
                         help="don't ask before project edits and sandboxed commands (network still asks)")
+    parser.add_argument("--plain", action="store_true", help="scroll in the terminal instead of filling it")
     parser.add_argument("--new", action="store_true", help="with login: add another account")
     parser.add_argument("--model", help="use this model for this run")
     parser.add_argument("--effort", choices=EFFORTS, help="use this effort for this run")
@@ -510,14 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     client = Client(auth, http)
     try:
         if args.action == "login":
-            first = auth.account() is None
-            record = auth.login(new_account=args.new)
-            ui.info(f"Signed in as {record.get('email') or 'your account'}.")
-            auth.access_token()  # explains what to do if plan use wasn't allowed
-            if first or args.new:
-                ui.info(f"You're using your ChatGPT plan. Requests in xeode count toward it. Manage usage: {USAGE_URL}")
-            if not config.model:
-                choose_model(client, config, ui)
+            sign_in(auth, client, config, ui, new=args.new)
             return 0
         if args.action == "logout":
             confirmed = auth.logout()
@@ -527,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "models":
             ui.info("\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in client.models()))
             return 0
+        if not args.action and ui.interactive and auth.account() is None:
+            input("Welcome to xeode. Press Enter to sign in with ChatGPT in your browser. ")
+            sign_in(auth, client, config, ui)
         auth.access_token()
         if not (args.model or config.model):
             choose_model(client, config, ui)
@@ -537,6 +622,12 @@ def main(argv: list[str] | None = None) -> int:
         root = git_root(cwd) or cwd
         if root == Path.home().resolve():
             raise SystemExit("Start xeode inside a project folder, not your home folder.")
+        full = ui.interactive and sys.stdout.isatty() and not args.plain and os.environ.get("TERM") != "dumb"
+        if full:
+            from .screen import Screen
+            ui = Screen(auto=args.auto)
+            ui.use_theme(config.theme)
+            ui.alerts, ui.alert_after = config.alerts, config.alert_after
         app = App(client, config, ui, root)
         recent = Session.recent(root, 1) if args.last else []
         app.open(recent[0][0] if recent else None)
@@ -549,6 +640,11 @@ def main(argv: list[str] | None = None) -> int:
             app.agent.tools.cleanup()
             ui.warn(app.agent.spent.line())
             return 0 if done else 1
+        if full:
+            ui.run(app)
+            app.close()
+            print("Your chats are saved. Start xeode here again to pick one up.")
+            return 0
         home_dir = Path.home().resolve()
         folder = f"~/{root.relative_to(home_dir)}" if root.is_relative_to(home_dir) else str(root)
         ui.welcome(f"xeode {__version__}", [folder, f"{app.agent.model} {app.agent.session.settings['effort']}",
@@ -558,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         elif earlier := [title for sid, title in Session.recent(root, 2) if sid != app.agent.session.id]:
             ui.activity(f"Last session: {earlier[0]} (/resume 1)")
         app.loop()
+        app.close()
         return 0
     except (AuthError, ApiError, ValueError) as e:
         ui.warn(str(e))

@@ -6,12 +6,12 @@ import platform
 import re
 import time
 
-from . import codemap, mentions, usage
+from . import codemap, mentions, record, usage
 from .api import ApiError, Client
 from .config import Config
 from .context import AUTO, CALLS, Entry, has_image, item_tokens, message, result, text_of, typed
-from .journal import Journal
-from .output import estimate, preview
+from .journal import Journal, git_root
+from .output import clip_line, estimate, preview
 from .prompts import CHECK_OFF, CHECK_ON, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SUMMARY_REQUEST, TOOLS
 from .session import Failures, Session, project_dir
 from .tools import Toolbox, ToolError
@@ -42,6 +42,7 @@ class Agent:
         self._checked = 0  # changes this turn that the automatic check has seen
         if not self.context.prefix:
             session.reset(self._prefix(), [])
+        if "model" not in session.settings:  # new, or it was cut short while being created
             session.set(model=config.model, effort=config.effort,
                         budget=config.budget, agents=self._agents_hash())
 
@@ -66,8 +67,14 @@ class Agent:
     def _prefix(self) -> list[dict]:
         """Rules first (same for every project), then project notes."""
         root = self.session.root
-        parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}"]
-        if agents := self._agents_text():
+        # Without this line the model searches for them, on most messages.
+        files = self.tools.files(root) if git_root(root) else root.glob("*/AGENTS.md")  # a plain folder can be huge
+        others = [clip_line(" ".join(str(p.relative_to(root)).split()), 100) for p in files if p.name == "AGENTS.md" and p.parent != root]
+        agents = self._agents_text()
+        where = [*(["below"] if agents else []), *others[:20]]
+        parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}\n"
+                 f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
+        if agents:
             parts.append("AGENTS.md:\n" + self._limited("AGENTS.md", agents, self.config.agents_tokens))
         try:
             plan = (root / "PLAN.md").read_text(errors="replace").strip()
@@ -174,7 +181,9 @@ class Agent:
     def _confirm_cost(self, new: list[dict]) -> None:
         """Ask before a message that will send a lot at the full, uncached rate."""
         added = sum(map(item_tokens, new))
-        resent = self.context.tokens(TOOLS) if self.cold else self.context.uncached(TOOLS)
+        resent = self.context.uncached(TOOLS)
+        if self.cold:
+            resent = self.context.tokens(TOOLS) - max(self._shorter()[1], 0)
         limit = self.config.warn_tokens
         if not limit or added + resent < limit:
             return
@@ -191,9 +200,8 @@ class Agent:
         self._confirm_cost(new)
         self.journal.begin_turn()
         self._checked = 0
-        if self.cold and self.context.tokens(TOOLS) > self.config.cold_compact_at:
-            self.ui.warn("The cached context has probably expired; summarizing it is cheaper than resending it.")
-            self.compact(cold=True)
+        if self.cold:
+            self._shorten()
         self._tell()
         self.session.add(new[:1], turn=self.journal.turn)
         if new[1:]:
@@ -205,15 +213,18 @@ class Agent:
                 self.compact(working=True)
             reply = self._request()
             calls = [item for item in reply.items if item.get("type") in CALLS]
-            if calls:
-                self._run_calls(calls)
+            text = self._run_calls(calls) if calls else reply.text
+            if calls and not text:
                 continue
             problem = self._auto_check()
             if not problem:
-                return reply.text
+                if calls:
+                    self.ui.stream(text)
+                    self.ui.end_stream()
+                return text
             if fixes == self.config.check_retries:
                 self.ui.warn("The check still fails. Say continue to keep trying.")
-                return reply.text
+                return text
             fixes += 1
             self.session.add([message("user", problem)])
         raise Stopped(f"Paused after {self.config.max_steps} steps. Say continue to keep going.")
@@ -288,27 +299,53 @@ class Agent:
                                               "after this point were kept. Read them again before relying on them.")])
         return restored
 
-    def _run_calls(self, calls: list[dict]) -> None:
+    def _run_calls(self, calls: list[dict]) -> str:
+        """Returns the closing message if the model wrote one in advance and its check passed."""
+        self.tools.closing = ""
         for i, call in enumerate(calls):
             try:
                 output = self.tools.call(call)
             except KeyboardInterrupt:
                 self.session.add([result(c, "stopped by the user") for c in calls[i:]])
                 raise
-            self.session.add([result(call, output)])
+            closing = self.tools.closing if len(calls) == 1 else ""
+            self.session.add([result(call, output)], **({"closing": closing} if closing else {}))
+        return closing
 
     # -- compaction -------------------------------------------------------
 
-    def compact(self, *, working: bool = False, cold: bool = False) -> bool:
+    def _shorter(self) -> tuple[str, int]:
+        """The session as a record made without the model, and the tokens it would save."""
+        entries = self.context.entries
+        text = record.make(entries, self.config.record_tokens)
+        return text, sum(e.tokens for e in entries) - estimate(text)
+
+    def _shorten(self) -> None:
+        """After a break nothing is cached, so sending less costs nothing extra. Everything stays searchable in @log."""
+        text, saved = self._shorter()
+        if saved < self.config.cold_saves:
+            return
+        self._restart(self._notes(text, record.HANDLED))
+        self.ui.warn(f"The cache has expired, so old output and code were left out: about {saved:,} tokens less to send. The full log is kept.")
+
+    def _restart(self, notes: str) -> None:
+        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False)
+        self.session.reset(self._prefix(), [message("user", notes)])
+        self._tell()
+        self.tools.forget()
+
+    def _notes(self, text: str, last: str) -> str:
+        pinned = [text_of(e.item) for e in self.context.entries if e.pinned]
+        return "\n\n".join([record.START, text,
+                            *([record.PINNED + "\n" + "\n---\n".join(pinned)] if pinned else []), last])
+
+    def compact(self, *, working: bool = False) -> bool:
         """Replace history with a summary. Everything stays searchable in @log."""
         if not self.context.entries:
             return False
         before = self.context.tokens(TOOLS)
         body = self.body() | {"tool_choice": "none", "reasoning": {"effort": "low"}}
         body["input"] = body["input"] + [message("user", SUMMARY_REQUEST)]
-        if cold and model_version(self.model) >= (5, 6):
-            # Nothing will reuse this prefix, so don't pay to cache it.
-            body["prompt_cache_options"] = {"mode": "explicit"}
         try:
             summary = self._send(body, "compact").text.strip()
         except ApiError as e:
@@ -321,10 +358,7 @@ class Agent:
             self._compact_after = int(before * 1.25)
             self.ui.warn(f"Couldn't summarize, so the full context was kept: {reason}")
             return False
-        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False)
-        self.session.reset(self._prefix(), [message("user", self._carry_over(summary, working))])
-        self._tell()
-        self.tools.forget()
+        self._restart(self._carry_over(summary, working))
         after = self.context.tokens(TOOLS)
         self._compact_after = max(self.config.compact_at, int(after * 1.5))
         self.ui.warn(f"Context summarized: about {before:,} to {after:,} tokens. The full log is kept.")
@@ -332,24 +366,17 @@ class Agent:
 
     def _carry_over(self, summary: str, working: bool) -> str:
         entries = self.context.entries
-        pinned = [text_of(e.item) for e in entries if e.pinned]
         users, budget = [], KEEP_USER_TOKENS
         for entry in reversed(entries):
             if not typed(entry.item) or entry.pinned:
                 continue
             text = text_of(entry.item)
-            if text.startswith("Notes from earlier in this session"):
+            if text.startswith(record.START):
                 continue  # the new summary covers the old one
             budget -= estimate(text)
             if budget < 0 and users:
                 break
             users.append(text)
-        parts = ["Notes from earlier in this session (full conversation: @log).", summary]
-        if pinned:
-            parts.append("Pinned by the user, word for word:\n" + "\n---\n".join(pinned))
         if users:
-            parts.append("The user's recent messages, oldest first, word for word:\n"
-                         + "\n---\n".join(reversed(users)))
-        parts.append("The last message is still in progress. Continue from the notes." if working
-                     else "Those messages were already handled. Wait for the next one.")
-        return "\n\n".join(parts)
+            summary += "\n\nThe user's recent messages, oldest first, word for word:\n" + "\n---\n".join(reversed(users))
+        return self._notes(summary, "The last message is still in progress. Continue from the notes." if working else record.HANDLED)

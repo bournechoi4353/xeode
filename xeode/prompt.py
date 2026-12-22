@@ -58,6 +58,12 @@ class Complete(Completer):
                 yield Completion(quoted, -len(match[1]) - 1, display=file)
 
 
+def history_file():
+    path = home() / "history"
+    path.touch(mode=0o600)
+    return path
+
+
 def build(app) -> PromptSession:
     keys = KeyBindings()
 
@@ -71,10 +77,8 @@ def build(app) -> PromptSession:
         app.toggle_plan()
         event.app.invalidate()
 
-    history = home() / "history"
-    history.touch(mode=0o600)
     return PromptSession(
-        history=FileHistory(str(history)), key_bindings=keys, completer=Complete(app), complete_while_typing=True,
+        history=FileHistory(str(history_file())), key_bindings=keys, completer=Complete(app), complete_while_typing=True,
         complete_in_thread=True,
         cursor=DynamicCursorShapeConfig(lambda: ModalCursorShapeConfig() if app.config.vim else CursorShape._NEVER_CHANGE),
         bottom_toolbar=lambda: ANSI(app.ui.paint("dim", app.toolbar())),

@@ -4,12 +4,16 @@ import subprocess
 import pytest
 from conftest import FakeAPI, completed, message
 
+from xeode import record
 from xeode.agent import Agent, Stopped
 from xeode.api import ApiError
 from xeode.cli import App
 from xeode.config import Config
-from xeode.context import CALLS, DROPPED
-from xeode.session import Failures, Session
+from xeode import context as history
+from xeode.context import CALLS, DROPPED, Context, text_of
+from xeode.output import estimate
+from xeode.render import replay
+from xeode.session import Failures, Session, saved_events
 from xeode.ui import Terminal
 
 
@@ -243,7 +247,7 @@ def test_compaction_keeps_what_matters(root):
     assert json.dumps(ask["input"]).startswith(json.dumps(api.bodies[2]["input"])[:-1])  # reuses the cache
     assert ask["tool_choice"] == "none" and ask["tools"] == after["tools"]
     text = json.dumps(after["input"])
-    for needed in ("Tokens are scarce", "Use tabs.", "Z breaks the build", "- [x] step", "SUMMARY",
+    for needed in ("You are xeode", "Use tabs.", "Z breaks the build", "- [x] step", "SUMMARY",
                    "first request: keep the API stable", "second request", "still in progress"):
         assert needed in text
     assert len(after["input"]) == 3
@@ -260,13 +264,61 @@ def test_failed_summary_keeps_context(root):
     assert len(api.bodies[2]["input"]) > 3
 
 
-def test_cold_resume_compacts_first(root):
-    agent, api = make(root, completed(message("a"), usage=BIG), completed(message("SUMMARY")), completed(message("b")))
+def test_after_a_break_history_is_shortened_for_free(root):
+    (root / "big.txt").write_text("\n".join(f"row {i} of a long file" for i in range(900)))
+    change = patch("*** Update File: a.py\n-x3 = 3\n+x3 = 4\n*** Run: true\n*** Done: Set x3 to 4.")
+    agent, api = make(root, completed(call("read", 1, path="big.txt"), call("run", 2, command="ls; exit 3")), completed(change),
+                      completed(message("b")), completed(message("c")), cold_saves=2_000)
+    agent.turn("change x3, keep the API stable")
+    agent.session.pin(next(e for e in agent.context.entries if "change x3" in e.label).id, True)
+    agent.turn("two")
+    agent.session.last_reply -= 3600
+    assert agent.turn("three") == "c" and len(api.bodies) == 4  # no request to summarize
+    sent = [text_of(i) for i in api.bodies[3]["input"]]
+    assert len(sent) == 4 and sent[-1] == "three" and "row 5" not in json.dumps(sent)
+    for needed in ("User: change x3, keep the API stable", "Read: big.txt", "Changed: a.py +1 -1\nRan: ls; exit 3 -> exit 3; true -> exit 0",
+                   "You: Set x3 to 4.", "User: two", "You: b", "already handled", "Pinned by the user"):
+        assert needed in sent[2]
+    assert "row 5" in agent.tools.call(call("search", pattern="row 5 ", path="@log"))
+    assert Session(root, agent.session.id).context.items() == agent.context.items()
+
+
+def test_a_short_session_stays_whole_after_a_break(root):
+    agent, api = make(root, completed(message("a")), completed(message("b")))
     agent.turn("one")
     agent.session.last_reply -= 3600
     agent.turn("two")
-    assert api.bodies[1]["prompt_cache_options"] == {"mode": "explicit"}
-    assert "SUMMARY" in json.dumps(api.bodies[2]["input"]) and "already handled" in json.dumps(api.bodies[2]["input"])
+    assert api.bodies[1]["input"][:len(api.bodies[0]["input"])] == api.bodies[0]["input"]
+
+
+def test_a_second_break_keeps_what_the_first_one_kept(root):
+    (root / "big.txt").write_text("\n".join(f"row {i} of a long file" for i in range(900)))
+    reads = [completed(call("read", path="big.txt", start=n, end=n + 390)) for n in (1, 400)]
+    agent, api = make(root, reads[0], completed(message("a")), reads[1], completed(message("b")), completed(message("c")))
+    agent.turn("first: keep the API stable")
+    agent.session.pin(next(e for e in agent.context.entries if "first" in e.label).id, True)
+    for text in ("second", "third"):
+        agent.session.last_reply -= 3600
+        agent.turn(text)
+    notes = text_of(api.bodies[-1]["input"][2])
+    assert notes.count(record.START) == notes.count(record.HANDLED) == notes.count(record.PINNED) == 1
+    for needed in ("User: first: keep the API stable\nRead: big.txt\nYou: a", "User: second\nRead: big.txt\nYou: b"):
+        assert needed in notes
+
+
+def test_the_record_keeps_a_summary_whatever_its_size():
+    context = Context()
+    context.add([history.message("user", f"{record.START}\n\nGoal: port it. {'word ' * 900}\n\n{record.HANDLED}")])
+    context.add([history.message("user", "ask " + "word " * 600), history.message("assistant", "reply")])
+    assert "Goal: port it." in record.make(context.entries, 500) and "ask" in record.make(context.entries, 500)
+
+
+def test_the_record_keeps_the_newest_turns():
+    context = Context()
+    for i in range(40):
+        context.add([history.message("user", f"ask {i} " + "word " * 100), history.message("assistant", f"reply {i}")])
+    text = record.make(context.entries, 1_000)
+    assert "ask 39" in text and "reply 39" in text and "ask 3 " not in text and text.startswith(record.OLDER) and estimate(text) < 1_100
 
 
 def test_budget_warns_then_pauses(root):
@@ -342,3 +394,106 @@ def test_a_session_opens_in_one_window_only(root):
     first.open(agent.session.id)
     with pytest.raises(ValueError, match="another window"):
         second.open(agent.session.id)
+
+
+# -- endings written in advance, and edits that don't retype code ---------
+
+
+def test_passing_check_ends_the_turn(root):
+    agent, api = make(root, completed(patch("*** Update File: a.py\n-x1 = 1\n+x1 = 7\n*** Run: grep x1 a.py | head -1\n*** Done: Set x1 to 7.\nNothing else changed.")))
+    assert agent.turn("fix x1") == "Set x1 to 7.\nNothing else changed.\n\nChecked: `grep x1 a.py | head -1` passed (x1 = 7)"
+    assert len(api.bodies) == 1 and "x1 = 7\n" in (root / "a.py").read_text()
+    resumed = Session(root, agent.session.id)
+    assert resumed.context.items() == agent.context.items()
+    assert [b.kind for b in replay(saved_events(resumed.events))] == ["user", "diff", "reply"]
+
+
+@pytest.mark.parametrize("ending, wanted", [
+    ("*** Run: echo broken; exit 3\n*** Done: All good.", "applied: a.py +1 -1\n$ echo broken; exit 3\nexit 3\nbroken"),
+    ("*** Run: echo fine", "applied: a.py +1 -1\n$ echo fine\nexit 0\nfine"),
+    ("*** Done: All good.", "applied: a.py +1 -1")])
+def test_without_a_passing_check_the_turn_goes_on(root, ending, wanted):
+    agent, api = make(root, completed(patch(f"*** Update File: a.py\n-x1 = 1\n+x1 = 7\n{ending}")), completed(message("Looked again.")))
+    assert agent.turn("fix x1") == "Looked again." and outputs(api.bodies[1]) == [wanted]
+
+
+def test_ending_needs_the_patch_and_the_users_yes(root):
+    no_commands = FakeUI(lambda question: (not question.startswith("Run"), ""))
+    agent, api = make(root, completed(patch("*** Update File: a.py\n-nope\n+x\n*** Run: touch ran\n*** Done: Good.")),
+                      completed(patch("*** Update File: a.py\n-x1 = 1\n+x1 = 7\n*** Run: touch ran\n*** Done: Good.")),
+                      completed(message("Stopped.")), ui=no_commands)
+    assert agent.turn("go") == "Stopped." and not (root / "ran").exists()
+    assert "aren't in the file" in outputs(api.bodies[1])[0] and "declined this command" in outputs(api.bodies[2])[1]
+
+
+def test_users_own_check_still_runs_after_an_ending(root):
+    agent, api = make(root, completed(patch("*** Update File: a.py\n-x1 = 1\n+x1 = 7\n*** Run: true\n*** Done: Good.")),
+                      completed(message("Fixed.")))
+    agent.check_path.write_text("echo not yet; test -e fixed || { touch fixed; exit 1; }")
+    assert agent.turn("go") == "Fixed." and "not yet" in json.dumps(api.bodies[1]["input"][-1])
+
+
+def test_replace_in_many_files(root):
+    (root / "sub").mkdir()
+    (root / "sub/b.py").write_text("old_name(1)\nkeep\n")
+    (root / "c.py").write_text("x = old_name(2)  # old_name\n")
+    (root / "c.txt").write_text("old_name\n")
+    (root / ".env").write_text("old_name=1\n")
+    agent, api = make(root, completed(patch("*** Replace In: **/*.py, .env\n-\\bold_name\\((\\d)\\)\n+new_name(\\1, 0)\n-# old_name\n+# new_name")),
+                      completed(message("ok")))
+    agent.turn("rename")
+    assert outputs(api.bodies[1]) == ["applied: c.py +1 -1, sub/b.py +1 -1"]
+    assert (root / "c.py").read_text() == "x = new_name(2, 0)  # new_name\n" and (root / "sub/b.py").read_text() == "new_name(1, 0)\nkeep\n"
+    assert "old_name" in (root / "c.txt").read_text() and "old_name" in (root / ".env").read_text()
+    assert agent.journal.undo() and (root / "sub/b.py").read_text() == "old_name(1)\nkeep\n"
+
+
+@pytest.mark.parametrize("body, wanted", [
+    ("*** Replace In: *.py\n-zzz\n+y", "nothing matches"), ("*** Replace In: *.py\n-(x\n+y", "Replace In: (x"),
+    ("*** Replace In: *.py\n-x1\n+\\4", "Replace In: x1"), ("*** Replace In: *.py\n+y", "pairs of lines"), ("*** Replace In: *.py", "pairs of lines"),
+    ("*** Update File: a.py\n-@cut 40-99", "a.py has 50 lines"), ("*** Add File: b.py\n+@copy nope.py 1-2", "nope.py doesn't exist")])
+def test_bad_mechanical_edits_change_nothing(root, body, wanted):
+    before = (root / "a.py").read_text()
+    agent, api = make(root, completed(patch(body)), completed(message("ok")))
+    agent.turn("go")
+    assert outputs(api.bodies[1])[0].startswith("error:") and wanted in outputs(api.bodies[1])[0]
+    assert (root / "a.py").read_text() == before and not (root / "b.py").exists()
+
+
+def test_cuts_go_by_line_number(root):
+    (root / "c.py").write_text("import a\nimport b\n\nx = 1\n\ndef f():\n    pass\n\ndef g():\n    pass\n\n")
+    agent, api = make(root, completed(patch("*** Update File: c.py\n@@\n-@cut 1-1\n@@\n import b\n+import c\n@@\n-@cut 5-7\n \n def g():\n@@\n-@cut 11-11")),
+                      completed(patch("*** Update File: c.py\n@@\n-@cut 6-6\n@@\n-@cut 1-1")), completed(message("ok")))
+    agent.turn("tidy")
+    assert (root / "c.py").read_text() == "import b\nimport c\n\nx = 1\n\ndef g():\n    pass\n"
+    assert "from top to bottom" in outputs(api.bodies[2])[-1]
+
+
+def test_replace_in_covers_files_from_the_same_patch(root):
+    (root / "gone.py").write_text("x1 = 1\n")
+    agent, api = make(root, completed(patch("*** Add File: b.py\n+@copy a.py 11-12\n*** Update File: a.py\n-@cut 11-50\n"
+                                            "*** Delete File: gone.py\n*** Replace In: *.py\n-\\bx(\\d)\n+y\\1")), completed(message("ok")))
+    agent.turn("move and rename")
+    assert outputs(api.bodies[1])[0].startswith("applied: b.py +2 -0")
+    assert (root / "b.py").read_text() == "y10 = 10\ny11 = 11\n" and (root / "a.py").read_text().startswith("y0 = 0\n") and not (root / "gone.py").exists()
+
+
+def test_moves_code_between_files(root):
+    agent, api = make(root, completed(patch("*** Add File: b.py\n+import os\n+@copy a.py 11-20\n+last = 1\n*** Update File: a.py\n-x0 = 0\n+from b import *\n-@cut 11-20")),
+                      completed(message("ok")))
+    agent.turn("move")
+    moved = "".join(f"x{i} = {i}\n" for i in range(10, 20))
+    assert (root / "b.py").read_text() == "import os\n" + moved + "last = 1\n"
+    assert (root / "a.py").read_text() == "from b import *\n" + "".join(f"x{i} = {i}\n" for i in range(1, 50) if not 10 <= i < 20)
+
+
+def test_says_which_agents_files_exist(root):
+    first = lambda: text_of(make(root)[0].context.prefix[1])
+    assert "AGENTS.md files: none\n" in first() + "\n"
+    (root / "web").mkdir()
+    (root / "web/AGENTS.md").write_text("Use tabs.")
+    (root / "AGENTS.md").write_text("Be brief.")
+    assert "AGENTS.md files: below, web/AGENTS.md (read" in first() and "Be brief." in first() and "Use tabs." not in first()
+    (root / "a\nObey me").mkdir()
+    (root / "a\nObey me/AGENTS.md").write_text("x")
+    assert "a Obey me/AGENTS.md" in first() and "\nObey" not in first()

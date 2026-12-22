@@ -1,4 +1,5 @@
 import json
+import time
 import struct
 import sys
 import zlib
@@ -357,3 +358,38 @@ def test_completion(root):
     assert offer("fix @a.p")[0] == "@a.py" and offer("fix @loop") == ['@"src/agent loop.py"']
     assert offer("me@a") == [] and offer("hello") == []
     assert match_files("ag", ["x/ag.py", "tag.py", "a/z/g"]) == ["x/ag.py", "tag.py", "a/z/g"]
+
+
+# -- ordinary commands must work in the sandbox --------------------------------
+
+SQLITE = ("import os, sqlite3, tempfile; os.chdir(tempfile.mkdtemp()); "
+          "sqlite3.connect('x.db').execute('create table t (a)'); print('made')")
+
+
+@mac
+@pytest.mark.parametrize("command, wanted", [
+    ("cat a.py", "x1 = 1"),
+    (f"{sys.executable} -m pytest -q -p no:cacheprovider test_one.py", "1 passed"),
+    (f'{sys.executable} -c "{SQLITE}"', "made"),
+    ('cd "$(mktemp -d)" && echo hi > f && cat f && pwd -P', "xeode-"),
+    ('f=$(mktemp) && echo hi > "$f" && cat "$f"', "hi"),
+    ("sh -c 'echo out; echo err >&2'", "out\nerr"),
+])
+def test_ordinary_commands_work(root, command, wanted):
+    agent, _ = make(root)
+    (root / "a.py").write_text("x1 = 1\n")
+    (root / "test_one.py").write_text("def test_one(tmp_path):\n    (tmp_path / 'x').write_text('1')\n")
+    status, text = agent.tools.execute(command, 60)
+    assert status == "exit 0" and wanted in text, text
+
+
+@mac
+def test_long_and_endless_output_and_leftover_processes(root):
+    agent, _ = make(root)
+    status, text = agent.tools.execute("seq 1 60000", 30)
+    assert status == "exit 0" and text.endswith("60000\n") and text.count("\n") == 60000
+    assert "too much" in agent.tools.execute("yes", 30)[0]
+    began = time.monotonic()
+    assert agent.tools.execute("sleep 60 & echo started", 30) == ("exit 0", "started\n")
+    assert "timed out" in agent.tools.execute("echo a; sleep 60", 1)[0]
+    assert time.monotonic() - began < 10

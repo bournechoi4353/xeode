@@ -63,24 +63,30 @@ request. Settings are in `~/.xeode/config.toml`.
 
 ## Compared with Codex
 
-Same prompts, same model (`gpt-6.2-sol`, medium effort), two runs each, December 2026.
-Both solved every task, except that one of xeode's two language runs failed 1 of 35 hidden checks. "New" is uncached input plus output.
+Averages for the same prompts and model (`gpt-6.2-sol`, medium effort), December 2026.
+"New" is uncached input plus output.
 
-| Task | Codex total input | xeode total input | Codex new | xeode new | Fewer new tokens |
-| --- | --- | --- | --- | --- | --- |
-| Fix a bug | 158,084 | 37,512 | 16,546 | 9,098 | 45% |
-| Add a feature | 159,306 | 24,594 | 14,634 | 6,388 | 56% |
-| Fix a failing test, noisy output | 126,915 | 16,580 | 16,740 | 6,004 | 64% |
-| Fix four bugs in Django's source | 1,038,679 | 158,494 | 47,155 | 21,820 | 54% |
-| Add a field type across Django | 994,672 | 241,386 | 59,544 | 25,448 | 57% |
-| Write a spreadsheet engine from nothing | 263,462 | 169,820 | 33,498 | 26,577 | 21% |
-| Write a small programming language | 212,442 | 95,300 | 28,976 | 21,380 | 26% |
-| Write a room booking web service | 435,956 | 229,567 | 45,974 | 29,802 | 35% |
-| Write a small version control tool | 572,674 | 373,274 | 43,244 | 40,328 | 7% |
+| Task | Runs each | Codex total input | xeode total input | Codex new | xeode new | Fewer new tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| Fix a bug | 2 | 158,084 | 27,315 | 16,546 | 7,124 | 57% |
+| Add a feature | 2 | 159,306 | 14,273 | 14,634 | 4,890 | 67% |
+| Fix a failing test, noisy output | 2 | 126,915 | 24,714 | 16,740 | 5,972 | 64% |
+| Fix four bugs in Django's source | 2 | 1,038,679 | 173,262 | 47,155 | 22,478 | 52% |
+| Add a field type across Django | 2 | 994,672 | 146,990 | 59,544 | 22,265 | 63% |
+| Write a spreadsheet engine | 2 | 263,462 | 102,215 | 33,498 | 24,578 | 27% |
+| Write a small programming language | 4 | 226,552 | 72,224 | 28,600 | 22,926 | 20% |
+| Write a room booking web service | 4 | 411,326 | 142,879 | 44,716 | 29,550 | 34% |
+| Write a small version control tool | 4 | 498,928 | 136,474 | 40,632 | 31,328 | 23% |
 
-Savings are smallest when most of the work is writing new code; in one of the two
-version control runs xeode used 8% more than Codex. Two runs each is few, so expect your numbers to differ. OpenAI doesn't publish
-how tokens map to plan limits. Repeat it with `bench/compare.py`; it uses your allowance.
+In these runs xeode's most expensive run of each task used fewer new tokens than Codex's
+cheapest. That isn't guaranteed: an earlier version lost one run, and the model takes a
+different path each time. Savings are smallest when most of the work is writing new code.
+
+Hidden checks: Codex passed them all. One of xeode's four language runs failed 1 of 35; it
+refused to add a new key to a map, which the prompt left open.
+
+OpenAI doesn't publish how tokens map to plan limits. Repeat this with `bench/compare.py`;
+it uses your allowance.
 
 ## Develop
 

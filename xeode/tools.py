@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import ContextManager, Protocol
@@ -359,6 +360,7 @@ class Toolbox:
                                    writable=self.config.writable_paths, readonly=self.planning)
         except sandbox.SandboxUnavailable as e:
             raise ToolError(str(e))
+        self.session.tmp.mkdir(exist_ok=True, mode=0o700)  # the system may tidy it away
         self._checkpoint()
         before, began = self.journal.snapshot(), time.monotonic()
         try:
@@ -388,32 +390,38 @@ class Toolbox:
         return "\n".join(parts)
 
     def _execute(self, args: list[str], timeout: int) -> tuple[str, str]:
-        raw = self.session.dir / "running.txt"
-        status = ""
-        with open(raw, "wb") as sink:
-            process = subprocess.Popen(args, cwd=self.root, env=sandbox.environment(self.session.tmp),
-                                       stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+        # A pipe, not a file: the sandbox can't touch ~/.xeode, which broke cat and pytest when output went there.
+        process = subprocess.Popen(args, cwd=self.root, env=sandbox.environment(self.session.tmp),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        output, status = bytearray(), ""
+
+        def collect():
+            while data := process.stdout.read1(65536):
+                if len(output) <= MAX_OUTPUT:
+                    output.extend(data)
+
+        reader = threading.Thread(target=collect, daemon=True)
+        reader.start()
+        try:
+            deadline = time.monotonic() + timeout
+            while process.poll() is None:
+                if time.monotonic() > deadline:
+                    status = f"timed out after {timeout}s and was stopped"
+                    break
+                if len(output) > MAX_OUTPUT:
+                    status = "stopped: too much output"
+                    break
+                time.sleep(0.02)
+        finally:
+            # Also ends anything the command left running in the background.
             try:
-                deadline = time.monotonic() + timeout
-                while process.poll() is None:
-                    if time.monotonic() > deadline:
-                        status = f"timed out after {timeout}s and was stopped"
-                        break
-                    if raw.stat().st_size > MAX_OUTPUT:
-                        status = "stopped: too much output"
-                        break
-                    time.sleep(0.02)
-            finally:
-                # Also ends anything the command left running in the background.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                process.wait()
-        text = raw.read_bytes().decode("utf-8", "replace")
-        raw.unlink()
-        return text, status or f"exit {process.returncode}"
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+        reader.join(2)  # a process that left the group can hold the pipe open
+        return bytes(output).decode("utf-8", "replace"), status or f"exit {process.returncode}"
 
     # -- memory -----------------------------------------------------------
 
@@ -424,4 +432,3 @@ class Toolbox:
 
     def cleanup(self) -> None:
         shutil.rmtree(self.session.tmp, ignore_errors=True)
-        self.session.tmp.mkdir(parents=True, exist_ok=True, mode=0o700)

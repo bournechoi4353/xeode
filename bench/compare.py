@@ -146,11 +146,11 @@ def report() -> None:
         row = json.loads(line)
         groups[row["task"], row["tool"], row["model"], row["effort"]].append(row)
     print("Averages. 'new' is uncached input plus output.")
-    print(f"{'task':<16}{'tool':<7}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
+    print(f"{'task':<16}{'tool':<15}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
     for (task, tool, model, effort), rows in sorted(groups.items()):
         mean = lambda k: sum(r[k] for r in rows) / len(rows)
         new = mean("input") - mean("cached") + mean("output")
-        print(f"{task:<16}{tool:<7}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
+        print(f"{task:<16}{tool:<15}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
               f"{mean('input'):>9,.0f}{mean('cached'):>9,.0f}{mean('output'):>8,.0f}{new:>9,.0f}{mean('seconds'):>6.0f}")
 
 

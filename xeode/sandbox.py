@@ -17,6 +17,10 @@ PRIVATE_DIRS = (
 )
 PRIVATE_FILES = (".netrc", ".npmrc", ".pypirc", ".git-credentials", ".claude.json")
 
+# macOS's mktemp ignores TMPDIR when it isn't given a template, and would fail in the sandbox.
+MKTEMP = """() { local a; for a in "$@"; do case "$a" in -d|-q|-u|-dq|-qd|-du|-ud) ;; *) command mktemp "$@"; return;; esac; done
+command mktemp "$@" "${TMPDIR}tmp.XXXXXXXXXX"; }"""
+
 
 class SandboxUnavailable(Exception):
     pass
@@ -73,7 +77,7 @@ def command(script: str, root: Path, tmp: Path, *, private: Path, network=False,
 def environment(tmp: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k)}
     return env | {
-        "TMPDIR": f"{tmp}/", "XDG_CACHE_HOME": f"{tmp}/cache", "npm_config_cache": f"{tmp}/npm",
+        "TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP, "XDG_CACHE_HOME": f"{tmp}/cache", "npm_config_cache": f"{tmp}/npm",
         # Plain, quiet output costs fewer tokens.
         "NO_COLOR": "1", "TERM": "dumb", "CI": "1", "PAGER": "cat", "GIT_PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "npm_config_fund": "false",

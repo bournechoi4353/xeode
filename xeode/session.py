@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 
@@ -61,7 +62,10 @@ class Session:
         self.root = root
         self.id = session_id or time.strftime("%Y%m%d-%H%M%S-") + os.urandom(2).hex()
         self.dir = project_dir(root) / "sessions" / self.id
-        self.outputs, self.tmp = self.dir / "outputs", self.dir / "tmp"
+        self.outputs = self.dir / "outputs"
+        # Outside ~/.xeode, which commands can't see into: SQLite and others need to read the parent folders.
+        name = hashlib.sha256(str(self.dir).encode()).hexdigest()[:12]
+        self.tmp = Path(os.path.realpath(tempfile.gettempdir())) / f"xeode-{name}"
         for path in (self.outputs, self.tmp):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.events, self.transcript = self.dir / "events.jsonl", self.dir / "log.txt"

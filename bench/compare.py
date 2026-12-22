@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import heavy
+import newcode
 
 REPO = Path(__file__).resolve().parent.parent
 RESULTS = Path(__file__).with_name("results.jsonl")
@@ -80,8 +81,8 @@ def prepare(task: dict, folder: Path, django: str | None) -> None:
     import httpx
     if task.get("django"):
         shutil.copytree(django, folder, dirs_exist_ok=True)
-        (folder / ".gitignore").write_text("__pycache__/\n")
     if "django" in task or "empty" in task:
+        (folder / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
         for name, old, new in task.get("edits", []):
             source = (folder / name).read_text()
             assert source.count(old) == 1, f"benchmark edit no longer applies to {name}"
@@ -145,11 +146,11 @@ def report() -> None:
         row = json.loads(line)
         groups[row["task"], row["tool"], row["model"], row["effort"]].append(row)
     print("Averages. 'new' is uncached input plus output.")
-    print(f"{'task':<13}{'tool':<7}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
+    print(f"{'task':<16}{'tool':<7}{'model':<18}{'effort':<8}{'passed':<8}{'input':>9}{'cached':>9}{'output':>8}{'new':>9}{'secs':>6}")
     for (task, tool, model, effort), rows in sorted(groups.items()):
         mean = lambda k: sum(r[k] for r in rows) / len(rows)
         new = mean("input") - mean("cached") + mean("output")
-        print(f"{task:<13}{tool:<7}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
+        print(f"{task:<16}{tool:<7}{model:<18}{effort:<8}{sum(r['passed'] for r in rows)}/{len(rows):<6}"
               f"{mean('input'):>9,.0f}{mean('cached'):>9,.0f}{mean('output'):>8,.0f}{new:>9,.0f}{mean('seconds'):>6.0f}")
 
 
@@ -160,8 +161,9 @@ def main() -> None:
     parser.add_argument("--model")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--runs", type=int, default=1)
-    parser.add_argument("--task", choices=[*TASKS, *heavy.TASKS], action="append")
+    parser.add_argument("--task", choices=[*TASKS, *heavy.TASKS, *newcode.TASKS], action="append")
     parser.add_argument("--heavy", action="store_true")
+    parser.add_argument("--new", action="store_true", help="the programs in newcode.py")
     parser.add_argument("--django")
     parser.add_argument("--python", default=sys.executable, help="the Python the agents and checks use")
     parser.add_argument("--keep", help="save each run's changes in this folder")
@@ -173,7 +175,7 @@ def main() -> None:
     runner = {"codex": run_codex, "xeode": run_xeode}[args.tool]
     env = os.environ | {"PATH": f"{Path(args.python).parent}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
     lock = threading.Lock()
-    tasks = TASKS | heavy.TASKS
+    tasks = TASKS | heavy.TASKS | newcode.TASKS
 
     def run_task(name: str) -> None:
         for n in range(args.runs):  # one after another, so repeats don't compete
@@ -185,6 +187,9 @@ def main() -> None:
                 row = runner(args, tasks[name]["prompt"], folder, env)
                 seconds = round(time.time() - start, 1)
                 check = subprocess.run([args.python, "-c", tasks[name]["check"]], cwd=folder, capture_output=True, text=True)
+                if check.stdout.startswith('{"checks"'):
+                    score = json.loads(check.stdout)
+                    row |= {"checks": score["checks"], "ok": score["ok"], "failed": score["failed"]}
                 if check.returncode:
                     print("  check:", name, check.stderr[-400:])
                 if args.keep:
@@ -199,7 +204,7 @@ def main() -> None:
 
     # Different tasks are independent, so they run side by side.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(run_task, args.task or (heavy.TASKS if args.heavy else TASKS)))
+        list(pool.map(run_task, args.task or (heavy.TASKS if args.heavy else newcode.TASKS if args.new else TASKS)))
 
 
 if __name__ == "__main__":

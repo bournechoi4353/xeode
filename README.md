@@ -64,15 +64,22 @@ request. Settings are in `~/.xeode/config.toml`.
 ## Compared with Codex
 
 Same prompts, same model (`gpt-6.2-sol`, medium effort), two runs each, December 2026.
-Both solved every task. "New" is uncached input plus output.
+Both solved every task, except that one of xeode's two language runs failed 1 of 35 hidden checks. "New" is uncached input plus output.
 
 | Task | Codex total input | xeode total input | Codex new | xeode new | Fewer new tokens |
 | --- | --- | --- | --- | --- | --- |
 | Fix a bug | 158,084 | 37,512 | 16,546 | 9,098 | 45% |
 | Add a feature | 159,306 | 24,594 | 14,634 | 6,388 | 56% |
 | Fix a failing test, noisy output | 126,915 | 16,580 | 16,740 | 6,004 | 64% |
+| Fix four bugs in Django's source | 1,038,679 | 158,494 | 47,155 | 21,820 | 54% |
+| Add a field type across Django | 994,672 | 241,386 | 59,544 | 25,448 | 57% |
+| Write a spreadsheet engine from nothing | 263,462 | 169,820 | 33,498 | 26,577 | 21% |
+| Write a small programming language | 212,442 | 95,300 | 28,976 | 21,380 | 26% |
+| Write a room booking web service | 435,956 | 229,567 | 45,974 | 29,802 | 35% |
+| Write a small version control tool | 572,674 | 373,274 | 43,244 | 40,328 | 7% |
 
-These are small tasks and few runs, so expect your numbers to differ. OpenAI doesn't publish
+Savings are smallest when most of the work is writing new code; in one of the two
+version control runs xeode used 8% more than Codex. Two runs each is few, so expect your numbers to differ. OpenAI doesn't publish
 how tokens map to plan limits. Repeat it with `bench/compare.py`; it uses your allowance.
 
 ## Develop

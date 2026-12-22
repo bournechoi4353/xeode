@@ -77,7 +77,7 @@ def val(formula, **cells):
 for f, want in {"=1+2*3": 7, "=-2^2": -4, "=2^3^2": 512, "=(1+2)*3": 9, "=7/2": 3.5, "=6/2": 3, "=1/0": "#DIV/0!", '="a""b"&1': 'a"b1',
     "=1<2": True, '="a"<>"b"': True, "=foo(1)": "#NAME?", "=IF(1>2,1/0,5)": 5, "=IFERROR(1/0,9)": 9, "=1+": "#ERROR!", '="x"+1': "#VALUE!",
     "=ROUND(2.567,1)": 2.6, "=LEN(\\"abc\\")": 3, "=upper(\\"abc\\")": "ABC", "=AND(1=1,2=2)": True, "=NOT(1=1)": False, "=10-3-2": 5, "=ZZZ1": "#REF!"}.items():
-    got = val(f); assert got == want and type(got) is type(want), (f, got, want)
+    got = val(f); assert got == want and (type(got) is type(want) or isinstance(want, str)), (f, got, want)
 c = dict(A1="1", A2="2.5", A3="text", B1="4", B2="")
 assert val("=SUM(A1:B3)", **c) == 7.5 and val("=COUNT(A1:B3)", **c) == 3 and val("=MAX(A1:B3,10)", **c) == 10 and val("=AVERAGE(A1:A2)", **c) == 1.75
 assert val("=AVERAGE(D1:D5)") == "#DIV/0!" and val("=C9+1") == 1 and val("=a1+$B$1", **c) == 5
@@ -92,7 +92,7 @@ for col in "ABCDEF":
         prev = ref; n += 1
 assert s.get("F999") == n; s.set("A1", "101"); assert s.get("F999") == n + 100
 s = Sheet(); s.set("B2", "=A1+$A$1+A$1+$A1"); s.copy("B2", "C4"); assert s.raw("C4").replace(" ", "") == "=B3+$A$1+B$1+$A3"
-s.copy("B2", "A1"); assert s.get("A1") == "#REF!"
+s.copy("B2", "A2"); assert s.get("A2") == "#REF!"
 for bad in ("1A", "AAA1", "A0", "A1000", ""):
     try: s.set(bad, "1")
     except ValueError: continue

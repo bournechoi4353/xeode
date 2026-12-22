@@ -466,18 +466,19 @@ def probe(client: Client, config: Config, ui: Terminal) -> int:
         "basic request": base,
         "low verbosity": base | {"text": {"verbosity": "low"}},
         "tools in a namespace": base | {"tools": TOOLS},
-        "cache breakpoint (write)": base | {"input": [first, *base["input"]]},
-        "cache breakpoint (read)": base | {"input": [first, message("user", "Reply with exactly: yes")]},
+        "cache breakpoint": base | {"input": [first, *base["input"]]},
+        "cached repeat": base | {"input": [first, message("user", "Reply with exactly: yes")]},
+        "cached, new effort": base | {"reasoning": {"effort": "medium"},
+                                      "input": [first, message("user", "Reply with exactly: no")]},
         "explicit cache mode": base | {"prompt_cache_options": {"mode": "explicit"}},
-        "effort change mid-session": base | {"input": [
-            {"type": "configuration_update", "reasoning": {"effort": "medium"}}, *base["input"]]},
     }
     failed = 0
     save_state(refused=[])
+    session = f"probe-{time.time_ns()}"
     for name, body in checks.items():
         before = set(load_state().get("refused", []))
         try:
-            reply = client.complete(body)
+            reply = client.complete(body, session=session)
             usage.log(reply.usage, session="probe", project="", model=config.model, kind="probe")
             refused = set(load_state().get("refused", [])) - before
             ui.info(f"{'refused' if refused else 'ok':<9}{name}: {reply.usage.line()}")
@@ -548,7 +549,10 @@ def main(argv: list[str] | None = None) -> int:
             app.agent.tools.cleanup()
             ui.warn(app.agent.spent.line())
             return 0 if done else 1
-        ui.info(f"xeode {__version__} in {root}\nUsing ChatGPT plan. / lists commands.")
+        home_dir = Path.home().resolve()
+        folder = f"~/{root.relative_to(home_dir)}" if root.is_relative_to(home_dir) else str(root)
+        ui.welcome(f"xeode {__version__}", [folder, f"{app.agent.model} {app.agent.session.settings['effort']}",
+                                            "Using ChatGPT plan", "/ lists commands"])
         if recent:
             app.recap()
         elif earlier := [title for sid, title in Session.recent(root, 2) if sid != app.agent.session.id]:

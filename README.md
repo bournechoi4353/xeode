@@ -61,6 +61,20 @@ request. Settings are in `~/.xeode/config.toml`.
 - Whether images work depends on the model. A refused image is removed from the session.
 - Session logs in `~/.xeode` contain your prompts and tool output, readable only by you.
 
+## Compared with Codex
+
+Same prompts, same model (`gpt-6.2-sol`, medium effort), two runs each, December 2026.
+Both solved every task. "New" is uncached input plus output.
+
+| Task | Codex total input | xeode total input | Codex new | xeode new | Fewer new tokens |
+| --- | --- | --- | --- | --- | --- |
+| Fix a bug | 158,084 | 37,512 | 16,546 | 9,098 | 45% |
+| Add a feature | 159,306 | 24,594 | 14,634 | 6,388 | 56% |
+| Fix a failing test, noisy output | 126,915 | 16,580 | 16,740 | 6,004 | 64% |
+
+These are small tasks and few runs, so expect your numbers to differ. OpenAI doesn't publish
+how tokens map to plan limits. Repeat it with `bench/compare.py`; it uses your allowance.
+
 ## Develop
 
     .venv/bin/pytest

@@ -42,7 +42,7 @@ class Agent:
         self._checked = 0  # changes this turn that the automatic check has seen
         if not self.context.prefix:
             session.reset(self._prefix(), [])
-            session.set(model=config.model, effort=config.effort, base_effort=config.effort,
+            session.set(model=config.model, effort=config.effort,
                         budget=config.budget, agents=self._agents_hash())
 
     # -- fixed start of the context ---------------------------------------
@@ -135,25 +135,21 @@ class Agent:
             "input": self.context.items(),
             "tools": TOOLS,
             "parallel_tool_calls": True,
-            "reasoning": {"effort": settings["base_effort"]},
+            "reasoning": {"effort": settings["effort"]},
             "text": {"verbosity": self.config.verbosity},
         }
 
     def _send(self, body: dict, kind: str, on_text=lambda _: None):
         with self.ui.busy("Summarizing" if kind == "compact" else "Working"):
-            reply = self.client.complete(body, on_text, self.ui.warn)
+            reply = self.client.complete(body, on_text, self.ui.warn, session=self.session.id)
         usage.log(reply.usage, session=self.session.id, project=str(self.session.root),
                   model=body["model"], kind=kind, turn=self.journal.turn)
         self.spent += reply.usage
         return reply
 
     def set_effort(self, effort: str) -> None:
-        """Appending the change keeps the cached prefix; older models need a new setting instead."""
-        if model_version(self.model) >= (6, 0) and self.context.entries:
-            self.session.add([{"type": "configuration_update", "reasoning": {"effort": effort}}])
-            self.session.set(effort=effort)
-        else:
-            self.session.set(effort=effort, base_effort=effort)
+        """Measured on the plan route: changing this between requests keeps the cached prefix."""
+        self.session.set(effort=effort)
 
     def set_model(self, model: str) -> None:
         self.session.set(model=model)
@@ -258,17 +254,12 @@ class Agent:
         """Answer from the current context without adding to it."""
         self._check_budget()
         self._confirm_cost([])
-        body = self.body() | {"tool_choice": "none"}
-        body["input"] = body["input"] + self._low_effort() + [message("user", SIDE_QUESTION + question)]
+        body = self.body() | {"tool_choice": "none", "reasoning": {"effort": "low"}}
+        body["input"] = body["input"] + [message("user", SIDE_QUESTION + question)]
         try:
             return self._send(body, "btw", self.ui.stream).text
         finally:
             self.ui.end_stream()
-
-    def _low_effort(self) -> list[dict]:
-        if model_version(self.model) >= (6, 0):
-            return [{"type": "configuration_update", "reasoning": {"effort": "low"}}]
-        return []
 
     # -- rewind -----------------------------------------------------------
 
@@ -289,10 +280,6 @@ class Agent:
             lost["plan_told"] = None  # None never matches, so the current setting is sent again
         if any(n == CHECK_OFF or n.startswith(CHECK_ON.split("`")[0]) for n in notes):
             lost["check_told"] = None
-        if any(e.item.get("type") == "configuration_update" for e in removed):
-            efforts = [e.item["reasoning"]["effort"] for e in self.context.entries
-                       if e.item.get("type") == "configuration_update"]
-            lost["effort"] = efforts[-1] if efforts else self.session.settings["base_effort"]
         if lost:
             self.session.set(**lost)
         self.tools.forget()
@@ -317,8 +304,8 @@ class Agent:
         if not self.context.entries:
             return False
         before = self.context.tokens(TOOLS)
-        body = self.body() | {"tool_choice": "none"}
-        body["input"] = body["input"] + self._low_effort() + [message("user", SUMMARY_REQUEST)]
+        body = self.body() | {"tool_choice": "none", "reasoning": {"effort": "low"}}
+        body["input"] = body["input"] + [message("user", SUMMARY_REQUEST)]
         if cold and model_version(self.model) >= (5, 6):
             # Nothing will reuse this prefix, so don't pay to cache it.
             body["prompt_cache_options"] = {"mode": "explicit"}
@@ -334,8 +321,7 @@ class Agent:
             self._compact_after = int(before * 1.25)
             self.ui.warn(f"Couldn't summarize, so the full context was kept: {reason}")
             return False
-        self.session.set(base_effort=self.session.settings["effort"], agents=self._agents_hash(),
-                         check_told="", plan_told=False)
+        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False)
         self.session.reset(self._prefix(), [message("user", self._carry_over(summary, working))])
         self._tell()
         self.tools.forget()

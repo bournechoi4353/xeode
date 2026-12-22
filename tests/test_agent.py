@@ -283,8 +283,18 @@ def test_effort_change_keeps_prefix(root):
     agent.turn("one")
     agent.set_effort("high")
     agent.turn("two")
-    assert api.bodies[1]["reasoning"] == api.bodies[0]["reasoning"] == {"effort": "medium"}
-    assert {"type": "configuration_update", "reasoning": {"effort": "high"}} in api.bodies[1]["input"]
+    first, second = api.bodies
+    assert second["reasoning"] == {"effort": "high"}
+    assert second["input"][:len(first["input"])] == first["input"] and second["tools"] == first["tools"]
+
+
+def test_requests_in_a_session_share_a_cache(root):
+    agent, api = make(root, *(completed(message(t)) for t in "abc"))
+    agent.turn("one")
+    agent.side("two")
+    agent.compact()
+    assert [r.headers["session-id"] for r in api.requests] == [agent.session.id] * 3
+    assert not any("configuration_update" in str(b) for b in api.bodies)  # the plan route rejects it
 
 
 def test_slash_commands(root):

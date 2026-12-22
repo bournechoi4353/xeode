@@ -66,8 +66,9 @@ class Client:
     def __init__(self, auth: Auth, http: httpx.Client, sleep: Callable[[float], None] = time.sleep):
         self.auth, self.http, self.sleep = auth, http, sleep
 
-    def _headers(self, token: str) -> dict:
-        return {"Authorization": f"Bearer {token}"}
+    def _headers(self, token: str, session: str = "") -> dict:
+        """OpenAI doesn't document session-id, but on the plan route the cache almost never hits without it."""
+        return {"Authorization": f"Bearer {token}"} | ({"session-id": session} if session else {})
 
     def models(self) -> list[dict]:
         token = self.auth.access_token()
@@ -80,15 +81,18 @@ class Client:
         return [m for m in response.json().get("models", []) if m.get("visibility") == "list"]
 
     def complete(self, body: dict, on_text: Callable[[str], None] = lambda _: None,
-                 on_retry: Callable[[str], None] = lambda _: None) -> Reply:
-        """Run one request. Returns only when the API reports it completed."""
+                 on_retry: Callable[[str], None] = lambda _: None, session: str = "") -> Reply:
+        """Run one request. Returns only when the API reports it completed.
+
+        Requests with the same `session` share a cache.
+        """
         body = body | {"store": False, "stream": True}
         refused = set(load_state().get("refused", []))
         rejected_token, attempt = None, 0
         while True:
             token = self.auth.access_token(rejected=rejected_token)
             try:
-                return self._once(self._without(body, refused), token, on_text)
+                return self._once(self._without(body, refused), token, on_text, session)
             except ApiError as e:
                 if e.status == 401 and rejected_token is None:
                     rejected_token = token
@@ -128,11 +132,11 @@ class Client:
             body = strip(body)
         return body
 
-    def _once(self, body: dict, token: str, on_text) -> Reply:
+    def _once(self, body: dict, token: str, on_text, session: str = "") -> Reply:
         items: dict[int, dict] = {}
         try:
             with self.http.stream("POST", f"{BASE_URL}/responses", json=body,
-                                  headers=self._headers(token)) as response:
+                                  headers=self._headers(token, session)) as response:
                 request_id = response.headers.get("x-request-id", "")
                 if response.status_code != 200:
                     response.read()

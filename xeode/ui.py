@@ -6,13 +6,14 @@ working indicator, so scrolling, selecting and searching keep working.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from contextlib import contextmanager
 
-from . import themes
+from . import geode, themes
 from .markdown import Markdown
 from .output import safe
 
@@ -43,6 +44,7 @@ class Terminal:
         self._indicator = False  # the working line is on screen
 
     def use_theme(self, name: str) -> None:
+        self.mono = name == "mono"
         self.theme = themes.load(name)
         self._markdown = Markdown(self.theme["strong"], self.theme["code"])
 
@@ -135,6 +137,20 @@ class Terminal:
 
     def info(self, text: str) -> None:
         self._print(safe(text))
+
+    def welcome(self, title: str, details: list[str]) -> None:
+        """The startup screen: the geode beside a few facts, or only the facts where it can't be drawn."""
+        title, details = safe(title), [safe(d) for d in details]
+        room = shutil.get_terminal_size().columns - geode.WIDTH - 5
+        utf8 = (sys.stdout.encoding or "").lower().replace("-", "") == "utf8"
+        if not self.colour or not utf8 or room < max(map(len, [title, *details[1:]])):
+            return self._print("\n".join([self.paint("accent", title), *details]))
+        if len(details[0]) > room:  # the folder: its end says the most
+            details[0] = "…" + details[0][1 - room:]
+        text = ["", self.paint("accent", title), *(self.paint("dim", d) for d in details)]
+        art = geode.rows(self.mono)
+        text += [""] * (len(art) - len(text))
+        self._print("\n" + "\n".join(f"  {a}   {t}".rstrip() for a, t in zip(art, text)) + "\n")
 
     def activity(self, text: str) -> None:
         if not self.quiet:

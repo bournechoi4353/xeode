@@ -4,6 +4,9 @@
     python bench/compare.py xeode --model NAME [--runs 2]
     python bench/compare.py report
 
+The larger tasks in heavy.py run with --heavy --django PATH --python PATH: Django's unpacked source
+distribution, and a Python that has pytest, asgiref and sqlparse.
+
 Uses your real plan allowance. Codex runs as its own program with its own sign-in;
 this script never reads its credentials. Codex's personal config is ignored so
 plugins and MCP servers don't inflate its numbers. Each result is checked by code
@@ -21,6 +24,8 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import heavy
 
 REPO = Path(__file__).resolve().parent.parent
 RESULTS = Path(__file__).with_name("results.jsonl")
@@ -71,8 +76,17 @@ TASKS = {
 }
 
 
-def prepare(task: dict, folder: Path) -> None:
+def prepare(task: dict, folder: Path, django: str | None) -> None:
     import httpx
+    if task.get("django"):
+        shutil.copytree(django, folder, dirs_exist_ok=True)
+        (folder / ".gitignore").write_text("__pycache__/\n")
+    if "django" in task or "empty" in task:
+        for name, old, new in task.get("edits", []):
+            source = (folder / name).read_text()
+            assert source.count(old) == 1, f"benchmark edit no longer applies to {name}"
+            (folder / name).write_text(source.replace(old, new))
+        return commit(folder)
     shutil.copytree(Path(httpx.__file__).parent, folder / "httpx", ignore=shutil.ignore_patterns("__pycache__"))
     (folder / "tests").mkdir()
     (folder / "conftest.py").write_text("")
@@ -84,7 +98,11 @@ def prepare(task: dict, folder: Path) -> None:
         source = (folder / name).read_text()
         assert source.count(old) == 1, f"benchmark edit no longer applies to {name}"
         (folder / name).write_text(source.replace(old, new))
-    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "start"]):
+    commit(folder)
+
+
+def commit(folder: Path) -> None:
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=b", "-c", "user.email=b@b", "commit", "--allow-empty", "-qm", "start"]):
         subprocess.run(["git", *args], cwd=folder, check=True)
 
 
@@ -92,7 +110,7 @@ def run_codex(args, prompt: str, folder: Path, env: dict) -> dict:
     out = subprocess.run(
         [args.codex, "exec", "--json", "--ephemeral", "--ignore-user-config", "-s", "workspace-write",
          "-m", args.model, "-c", f'model_reasoning_effort="{args.effort}"', "-C", str(folder), prompt],
-        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=900)
+        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=1800)
     total, steps = defaultdict(int), 0
     for line in out.stdout.splitlines():
         try:
@@ -113,7 +131,7 @@ def run_xeode(args, prompt: str, folder: Path, env: dict) -> dict:
     from xeode import usage
     out = subprocess.run([sys.executable, "-m", "xeode", "--auto", "--model", args.model, "--effort", args.effort,
                           "-p", prompt], cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                         env=env | {"PYTHONPATH": str(REPO)}, timeout=900)
+                         env=env | {"PYTHONPATH": str(REPO)}, timeout=1800)
     if out.returncode:
         print("  xeode:", out.stderr[-300:])
     u = usage.total(usage.read(project=str(folder)))
@@ -142,26 +160,37 @@ def main() -> None:
     parser.add_argument("--model")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--runs", type=int, default=1)
-    parser.add_argument("--task", choices=TASKS, action="append")
+    parser.add_argument("--task", choices=[*TASKS, *heavy.TASKS], action="append")
+    parser.add_argument("--heavy", action="store_true")
+    parser.add_argument("--django")
+    parser.add_argument("--python", default=sys.executable, help="the Python the agents and checks use")
+    parser.add_argument("--keep", help="save each run's changes in this folder")
     args = parser.parse_args()
     if args.tool == "report":
         return report()
     if not args.model:
         parser.error("--model is required, so both tools use the same one")
     runner = {"codex": run_codex, "xeode": run_xeode}[args.tool]
-    env = os.environ | {"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+    env = os.environ | {"PATH": f"{Path(args.python).parent}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
     lock = threading.Lock()
+    tasks = TASKS | heavy.TASKS
 
     def run_task(name: str) -> None:
-        for _ in range(args.runs):  # one after another, so repeats don't compete
+        for n in range(args.runs):  # one after another, so repeats don't compete
             with tempfile.TemporaryDirectory(prefix="xeode-bench-") as tmp:
                 folder = Path(tmp).resolve() / "project"
                 folder.mkdir()
-                prepare(TASKS[name], folder)
+                prepare(tasks[name], folder, args.django)
                 start = time.time()
-                row = runner(args, TASKS[name]["prompt"], folder, env)
+                row = runner(args, tasks[name]["prompt"], folder, env)
                 seconds = round(time.time() - start, 1)
-                check = subprocess.run([sys.executable, "-c", TASKS[name]["check"]], cwd=folder, capture_output=True)
+                check = subprocess.run([args.python, "-c", tasks[name]["check"]], cwd=folder, capture_output=True, text=True)
+                if check.returncode:
+                    print("  check:", name, check.stderr[-400:])
+                if args.keep:
+                    subprocess.run(["git", "add", "-A"], cwd=folder)
+                    diff = subprocess.run(["git", "diff", "--cached", "HEAD"], cwd=folder, capture_output=True, text=True).stdout
+                    Path(args.keep, f"{args.tool}-{name}-{n}.diff").write_text(diff)
             row |= {"task": name, "tool": args.tool, "model": args.model, "effort": args.effort,
                     "seconds": seconds, "passed": check.returncode == 0}
             with lock, open(RESULTS, "a") as f:
@@ -170,7 +199,7 @@ def main() -> None:
 
     # Different tasks are independent, so they run side by side.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(run_task, args.task or TASKS))
+        list(pool.map(run_task, args.task or (heavy.TASKS if args.heavy else TASKS)))
 
 
 if __name__ == "__main__":

@@ -80,3 +80,23 @@ def test_every_command_is_listed():
 def test_short_numbers():
     assert [short(n) for n in (999, 1000, 12_345, 999_949, 999_950, 2_500_000)] == [
         "999", "1.0k", "12.3k", "999.9k", "1.0M", "2.5M"]
+
+
+@pytest.mark.parametrize("columns, drawn", [(100, True), (60, True), (30, False)])
+def test_welcome_draws_the_geode_only_where_it_fits(monkeypatch, capsys, columns, drawn):
+    monkeypatch.setenv("COLUMNS", str(columns))
+    ui = Terminal()
+    ui.colour = True
+    ui.welcome("xeode 1", ["~/" + "deep/" * 20 + "project", "model medium", "Using ChatGPT plan"])
+    out = re.sub(r"\x1b\[[\d;]*m", "", capsys.readouterr().out)
+    assert ("▀" in out) is drawn
+    assert "Using ChatGPT plan" in out and "project" in out
+    if drawn:
+        assert max(map(len, out.splitlines())) <= columns
+
+
+def test_welcome_is_plain_text_without_colour(capsys):
+    ui = Terminal()
+    ui.colour = False
+    ui.welcome("xeode 1", ["~/project", "model medium"])
+    assert capsys.readouterr().out == "xeode 1\n~/project\nmodel medium\n"

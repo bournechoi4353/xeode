@@ -129,9 +129,8 @@ def test_rewind_restores_settings_the_model_was_told(root):
     agent.turn("three")
     # The notes come before message two, so they stay when going back to it.
     agent.rewind(agent.points()[1])
-    assert agent.session.settings["effort"] == "high"
     agent.rewind(agent.points()[0])
-    assert agent.session.settings["effort"] == "medium" and not agent.points()
+    assert agent.session.settings["effort"] == "high" and not agent.points()  # a setting, not conversation
     agent.turn("four")
     assert json.dumps(api.bodies[-1]["input"]).count("Plan mode is on") == 1
 

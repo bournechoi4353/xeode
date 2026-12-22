@@ -1,7 +1,7 @@
-"""The startup logo: a red crystal geode, drawn two pixels to a character."""
+"""The startup logo: a crystal geode in Codex's blues and lavender, drawn two pixels to a character."""
 from __future__ import annotations
 
-# w glint, p pink facet, h bright, b red, r deep red, d dark, k hollow, m/s stone base
+# w glint, p lavender facet, h bright, b blue, r deep blue, d dark, k hollow, m/s stone base
 PIXELS = """
 ......bphph.......
 .....phbrhbp......
@@ -23,12 +23,12 @@ mrrbbhbbhbbhbbrrmm
 smmrrmmssmrrmmssss
 """.split()
 WIDTH = len(PIXELS[0])
-RED = {"w": 231, "p": 210, "h": 196, "b": 160, "r": 124, "d": 88, "k": 52, "m": 95, "s": 240}
+CODEX = {"w": 231, "p": 183, "h": 147, "b": 105, "r": 63, "d": 21, "k": 17, "m": 60, "s": 240}
 GREY = {"w": 231, "p": 253, "h": 250, "b": 247, "r": 243, "d": 239, "k": 235, "m": 242, "s": 238}
 
 def rows(mono: bool = False) -> list[str]:
     """Styled lines, each WIDTH columns wide."""
-    colours = GREY if mono else RED
+    colours = GREY if mono else CODEX
     lines = []
     for upper, lower in zip(PIXELS[::2], PIXELS[1::2]):
         line = ""

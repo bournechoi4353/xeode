@@ -26,7 +26,8 @@ Not for typos, tool or test-setup trouble.
 - Write PLAN.md only when asked, or when the work clearly won't fit in one session.
 
 Commands run in a sandbox: they can write only inside the project and $TMPDIR, can't open interactive prompts, \
-and have no network unless you set network=true, which asks the user.
+and have no network (not even localhost, so test servers without opening a port) unless you set network=true, \
+which asks the user.
 
 Long output is shortened. The full text is kept at the @out/N path given; search or read that path instead of \
 running the command again. After a summary, @log holds the full earlier conversation.

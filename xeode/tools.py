@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import ContextManager, Protocol
 
-from . import git, images, sandbox
+from . import git, images, sandbox, viewer
 from . import patch as patches
 from .config import Config, home, log_error, write_atomic
 from .context import text_of, typed
@@ -44,6 +44,7 @@ DESIGN = re.compile(r"\bxeode3d\b")
 DESIGN_TOKENS, DESIGN_LINE = 60_000, 4_000
 DESIGN_PIXELS, DESIGN_PHOTO = 4_096, 2_048  # a picture the model asks for, and one sent again without asking
 DESIGN_TIMEOUT = 600
+SETUP_TIMEOUT = 1800
 
 
 ABSENT = " (nobody is available to approve it)"
@@ -273,6 +274,24 @@ class Toolbox:
             except (ToolError, OSError, ValueError):
                 pass
         return output
+
+    def prepare_design(self) -> None:
+        """Get a new install of the 3D mode ready. macOS checks its large libraries when they are first loaded, which takes about a minute.
+        A build or the viewer isn't given that long, and in the sandbox nothing that speeds up the next start could be kept."""
+        program, _ = viewer.installed(self.root)
+        if not program:
+            return
+        note, this = home() / "3d-ready", f"{program} {os.stat(program).st_mtime_ns}".encode()  # an update writes the program again
+        if note.is_file() and note.read_bytes() == this:
+            return
+        began = time.monotonic()
+        with self.ui.busy("Getting 3D ready, about a minute, just once"):
+            text, status = self._watch([program, "setup"], SETUP_TIMEOUT, viewer.environment(), None, "", home())
+        if status == "exit 0":
+            self.ui.activity(f"the 3D mode is ready, {time.monotonic() - began:.0f}s")
+        else:
+            self.ui.warn(f"Getting the 3D mode ready failed, so a design may too: {(clean(text).strip() or status).splitlines()[-1]}")
+        write_atomic(note, this)
 
     def _design(self, name: str) -> str:
         """Show the user a design. Returns what to tell the model."""
@@ -543,8 +562,10 @@ class Toolbox:
                                    readonly=self.planning, data=own, making=making and bool(mark), ssh=bool(lender and lender.ssh), mark=mark)
         except sandbox.SandboxUnavailable as e:
             raise ToolError(str(e))
-        if DESIGN.search(command) and self.session.settings.get("designed") != self.journal.turn:
-            self.session.set(designed=self.journal.turn, design_began=self.session.settings.get("design_began") or self.journal.turn)
+        if DESIGN.search(command):
+            self.prepare_design()
+            if self.session.settings.get("designed") != self.journal.turn:
+                self.session.set(designed=self.journal.turn, design_began=self.session.settings.get("design_began") or self.journal.turn)
         self.session.tmp.mkdir(exist_ok=True, mode=0o700)  # the system may tidy it away
         self._checkpoint()
         before, began, notes = self.journal.snapshot(), time.monotonic(), []
@@ -608,9 +629,9 @@ class Toolbox:
             text, status = self._watch(args, timeout, lender.environment(env, self.session.tmp), lender, mark)
         return lender.hide(text), status
 
-    def _watch(self, args: list[str], timeout: int, env: dict[str, str], lender: git.Lender | None, mark: str) -> tuple[str, str]:
+    def _watch(self, args: list[str], timeout: int, env: dict[str, str], lender: git.Lender | None, mark: str, where: Path | None = None) -> tuple[str, str]:
         # A pipe, not a file: the sandbox can't touch ~/.xeode, which broke cat and pytest when output went there.
-        process = subprocess.Popen(args, cwd=self.root, env=env,
+        process = subprocess.Popen(args, cwd=where or self.root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         output, status = bytearray(), ""

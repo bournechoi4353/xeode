@@ -12,7 +12,6 @@ import pytest
 from viewing import Viewer
 from websockets.exceptions import InvalidStatus
 
-from xeode3d import tetra
 from xeode3d.files import write, write_json
 from xeode3d.mesh import Mesh, Surface
 from xeode3d.project import Project
@@ -328,7 +327,6 @@ def test_clicked_faces_get_the_name_a_test_uses(loaded):
     assert loaded.ask("POST", "/faces", {"part": "leg", "picks": []})[0] == 404 and loaded.ask("POST", "/faces", {"part": "arm", "picks": [-1]})[0] == 422
 
 
-@pytest.mark.skipif(not tetra.program(), reason="needs gmsh: uv sync --all-extras")
 def test_loading_a_part_from_the_page(loaded):
     test = {"part": "arm", "fix": ["left"], "push": {"right": [0, 0, -20]}}
     status, found = loaded.ask("POST", "/test", {"test": test})
@@ -356,7 +354,6 @@ def test_what_is_wrong_with_a_test_is_said(loaded, test, said):
     assert status == 409 and said in why
 
 
-@pytest.mark.skipif(not tetra.program(), reason="needs gmsh: uv sync --all-extras")
 def test_saved_tests_and_their_results(loaded):
     test = {"part": "arm", "fix": ["holes"], "push": {"right": [0, 0, -500]}}
     assert loaded.ask("POST", "/tests/shelf_load", {"test": test})[0] == 200

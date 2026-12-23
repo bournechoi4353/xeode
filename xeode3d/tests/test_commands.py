@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -12,12 +13,10 @@ import pytest
 from PIL import Image
 
 import xeode3d
-from xeode3d import setup
 from xeode3d.cli import GUIDES, main, topics
 from xeode3d.history import History
 from xeode3d.marks import Marks
 from xeode3d.mesh import Mesh
-from xeode3d.project import ProjectError
 from xeode3d.tokens import count
 
 TWO = """
@@ -186,22 +185,20 @@ def test_meshes_survive_saving(project):
     assert mesh.points.max(axis=0).tolist() == [30, 20, 23]
 
 
-def test_the_installed_command_ignores_other_python_settings(tmp_path):
-    command = setup.launcher(tmp_path)
-    assert setup.launcher(tmp_path) == command
-    (tmp_path / "bad" / "xeode3d").mkdir(parents=True)  # found first, and empty
-    (tmp_path / "bad" / "json.py").write_text("raise SystemExit('wrong json')")
-    env = os.environ | {"PYTHONPATH": str(tmp_path / "bad"), "PYTHONHOME": str(tmp_path)}
-    done = subprocess.run([command, "--version"], capture_output=True, text=True, env=env, cwd=tmp_path / "bad")
+def test_the_command_ignores_other_python_settings(tmp_path):
+    """An install makes a program that calls start.main. PYTHONPATH can hold packages for another Python."""
+    for name in ("json", "numpy", "argparse"):
+        (tmp_path / f"{name}.py").write_text(f"raise SystemExit('wrong {name}')")
+    done = subprocess.run([sys.executable, "-c", "from xeode3d.start import main; main()", "--version"], capture_output=True, text=True,
+                          env=os.environ | {"PYTHONPATH": str(tmp_path)}, cwd=tmp_path)
     assert done.stdout.strip() == xeode3d.__version__, done.stderr
 
 
-def test_setup_never_replaces_another_command(tmp_path):
-    command = setup.launcher(tmp_path)
-    command.write_text("mine")
-    with pytest.raises(ProjectError, match="isn't ours"):
-        setup.launcher(tmp_path)
-    assert command.read_text() == "mine"
+def test_setup_loads_what_a_design_can_need(run):
+    """macOS checks a library when it is first loaded, which can take longer than a build may. So setup must not miss one."""
+    code, said = run("setup")
+    assert code == 0 and said.startswith("xeode3d works: it built, drew and exported a hinged box"), said
+    assert not {"build123d", "ezdxf", "lib3mf", "manifold3d", "scipy.ndimage", "scipy.signal", "skfem", "uvicorn", "vtkmodules.vtkRenderingOpenGL2"} - set(sys.modules)
 
 
 def test_settings_that_are_not_mm_are_refused(project, run):
@@ -284,6 +281,6 @@ def test_view_without_xeode_runs_by_itself(project, run, monkeypatch):
 def test_every_file_of_the_package_is_installed_with_it():
     """What pyproject.toml doesn't name is missing after an install, though it works from the source folder."""
     home = Path(xeode3d.__file__).parent
-    named = tomllib.loads((home.parent / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]["xeode3d"]
+    named = tomllib.loads((home.parents[1] / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]["xeode3d"]
     lost = [str(f.relative_to(home)) for f in home.rglob("*") if f.is_file() and f.suffix not in (".py", ".pyc") and f.name != ".DS_Store" and not any(f.relative_to(home).match(p) for p in named)]
     assert not lost

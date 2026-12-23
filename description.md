@@ -4,8 +4,9 @@ xeode is an open-source coding agent for the terminal. It runs on the user's own
 that plan as possible without losing context that matters. A second part, xeode3d, lets the same agent design real 3D parts and machines.
 
 - Version 0.2.0, early development, macOS only for now. MIT licence. The repository is `bournechoi4353/xeode`.
-- xeode: Python 3.12 or newer with four dependencies (`httpx`, `keyring`, `PyJWT[crypto]`, `prompt_toolkit`), in `xeode/`.
-- xeode3d: a package of its own in `xeode3d/`, installed only by people who want 3D. xeode runs it as a command and never imports it.
+- One install brings both, for Python 3.12, with the commands `xeode` and `xeode3d`. uv fetches that Python by itself. It is about 360 MB to download and 1.2 GB on disk, nearly all of it for 3D.
+- xeode is in `xeode/` and needs four packages (`httpx`, `keyring`, `PyJWT[crypto]`, `prompt_toolkit`).
+- xeode3d is in `xeode3d/`. xeode runs it as a command and never imports it: its libraries take seconds to load, and a design's code belongs in a sandbox.
 - For users: [README.md](README.md). Measurements: [benchmark.md](benchmark.md). 3D: [xeode3d/README.md](xeode3d/README.md).
 
 ## Rules that always hold
@@ -81,6 +82,7 @@ What was tried and what it gave, also the ideas that failed, is in [benchmark.md
 - **Checks:** overlaps, motion through the whole range, wall thickness, printing, screws and fits, gear strength, stress (gmsh and scikit-fem), and a simulation with gravity (MuJoCo). Saved tests run again when a part changes, and find their faces again when its sizes change (`picks.py`).
 - **Piece by piece:** once the whole design stands, each pair of gears, each joint and each part gets a round of its own with its own tests, then the whole (`pieces.py` on both sides). `/pieces off` ends this.
 - **Files:** 3MF plates for the slicer, STEP, STL, DXF, SVG, PDF templates, a shopping list and an assembly guide.
+- **First use:** macOS checks a library when it is first loaded, and for these that takes about a minute, longer than a build may take. So xeode runs `xeode3d setup` once after an install or an update, outside the sandbox and before the first command of a design (`Toolbox.prepare_design`). It remembers that in `~/.xeode/3d-ready`.
 
 ## The code
 
@@ -110,7 +112,7 @@ What was tried and what it gave, also the ideas that failed, is in [benchmark.md
 | `printing.py`, `packing.py`, `upright.py`, `splitting.py`, `printers.py`, `threemf.py`, `flat.py`, `paper.py` | plates for the printer, and the other files to make a design from |
 | `assembly.py`, `building.py`, `guide.py`, `listing.py` | the order it goes together, the guide, the shopping list |
 | `mesh.py`, `picture.py`, `scene.py`, `server.py`, `viewing.py`, `site/` | pictures and the viewer |
-| `setup.py` | puts the command where xeode finds it |
+| `start.py`, `setup.py` | how the command starts, and what gets a new install ready |
 
 Beside them: `tests/` (offline, with a fake API), `benchmarks/` (the comparison with Codex, with its jobs and hidden checks), `docs/` (pictures), and
 `xeode3d/` with its own `tests/`, the viewer's source in `viewer/` (TypeScript, three.js) and its built form in `xeode3d/site/`.
@@ -138,15 +140,14 @@ Checked in December 2026.
 ## Working on it
 
 ```sh
-python3 -m venv .venv && .venv/bin/python -m pip install -e '.[dev]'
-.venv/bin/python -m pytest                                      # xeode, offline
-
-cd xeode3d && export UV_PROJECT_ENVIRONMENT=.venv
-uv sync --all-extras --frozen && .venv/bin/python -m pytest     # xeode3d; some tests need Chrome
-cd viewer && npm ci && npx tsc --noEmit && npm run build        # after changes to the viewer
+uv sync                        # both parts, into .venv
+uv run pytest                  # xeode, offline
+uv run pytest xeode3d/tests    # xeode3d, which takes much longer; some tests need Chrome
+cd xeode3d/viewer && npm ci && npx tsc --noEmit && npm run build    # after changes to the viewer
 ```
 
 - Every change gets a test. The tests never use the network or a real sign-in.
+- `uv tool install` doesn't read `uv.lock`, so `pyproject.toml` fixes the version of every package that only xeode3d uses. After a change there, run `uv lock`; `tests/test_package.py` compares the two.
 - Any edit in `prompts.py` ends the cache of all open chats once and is paid for on every request, so keep it short and rare.
 - Text for users is plain and short. Errors say what happened and what to do next.
 - xeode's tests start sandboxes, and a sandbox can't start inside another, so they don't run inside xeode's own `run` tool.

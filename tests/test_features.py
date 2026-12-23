@@ -643,7 +643,7 @@ def test_3d_needs_the_other_program_and_then_asks_the_model(root, monkeypatch): 
     agent, api = make(root, completed(message("Built")))
     app = app_for(agent)
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
-    assert "xeode3d setup" in run(app, "/3d a bracket")
+    assert "isn't on your PATH" in run(app, "/3d a bracket")
     monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
     assert "Say what to design" in run(app, "/3d") and not api.bodies
     run(app, "/3d a bracket")

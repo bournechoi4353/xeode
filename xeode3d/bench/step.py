@@ -1,6 +1,6 @@
 """How long a large STEP file takes to import, and how much memory it needs.
 
-    uv run python bench/step.py [MB ...]        default: 20 100 400
+    uv run python xeode3d/bench/step.py [MB ...]        default: 20 100 400
 
 It makes files of these sizes in a temporary folder, out of five kinds of parts whose every copy is a solid of its own,
 and puts them through the same steps as the command does."""

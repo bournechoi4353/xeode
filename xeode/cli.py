@@ -370,8 +370,8 @@ class App:
 
     def do_3d(self, rest):
         if not shutil.which("xeode3d"):
-            raise ValueError("The 3D mode isn't installed yet. In a copy of xeode's repository, run: "
-                             "uv run --project xeode3d --frozen --all-extras xeode3d setup")
+            raise ValueError("The 3D mode came with xeode, but its command, xeode3d, isn't on your PATH. "
+                             "Add the folder that holds the xeode command to your PATH, or install xeode again.")
         if not rest:
             raise ValueError("Say what to design, for example: /3d a mounting bracket for a NEMA 17 motor")
         self.work(DESIGN + rest)
@@ -385,6 +385,7 @@ class App:
         folder = found.get(os.path.normpath(rest)) if rest else next(iter(found.values())) if len(found) == 1 else None
         if not folder:
             raise ValueError(f"Use /view DIR, with one of: {', '.join(found)}")
+        self.agent.tools.prepare_design()
         self.ui.show_design(self.root, folder)
 
     def do_pieces(self, rest):

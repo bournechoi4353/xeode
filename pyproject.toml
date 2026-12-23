@@ -5,25 +5,100 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "xeode"
 version = "0.2.0"
-description = "A token-frugal terminal coding agent that runs on your ChatGPT plan"
+description = "A token-frugal terminal coding agent that runs on your ChatGPT plan, with a 3D modeling mode"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.12"
+requires-python = "==3.12.*"  # what the 3D mode was tested with. uv fetches it by itself
 dependencies = [
   "httpx>=0.27",
   "keyring>=25",
   "PyJWT[crypto]>=2.8",
   "prompt_toolkit>=3.0",
+
+  # The 3D mode, xeode3d. A design has to come out the same everywhere, so these are exactly the versions that were tested.
+  "build123d==0.15.0",
+  "ezdxf==1.4.5",
+  "fastapi==0.168.4",
+  "gmsh==5.0.0",  # makes the meshes for stress tests. It is under the GPL, so it only runs as a program of its own
+  "lib3mf==2.5.0",
+  "manifold3d==4.0.0",
+  "mujoco-core==4.2.0 ; sys_platform != 'darwin' or platform_machine == 'arm64'",
+  "psutil==7.2.2",
+  "scikit-fem==12.0.2",
+  "scipy==1.18.1",
+  "svgelements==1.9.6",
+  "trimesh==5.2.6",
+  "uvicorn==0.58.0",
+  "vtk==9.7.3",
+  "websockets==17.4",
+
+  # What those bring along, fixed for the same reason.
+  "annotated-doc==0.0.7",
+  "annotated-types==0.8.0",
+  "anytree==2.13.0",
+  "asttokens==3.0.2",
+  "bd-materials==0.2.6",
+  "charset-normalizer==3.5.3",
+  "click==8.5.1",
+  "contourpy==1.4.0",
+  "cycler==0.12.1",
+  "dataclasses-json==0.6.7",
+  "deprecated==3.0.1",
+  "executing==2.3.0",
+  "fonttools==4.69.1",
+  "ipython==9.19.1",
+  "ipython-pygments-lexers==1.2.0",
+  "jedi==0.20.2",
+  "kiwisolver==1.5.1",
+  "marshmallow==3.26.2",
+  "matplotlib==3.11.2",
+  "matplotlib-inline==0.2.2",
+  "mypy-extensions==1.2.0",
+  "nanocct==8.0.2.2",
+  "numpy==2.5.5",
+  "ocp-gordon==0.4.0",
+  "ocpsvg==0.8.0",
+  "opentelemetry-api==1.46.2",
+  "packaging==26.4",
+  "parso==0.8.8",
+  "pexpect==4.9.0",
+  "pillow==13.0.0",
+  "platformdirs==4.16.0",
+  "ptyprocess==0.7.0",
+  "pure-eval==0.2.4",
+  "pydantic==2.14.4",
+  "pydantic-core==2.50.5",
+  "pygltflib==1.16.5",
+  "pygments==2.21.1",
+  "pyparsing==3.3.4",
+  "python-dateutil==4.0.0",
+  "requests==2.34.2",
+  "stack-data==0.6.3",
+  "starlette==1.11.2",
+  "svgpathtools==1.8.0",
+  "svgwrite==1.4.3",
+  "threejs-materials==1.2.5",
+  "traitlets==5.16.1",
+  "trianglesolver==1.2",
+  "typing-inspect==0.9.0",
+  "typing-inspection==0.4.5",
+  "tzdata==2026.6",
+  "urllib3==2.8.1",
+  "webcolors==24.8.0",
+  "wrapt==2.5.2",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = ["pytest>=8"]
 
 [project.scripts]
 xeode = "xeode.cli:main"
+xeode3d = "xeode3d.start:main"
 
 [tool.setuptools]
-packages = ["xeode"]
+packages = ["xeode", "xeode3d"]
+package-dir = { xeode3d = "xeode3d/xeode3d" }
+package-data = { xeode3d = ["guides/*.md", "briefs/*.md", "site/*", "*.json"] }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

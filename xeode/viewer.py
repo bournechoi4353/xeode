@@ -17,13 +17,28 @@ from .sandbox import SECRET_NAME
 PATIENCE = 30  # seconds for a viewer to start
 
 
+def installed(root: Path) -> tuple[str, str]:
+    """The xeode3d on the PATH, or why not. It runs outside the sandbox, so a project can't bring its own, nor a link to another program."""
+    found = shutil.which("xeode3d")
+    if not found:
+        return "", "xeode3d isn't installed"
+    file = Path(found)
+    if root in (file.parent.resolve() / file.name).parents or root in file.resolve().parents:
+        return "", f"{found} is part of this project, so it wasn't trusted"
+    return found, ""
+
+
+def environment() -> dict[str, str]:
+    """For xeode3d outside the sandbox: no secrets, and nothing that could make its Python load files from the project."""
+    return {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k) and not k.startswith("PYTHON")}
+
+
 class Viewer:
     """One running viewer. It ends when we close its input, or when we end in any way."""
 
     def __init__(self, command: list[str], root: Path, on_ask):
         self.url, self.problem, self.ready, self.on_ask = "", "", threading.Event(), on_ask
-        env = {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k)}
-        self.process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        self.process = subprocess.Popen(command, cwd=root, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, encoding="utf-8", errors="replace", start_new_session=True)
         threading.Thread(target=self._listen, daemon=True).start()
 
@@ -79,11 +94,9 @@ class Viewers:
         if viewer and viewer.running:
             viewer.tell(open=True)
             return viewer.url, ""
-        program = shutil.which("xeode3d")
-        if not program:
-            return "", "xeode3d isn't installed"
-        if root in Path(program).resolve().parents:  # it would run outside the sandbox, so a project can't bring its own
-            return "", f"{program} is part of this project, so it wasn't trusted"
+        program, problem = installed(root)
+        if problem:
+            return "", problem
         where = os.path.relpath(folder, root)
         viewer = Viewer([program, "-C", where, "view", "--linked", *(["--asks"] if self.on_ask else [])], root, self._ask)
         if not viewer.ready.wait(PATIENCE) or not viewer.url:

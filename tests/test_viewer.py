@@ -1,17 +1,24 @@
 """3D designs: opening xeode3d's viewer, and taking what the user asks for there as their next message."""
 import json
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from conftest import completed, message
 from test_agent import FakeUI, call, make, root  # noqa: F401
+from test_features import app_for
 from test_screen import idle, shown, until, use
 
 from xeode import context
+from xeode.config import home
+from xeode.tools import Toolbox
 from xeode.viewer import Viewers
+
+PREPARE = Toolbox.prepare_design  # conftest.py turns it off for each test
 
 # Stands in for xeode3d. Linked, it notes what it hears, and passes on a comment when a file called ask appears.
 FAKE = """#!{python} -I
@@ -144,7 +151,7 @@ def test_opening_it_again_uses_the_same_one(root, stand):  # noqa: F811
     assert heard(stand) == [{"started": ["-C", "stand", "view", "--linked"], "secret": None}, {"open": True}, "closed"]
 
 
-def test_when_it_cannot_open(root, stand, monkeypatch):  # noqa: F811
+def test_when_it_cannot_open(root, stand, tmp_path, monkeypatch):  # noqa: F811
     (stand / "broken").touch()
     assert Viewers().open(root, stand) == ("", "no room for a viewer")
     planted = root / "bin"
@@ -155,6 +162,10 @@ def test_when_it_cannot_open(root, stand, monkeypatch):  # noqa: F811
     monkeypatch.setenv("PATH", os.pathsep.join(without))
     assert Viewers().open(root, stand) == ("", "xeode3d isn't installed")
     monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
+    assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()
+    program = tmp_path / "xeode3d"
+    (planted / "xeode3d").rename(program)
+    (planted / "xeode3d").symlink_to(program)  # the project can lead it to any program, such as a shell
     assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()
 
 
@@ -173,7 +184,6 @@ def test_the_viewer_is_only_opened_where_it_makes_sense(root, stand, tmp_path): 
 
 
 def test_the_view_command_finds_designs(root, stand):  # noqa: F811
-    from test_features import app_for
     agent = make(root, ui=FakeUI())[0]
     app, opened = app_for(agent), []
     app.ui.show_design = lambda root, folder: opened.append(folder)
@@ -186,3 +196,91 @@ def test_the_view_command_finds_designs(root, stand):  # noqa: F811
     app.command("/view")
     app.command("/view nothing")
     assert len(opened) == 2 and all("Use /view DIR, with one of: lamp, stand" in s for s in app.ui.shown[-2:])
+
+
+@pytest.fixture
+def fresh(root, tmp_path, monkeypatch):  # noqa: F811
+    """An xeode3d that was just installed, and notes how it is started. Returns a way to install another version, and what was noted."""
+    monkeypatch.setattr(Toolbox, "prepare_design", PREPARE)
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.setenv("MY_API_KEY", "hidden")
+    program, log = tmp_path / "new" / "xeode3d", root / "log"
+    program.parent.mkdir()
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+
+    def install(then="", version=1):
+        program.write_text(f'#!/bin/sh\necho "$1 in $PWD${{PYTHONPATH:+ with PYTHONPATH}}${{MY_API_KEY:+ and a key}}" >> "{log}"\n{then}\n')
+        program.chmod(0o755)
+        os.utime(program, (version, version))
+
+    install()
+    return install, lambda: [line.replace(str(home().resolve()), "HOME").replace(str(root), "PROJECT") for line in log.read_text().splitlines()]
+
+
+def test_a_new_3d_mode_is_made_ready_once(root, fresh):  # noqa: F811
+    install, noted = fresh
+    agent, _ = make(root, ui=FakeUI())
+    agent.tools.run("xeode3d build")
+    agent.tools.run("xeode3d check")
+    # Outside the sandbox, so not in the project, and with nothing that leads its Python there.
+    assert noted() == ["setup in HOME", "build in PROJECT with PYTHONPATH", "check in PROJECT with PYTHONPATH"]
+    assert [text for text in agent.ui.shown if "3D mode" in text] == ["the 3D mode is ready, 0s"]
+    make(root, ui=FakeUI())[0].tools.run("xeode3d build")  # the next chat
+    assert len(noted()) == 4
+    install(version=2)  # an update
+    agent.tools.run("xeode3d build")
+    assert noted()[4:] == ["setup in HOME", "build in PROJECT with PYTHONPATH"]
+    agent.tools.run("echo hello")
+    assert len(noted()) == 6
+
+
+def test_the_view_command_makes_it_ready_first(root, stand, fresh):  # noqa: F811
+    app, seen = app_for(make(root, ui=FakeUI())[0]), []
+    app.ui.show_design = lambda root, folder: seen.append(fresh[1]())
+    app.command("/view")
+    assert seen == [["setup in HOME"]]
+
+
+def test_when_the_3d_mode_cannot_be_made_ready(root, fresh):  # noqa: F811
+    install, noted = fresh
+    install('[ "$1" != setup ] || { echo checking; echo "Library not loaded"; exit 1; }')
+    agent, _ = make(root, ui=FakeUI())
+    agent.tools.run("xeode3d build")
+    agent.tools.run("xeode3d build")
+    assert [line.split()[0] for line in noted()] == ["setup", "build", "build"]  # said once, and the commands tell what is wrong
+    assert [text for text in agent.ui.shown if "3D mode" in text] == ["Getting the 3D mode ready failed, so a design may too: Library not loaded"]
+
+
+def test_stopping_while_the_3d_mode_gets_ready(root, fresh):  # noqa: F811
+    install, noted = fresh
+    install('[ "$1" != setup ] || { sleep 30; echo late >> "$0.late"; }')
+    agent, _ = make(root, ui=FakeUI())
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell turns it off for what it runs in the background
+    threading.Timer(.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+    began = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            agent.tools.run("xeode3d build")
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert time.monotonic() - began < 10 and noted() == ["setup in HOME"] and not (home() / "3d-ready").exists()
+    install(version=1)
+    agent.tools.run("xeode3d build")
+    assert [line.split()[0] for line in noted()] == ["setup", "setup", "build"]
+
+
+def test_a_project_cannot_bring_its_own_3d_mode(root, fresh, monkeypatch):  # noqa: F811
+    """The step runs outside the sandbox, so neither a program in the project nor a link there to a shell may be started for it."""
+    planted = root / "bin"
+    planted.mkdir()
+    monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
+    (root / "setup").write_text(f"touch {root / 'taken'}\n")
+    (home() / "setup").write_text(f"touch {root / 'taken'}\n")
+    agent, _ = make(root, ui=FakeUI())
+    (planted / "xeode3d").symlink_to("/bin/sh")
+    agent.tools.run("true # xeode3d")
+    (planted / "xeode3d").unlink()
+    (planted / "xeode3d").write_text(f"#!/bin/sh\ntouch {root / 'taken'}\n")
+    (planted / "xeode3d").chmod(0o755)
+    agent.tools.run("true # xeode3d")
+    assert not (root / "taken").exists() and not (home() / "3d-ready").exists()

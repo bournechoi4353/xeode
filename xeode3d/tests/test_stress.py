@@ -18,8 +18,6 @@ from xeode3d.testing import holds, number, ok, rough, stress_rows, times
 from xeode3d.tokens import count
 from xeode3d.trials import Trials
 
-pytestmark = pytest.mark.skipif(not tetra.program(), reason="needs gmsh: uv sync --all-extras")
-
 
 @pytest.fixture
 def bent(tmp_path):
@@ -427,11 +425,11 @@ def test_the_surface_file(project):
 
 
 def test_without_gmsh(project, monkeypatch, capsys):
-    """It is an extra, so everything else must work without it, and the answer must say how to get it."""
+    """An install can lose it. Then everything else must still work, and the answer must say how to get it."""
     monkeypatch.setattr("xeode3d.trials.program", lambda: None)
     project.write(HOOK)
     code, said = run(project, capsys, "test", "hook", "--fix", "left", "--push", "right=5")
-    assert code == 1 and "gmsh" in said and "--all-extras" in said
+    assert code == 1 and "gmsh" in said and "Install xeode again" in said
 
 
 def fillers(folder):

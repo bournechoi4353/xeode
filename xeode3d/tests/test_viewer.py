@@ -7,7 +7,7 @@ import pytest
 from browser import CHROME, Browser
 from viewing import Viewer
 
-from xeode3d import box, tetra
+from xeode3d import box
 
 FILES = Path(__file__).with_name("files")
 pytestmark = pytest.mark.skipif(not CHROME, reason="needs Chrome, Chromium or Edge")
@@ -282,7 +282,6 @@ PANEL = "document.querySelector('.strength')"
 FACES = "[...document.querySelectorAll('.face')].map((f) => f.firstChild.textContent)"
 
 
-@pytest.mark.skipif(not tetra.program(), reason="needs gmsh: uv sync --all-extras")
 def test_loading_a_part(seen):
     project, _, browser = seen
     project.write(ARM)

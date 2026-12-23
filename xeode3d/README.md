@@ -11,13 +11,15 @@ It works in millimetres, on macOS. Linux and Windows are not tested yet.
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/). From the root of the repository:
+It comes with xeode. This needs [uv](https://docs.astral.sh/uv/), and brings both:
 
-    uv run --project xeode3d --frozen --all-extras xeode3d setup
+    uv tool install git+https://github.com/bournechoi4353/xeode.git
 
-This builds a hinged box as a test, and puts the command `xeode3d` in `~/.local/bin`. xeode
-finds it by itself. In another CLI, tell the model: "to design a 3D object, first run
-`xeode3d --help modeling`".
+Before the first design, xeode gets it ready with `xeode3d setup`. That loads every library
+once, which takes about a minute because macOS checks them, and builds a hinged box as a test.
+
+To use it with another CLI, run `xeode3d setup` yourself after an install or an update. Then
+tell the model: "to design a 3D object, first run `xeode3d --help modeling`".
 
 ## Use
 
@@ -119,14 +121,16 @@ moment between the check and the use, isn't caught.
 ## Licences
 
 xeode3d is under the MIT licence. Stress tests use [gmsh](https://gmsh.info), which is under
-the GPL. It is an optional extra (`stress`) and runs as a program of its own. The built viewer
+the GPL. It is installed along with xeode and runs as a program of its own. The built viewer
 contains [three.js](https://threejs.org), under [the MIT licence](xeode3d/site/three-license.txt) too.
 
 ## Develop
 
-    export UV_PROJECT_ENVIRONMENT=.venv
-    uv sync --all-extras --frozen
-    .venv/bin/python -m pytest
-    cd viewer && npm ci && npx tsc --noEmit && npm run build
+From the root of the repository:
 
-The viewer's build goes into `xeode3d/site`, which is part of the package.
+    uv sync
+    uv run pytest xeode3d/tests
+    cd xeode3d/viewer && npm ci && npx tsc --noEmit && npm run build
+
+Some tests need Chrome. The viewer's build goes into `xeode3d/site`, which is part of the
+package. The versions of the libraries are fixed in [pyproject.toml](../pyproject.toml).

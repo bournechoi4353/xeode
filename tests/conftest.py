@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from xeode.api import Client
 from xeode.auth import ISSUER, SCOPES, Auth
 from xeode.credentials import MemoryStore
+from xeode.tools import Toolbox
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +17,12 @@ def xeode_home(tmp_path, monkeypatch):
     path = tmp_path / "home"
     monkeypatch.setenv("XEODE_HOME", str(path))
     return path
+
+
+@pytest.fixture(autouse=True)
+def ready_3d(monkeypatch):
+    """Each test has a home of its own, where a real xeode3d on the PATH would be made ready again. test_viewer.py tests that step."""
+    monkeypatch.setattr(Toolbox, "prepare_design", lambda self: None)
 
 
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)

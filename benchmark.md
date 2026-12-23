@@ -53,6 +53,8 @@ their default settings, and had to finish without help. The texts, the checks an
   It saves more on work in an existing project, where an agent looks around a lot, than on programs from nothing, which are mostly code that has to be written either way.
 - The main reason is the number of steps, because every step sends the whole conversation again. By the logs, Codex took about 21 steps for a job, xeode 3.5 on average.
 - xeode was also faster: 17 minutes for one round of all five, Codex 27.
+- Not in these numbers: when we made the runs, the 3D mode was a separate install. Now it comes with xeode, and a hint about it adds 72 tokens to the start of every chat.
+  By the rates above that makes about 0.1 credits more for one round of all five. We worked this out and didn't measure it.
 
 ### The check we corrected
 

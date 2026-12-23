@@ -156,7 +156,7 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("--part", action="append", help="only this part; can be repeated")
     export.add_argument("--printer", default="", metavar="NAME", help="for 3mf; default: the one in design.json, or a Bambu Lab H2D")
     add("stats", "tokens each command's output has cost")
-    add("setup", "make the command available everywhere, and test it")
+    add("setup", "get a new install ready, which takes about a minute, and test it")
     return top
 
 
@@ -482,7 +482,7 @@ def do_stats(project, args) -> str:
 
 def do_setup(project, args) -> str:
     from .setup import setup
-    return setup(Path.home())
+    return setup()
 
 
 COMMANDS = {name[3:]: function for name, function in list(globals().items()) if name.startswith("do_")}

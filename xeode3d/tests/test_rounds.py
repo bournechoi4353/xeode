@@ -6,7 +6,7 @@ import shutil
 
 import pytest
 
-from xeode3d import bevel, cylinder, design, gear, gearload, part, ring_gear, tetra
+from xeode3d import bevel, cylinder, design, gear, gearload, part, ring_gear
 from xeode3d.cli import main
 from xeode3d.errors import ProjectError
 from xeode3d.project import Project
@@ -121,7 +121,6 @@ def test_a_piece_of_gears_needs_a_test_of_their_teeth(geared, quiet, run):
     assert code == 0 and "drive is settled" in said and "piece 3 of 9: turn_0, where axle_0 turns on base" in said
 
 
-@pytest.mark.skipif(not tetra.program(), reason="needs gmsh: uv sync --all-extras")
 def test_a_part_needs_a_load_and_comes_up_again_when_it_no_longer_holds_it(project, quiet, run):
     text = "from xeode3d import *\npart('arm', box(60, 10, 8), 'PETG')\npart('foot', box(30, 30, 8).move(z=-8), 'PETG')\n"
     project.write(text)

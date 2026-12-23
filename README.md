@@ -7,7 +7,7 @@
 </p>
 <p align="center">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-30303c?style=flat-square">
-  <img alt="Python 3.12 or later" src="https://img.shields.io/badge/python-3.12%2B-a8b8ff?style=flat-square">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-a8b8ff?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-b8a8f8?style=flat-square"></a>
 </p>
 <p align="center">
@@ -19,7 +19,8 @@ uv tool install git+https://github.com/bournechoi4353/xeode.git
 ```
 
 <p align="center">
-  <sub>Needs macOS, <a href="https://docs.astral.sh/uv/">uv</a>, git and a ChatGPT account. Then run <code>xeode</code> in your project.</sub>
+  <sub>Brings xeode and its 3D mode together: about 360 MB to download, 1.2 GB on disk.<br>
+  Needs macOS 12 or later, <a href="https://docs.astral.sh/uv/">uv</a>, git and a ChatGPT account. Then run <code>xeode</code> in your project.</sub>
 </p>
 
 > [!WARNING]
@@ -101,12 +102,7 @@ The design opens in your browser and changes while the model works. Turn it, cut
 | `DXF`, `SVG`, `PDF` | outlines for a laser or router, and templates at full size |
 | shopping list, assembly guide | what to buy, and every step with a picture |
 
-The 3D mode is an extra, called [xeode3d](xeode3d/README.md). To install it:
-
-```sh
-git clone https://github.com/bournechoi4353/xeode.git && cd xeode
-uv run --project xeode3d --frozen --all-extras xeode3d setup
-```
+It comes with xeode, so there is nothing more to install. The first design after an install or an update starts about a minute later, because macOS checks the 3D libraries once. How the 3D mode works and what its checks mean is in [its own README](xeode3d/README.md).
 
 When the whole design stands, xeode goes through it once more piece by piece, with tests for each. That makes better designs and takes far more of your plan than writing code; `/pieces off` leaves it out. Results are estimates, never proof that something is safe.
 
@@ -189,13 +185,13 @@ xeode isn't made or endorsed by OpenAI.
 
 ```sh
 git clone https://github.com/bournechoi4353/xeode.git && cd xeode
-python3 -m venv .venv && source .venv/bin/activate
-python -m pip install -e '.[dev]'
-python -m pytest
+uv sync                        # both parts, with the Python and the packages they were tested with
+uv run pytest                  # xeode
+uv run pytest xeode3d/tests    # the 3D mode, which takes much longer
 ```
 
 [description.md](description.md) sums up what xeode is and how everything works, and [benchmark.md](benchmark.md) holds every measurement, including the ideas that failed.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Stress tests in the 3D mode run [gmsh](https://gmsh.info), a program of its own under the GPL, which is installed along with xeode.

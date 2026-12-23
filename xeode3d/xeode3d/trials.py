@@ -236,7 +236,7 @@ class Trials:
             if not found.flat and isinstance(push, (int, float)):
                 raise ProjectError(f"{word} isn't flat, so say which way the force goes, such as {word}=0,0,{number(-abs(push))}")
         if not program():
-            raise ProjectError("stress tests need gmsh, which isn't installed. In the folder of xeode3d, run: uv sync --all-extras")
+            raise ProjectError("stress tests need gmsh, which is missing from this install. Install xeode again, as its README says")
         name = test["material"] or part["material"]
         if not kind_of(name):
             raise ProjectError(f"unknown material {name!r}; use one of {', '.join(NAMES)}")

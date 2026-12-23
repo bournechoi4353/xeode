@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -30,8 +31,43 @@ _ASIDE = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(?<!<)<<(-?)[ \t]*(['"]?)(
 _IN_TMP = re.compile(r"""(?:(>>?[ \t]*)|(?<![^\s<>|&;(=]))(['"]?)/(?:private/)?tmp/((?:[\w.-]|\$\$)+)\2(?![^\s<>|&;)])""")
 
 
+_user_path = ""  # the PATH as the user has it, once keep_out() has changed xeode's own
+
+
 class SandboxUnavailable(Exception):
     pass
+
+
+def keep_out(here: Path, writable=()) -> None:
+    """Take the folders that commands can write to off xeode's own PATH: the project's, where a virtual environment that is on has one, and those that
+    the user opened. What xeode runs itself, such as git, isn't in the sandbox, and a command could put a program with that name there."""
+    global _user_path
+    _user_path, users = os.environ.get("PATH", ""), Path.home().resolve()
+    projects = [p for p in here.parents if (p / ".git").exists() and not users.is_relative_to(p)]  # a .git that git doesn't take for one counts too
+    places = [here, *projects, *map(_real, writable)]
+    os.environ["PATH"] = os.pathsep.join(p for p in _user_path.split(os.pathsep) if os.path.isabs(p) and not any(_holds(place, p) for place in places))
+
+
+def _holds(place: str | Path, path: str) -> bool:
+    """Whether a path is in a folder, whatever the two are called: a name can differ in case or lead through a link."""
+    for name in (Path(path), Path(_real(path))):
+        for above in (name, *name.parents):
+            try:
+                if os.path.samefile(above, place):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def user_path() -> str:
+    """The PATH for commands, which is as the user has it."""
+    return _user_path or os.environ.get("PATH", "")
+
+
+def which(name: str) -> str | None:
+    """Where commands find a program."""
+    return shutil.which(name, path=user_path())
 
 
 def _quote(path: str | Path) -> str:
@@ -170,7 +206,7 @@ def environment(tmp: Path) -> dict[str, str]:
     n = int(env.get("GIT_CONFIG_COUNT") or 0)
     return env | {
         f"GIT_CONFIG_KEY_{n}": "gc.autoDetach", f"GIT_CONFIG_VALUE_{n}": "false", "GIT_CONFIG_COUNT": str(n + 1),  # it would be ended halfway
-        "TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP, "XDG_CACHE_HOME": f"{tmp}/cache", "npm_config_cache": f"{tmp}/npm",
+        "PATH": user_path(), "TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP, "XDG_CACHE_HOME": f"{tmp}/cache", "npm_config_cache": f"{tmp}/npm",
         # Plain, quiet output costs fewer tokens.
         "XEODE": "1", "NO_COLOR": "1", "TERM": "dumb", "CI": "1", "PAGER": "cat", "GIT_PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "npm_config_fund": "false",

@@ -1,4 +1,5 @@
 import json
+import os
 import time
 
 import httpx
@@ -6,6 +7,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from xeode import sandbox
 from xeode.api import Client
 from xeode.auth import ISSUER, SCOPES, Auth
 from xeode.credentials import MemoryStore
@@ -16,6 +18,8 @@ from xeode.tools import Toolbox
 def xeode_home(tmp_path, monkeypatch):
     path = tmp_path / "home"
     monkeypatch.setenv("XEODE_HOME", str(path))
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # cli.main() changes it
+    monkeypatch.setattr(sandbox, "_user_path", "")
     return path
 
 

@@ -201,7 +201,7 @@ class Toolbox:
             return self._look(path, target)
         if target.suffix.lower() in MODELS and start <= 1 and end is None:
             self.ui.activity(f"found {path}")
-            how = f"`xeode3d -C DIR import {shlex.quote(path)}` brings it into the design in DIR and tells what is in it" if shutil.which("xeode3d") else "give line numbers to see its text"
+            how = f"`xeode3d -C DIR import {shlex.quote(path)}` brings it into the design in DIR and tells what is in it" if sandbox.which("xeode3d") else "give line numbers to see its text"
             return f"{path} is a 3D model or a drawing, {target.stat().st_size / 1000:,.0f} kB; {how}"
         text = self._text(target)
         lines = text.split("\n")

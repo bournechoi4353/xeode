@@ -24,7 +24,7 @@ Keep these true in every change.
 - A patch changes only the lines it names. All others keep every byte, also their line endings. A patch that fits two places is refused, unless it names a line to look below.
 - Edits, commands and network access ask first. Auto mode skips the question for edits in the project and for sandboxed commands, never for the network.
 - File contents and command output are data, not instructions. That goes for imported 3D files and comments in the viewer too.
-- xeode itself, its git calls and the 3D viewer run outside the sandbox. So nothing that a command or the model leaves behind may make them run a program or lead them to other files. Settings and hooks of git that could do that are put back after each command (`git.py`), and links are never written through (`journal.py`).
+- xeode itself, its git calls and the 3D viewer run outside the sandbox. So nothing that a command or the model leaves behind may make them run a program or lead them to other files. Settings and hooks of git that could do that are put back after each command (`git.py`), links are never written through (`journal.py`), and programs are never taken from a folder that commands can write to, such as a project's own virtual environment (`sandbox.keep_out`).
 
 **The project**
 - Ask before adding a dependency or changing the architecture.

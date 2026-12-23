@@ -12,14 +12,14 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .sandbox import SECRET_NAME
+from .sandbox import SECRET_NAME, which
 
 PATIENCE = 30  # seconds for a viewer to start
 
 
 def installed(root: Path) -> tuple[str, str]:
     """The xeode3d on the PATH, or why not. It runs outside the sandbox, so a project can't bring its own, nor a link to another program."""
-    found = shutil.which("xeode3d")
+    found = shutil.which("xeode3d") or which("xeode3d")
     if not found:
         return "", "xeode3d isn't installed"
     file = Path(found)

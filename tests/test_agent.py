@@ -645,7 +645,7 @@ def test_moves_code_between_files(root):
 
 def test_says_when_there_is_only_python3(root, monkeypatch):
     def system(*there):
-        monkeypatch.setattr("xeode.agent.shutil.which", lambda name, **_: name if name in there else None)
+        monkeypatch.setattr("xeode.sandbox.shutil.which", lambda name, **_: name if name in there else None)
         return next(line for line in text_of(make(root)[0].context.prefix[1]).split("\n") if line.startswith("System: "))
     assert system("python3").endswith(", python3 but no python")
     assert "python" not in system("python", "python3") and "python" not in system()

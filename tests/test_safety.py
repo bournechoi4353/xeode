@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from xeode import sandbox
-from xeode.journal import Journal, UndoConflict
+from xeode.journal import Journal, UndoConflict, git_root
 
 
 @pytest.fixture
@@ -172,6 +172,32 @@ def test_works_without_git(tmp_path):
     change(journal, root, "f", "b\n")
     journal.undo()
     assert (root / "f").read_text() == "a\n"
+
+
+def test_a_planted_program_is_not_run(repo, tmp_path, monkeypatch):
+    """A virtual environment that is on has its folder on the PATH. Commands use what is in it, but xeode runs its git outside the sandbox."""
+    opened = tmp_path / "opened"
+    for folder in (repo / ".venv/bin", opened / "bin"):
+        folder.mkdir(parents=True)
+        (folder / "git").write_text(f"#!/bin/sh\ntouch '{tmp_path}/ran'\n")
+        (folder / "git").chmod(0o755)
+    (tmp_path / "link").symlink_to(repo / ".venv")
+    (repo / "sub/.git").mkdir(parents=True)  # git doesn't take this for a repository, so the project is the folder above
+    path = os.pathsep.join([str(repo / ".venv/bin"), str(tmp_path / "link/bin"), str(opened / "bin"), ".venv/bin", "", os.environ["PATH"]])
+    monkeypatch.setenv("PATH", path)
+    sandbox.keep_out(repo / "sub", [str(opened)])
+    assert git_root(repo) == repo and not (tmp_path / "ran").exists()
+    assert sandbox.which("git") == str(repo / ".venv/bin/git") and sandbox.environment(tmp_path)["PATH"] == path
+
+
+def test_tools_of_the_user_stay_on_the_path(repo, tmp_path, monkeypatch):
+    """Also where the home folder is a repository, as it is for people who keep their settings in git."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".local/bin").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{tmp_path}/.local/bin")
+    sandbox.keep_out(repo)
+    assert os.environ["PATH"] == f"{tmp_path}/.local/bin"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")

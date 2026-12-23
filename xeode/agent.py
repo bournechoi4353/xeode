@@ -4,10 +4,9 @@ from __future__ import annotations
 import hashlib
 import platform
 import re
-import shutil
 import time
 
-from . import codemap, mentions, record, usage
+from . import codemap, mentions, record, sandbox, usage
 from .api import ApiError, Client
 from .config import Config
 from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result, text_of, typed
@@ -94,10 +93,10 @@ class Agent:
         others = [clip_line(" ".join(str(p.relative_to(root)).split()), 100) for p in files if p.name == "AGENTS.md" and p.parent != root]
         agents = self._agents_text()
         where = [*(["below"] if agents else []), *others[:20]]
-        python = "" if shutil.which("python") or not shutil.which("python3") else ", python3 but no python"  # as on every new Mac
+        python = "" if sandbox.which("python") or not sandbox.which("python3") else ", python3 but no python"  # as on every new Mac
         parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}{python}\n"
                  f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
-        if shutil.which("xeode3d"):
+        if sandbox.which("xeode3d"):
             parts[0] += "\n" + DESIGN_RULES
         if agents:
             parts.append("AGENTS.md:\n" + self._limited("AGENTS.md", agents, self.config.agents_tokens))

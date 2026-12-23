@@ -19,7 +19,7 @@ from pathlib import Path
 
 import httpx
 
-from . import __version__, commands, git, insight, themes, usage
+from . import __version__, commands, git, insight, sandbox, themes, usage
 from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
@@ -369,7 +369,7 @@ class App:
         self.ui.info(f"{text or 'No code found to map.'}{size} The map is {state}.")
 
     def do_3d(self, rest):
-        if not shutil.which("xeode3d"):
+        if not sandbox.which("xeode3d"):
             raise ValueError("The 3D mode came with xeode, but its command, xeode3d, isn't on your PATH. "
                              "Add the folder that holds the xeode command to your PATH, or install xeode again.")
         if not rest:
@@ -440,7 +440,7 @@ class App:
         args = [os.environ.get("SHELL") or "/bin/sh", "-c", command]
         full = self.ui.fullscreen  # the terminal is taken, so the command can't use it
         output, decoder = bytearray(), codecs.getincrementaldecoder("utf-8")("replace")
-        process = subprocess.Popen(args, cwd=self.root, stdin=subprocess.DEVNULL if full else None,
+        process = subprocess.Popen(args, cwd=self.root, env=os.environ | {"PATH": sandbox.user_path()}, stdin=subprocess.DEVNULL if full else None,
                                    stdout=subprocess.PIPE if share or full else None,
                                    stderr=subprocess.STDOUT if share or full else None, start_new_session=full)
         try:
@@ -736,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
     auth = Auth(KeychainStore(), http)
     client = Client(auth, http)
     try:
+        cwd = Path.cwd().resolve()
+        sandbox.keep_out(cwd, config.writable_paths)
         if args.action == "login":
             sign_in(auth, client, config, ui, new=args.new)
             return 0
@@ -747,7 +749,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "models":
             ui.info("\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in client.models()))
             return 0
-        cwd = Path.cwd().resolve()
         root = git_root(cwd) or cwd
         if args.inspect_prompt is not None:
             config.model, config.effort = args.model or config.model or "(chosen when you sign in)", args.effort or config.effort
@@ -762,8 +763,8 @@ def main(argv: list[str] | None = None) -> int:
         config.model, config.effort = args.model or config.model, args.effort or config.effort
         if args.action == "probe":
             return probe(client, config, ui)
-        if root == Path.home().resolve():
-            raise SystemExit("Start xeode inside a project folder, not your home folder.")
+        if Path.home().resolve().is_relative_to(root):
+            raise SystemExit("Start xeode inside a project folder, not in your home folder or one above it.")
         full = ui.interactive and sys.stdout.isatty() and not args.plain and os.environ.get("TERM") != "dumb"
         if full:
             from .screen import Screen

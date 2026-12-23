@@ -14,7 +14,7 @@ from conftest import completed, message
 from prompt_toolkit.document import Document
 from test_agent import BIG, FakeUI, call, make, outputs, patch, root  # noqa: F401
 
-from xeode import cli, codemap, commands, insight, themes
+from xeode import cli, codemap, commands, insight, sandbox, themes
 from xeode.agent import Stopped
 from xeode.api import ApiError
 from xeode.cli import App
@@ -558,7 +558,7 @@ def test_the_model_hears_about_xeode3d_only_if_it_is_installed(tmp_path, monkeyp
     from xeode import agent
     seen = {}
     for installed in (None, "/bin/xeode3d"):
-        monkeypatch.setattr(agent.shutil, "which", lambda name: installed)
+        monkeypatch.setattr(sandbox.shutil, "which", lambda name, **_: installed)
         root = tmp_path / str(installed is None)
         root.mkdir()
         from xeode.config import Config
@@ -642,9 +642,9 @@ def test_the_first_model_is_asked_for_until_it_is_clear(monkeypatch, capsys):
 def test_3d_needs_the_other_program_and_then_asks_the_model(root, monkeypatch):  # noqa: F811
     agent, api = make(root, completed(message("Built")))
     app = app_for(agent)
-    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **_: None)
     assert "isn't on your PATH" in run(app, "/3d a bracket")
-    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **_: f"/bin/{name}")
     assert "Say what to design" in run(app, "/3d") and not api.bodies
     run(app, "/3d a bracket")
     assert "Design this as a 3D model: a bracket" in json.dumps(api.bodies[0])

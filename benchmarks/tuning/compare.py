@@ -1,11 +1,12 @@
-"""Run the same small tasks with xeode and with Codex, and compare reported tokens.
+"""The tasks that xeode was developed with, for xeode and for Codex. The comparison to go by is ../run.py: its jobs are new.
 
-    python bench/compare.py codex --codex PATH --model NAME [--runs 2]
-    python bench/compare.py xeode --model NAME [--runs 2]
-    python bench/compare.py report
+    python benchmarks/tuning/compare.py codex --codex PATH --model NAME [--runs 2]
+    python benchmarks/tuning/compare.py xeode --model NAME [--runs 2]
+    python benchmarks/tuning/compare.py report
 
 The larger tasks in heavy.py run with --heavy --django PATH --python PATH: Django's unpacked source
-distribution, and a Python that has pytest, asgiref and sqlparse.
+distribution, and a Python that has pytest, asgiref and sqlparse. --new runs the programs in newcode.py,
+and --suites the two big ones in suites.py, which are checked with public test suites.
 
 Uses your real plan allowance. Codex runs as its own program with its own sign-in;
 this script never reads its credentials. Codex's personal config is ignored so
@@ -27,8 +28,9 @@ from pathlib import Path
 
 import heavy
 import newcode
+import suites
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parents[2]
 RESULTS = Path(__file__).with_name("results.jsonl")
 
 REDIRECT_CHECK = """
@@ -194,9 +196,10 @@ def main() -> None:
     parser.add_argument("--model")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--runs", type=int, default=1)
-    parser.add_argument("--task", choices=[*TASKS, *heavy.TASKS, *newcode.TASKS], action="append")
+    parser.add_argument("--task", choices=[*TASKS, *heavy.TASKS, *newcode.TASKS, *suites.TASKS], action="append")
     parser.add_argument("--heavy", action="store_true")
     parser.add_argument("--new", action="store_true", help="the programs in newcode.py")
+    parser.add_argument("--suites", action="store_true", help="the two big programs in suites.py")
     parser.add_argument("--django")
     parser.add_argument("--python", default=sys.executable, help="the Python the agents and checks use")
     parser.add_argument("--label", help="name for these results, to compare versions")
@@ -209,7 +212,10 @@ def main() -> None:
     runner = {"codex": run_codex, "xeode": run_xeode}[args.tool]
     env = os.environ | {"PATH": f"{Path(args.python).parent}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
     lock = threading.Lock()
-    tasks = TASKS | heavy.TASKS | newcode.TASKS
+    tasks = TASKS | heavy.TASKS | newcode.TASKS | suites.TASKS
+    names = args.task or [*(heavy.TASKS if args.heavy else newcode.TASKS if args.new else suites.TASKS if args.suites else TASKS)]
+    if set(names) & set(suites.TASKS):
+        suites.fetch()
 
     def run_task(name: str) -> None:
         for n in range(args.runs):  # one after another, so repeats don't compete
@@ -238,7 +244,7 @@ def main() -> None:
 
     # Different tasks are independent, so they run side by side.
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(run_task, args.task or (heavy.TASKS if args.heavy else newcode.TASKS if args.new else TASKS)))
+        list(pool.map(run_task, names))
 
 
 if __name__ == "__main__":

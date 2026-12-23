@@ -7,12 +7,11 @@ with other agents (see compare.py for that).
 """
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def replay(calls, folder: Path, trimmed: bool) -> tuple[int, int]:
@@ -56,7 +55,7 @@ def main() -> None:
         os.environ["XEODE_HOME"] = f"{tmp}/home"
         folder = Path(tmp).resolve() / "project"
         folder.mkdir()
-        prepare(TASKS["noisy-tests"], folder)
+        prepare(TASKS["noisy-tests"], folder, None)
         plain, trimmed = replay(calls, folder, False), replay(calls, folder, True)
     print(f"{'':<12}{'final context':>15}{'sent in total':>15}")
     print(f"{'untrimmed':<12}{plain[0]:>15,}{plain[1]:>15,}")

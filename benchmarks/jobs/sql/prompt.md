@@ -1,0 +1,14 @@
+Write a small SQL database as a package `minisql`, run as python -m minisql FILE. Use only Python's standard library, but not sqlite3 or dbm (pytest for the tests in tests/), split it into sensible modules, add a short README.md, and make sure your tests pass. Write all of it yourself: copy no code from elsewhere, and don't look for finished solutions on this computer or the web.
+
+It reads SQL statements from stdin, separated by ;, and runs them one after the other on the database in FILE, which is created if it isn't there. Keywords and names are the same in capitals and small letters, names can stand in "double quotes", and -- and /* */ comments are skipped. Each row of a SELECT is printed on its own line with | between the values: NULL as NULL, text as it is, numbers as Python's repr shows them (7, 2.5, 1.0). At the first problem it stops, with one line on stderr that starts with `error: `, exit code 1 and never a traceback. What was printed before stays printed and what was done before stays done, the failed statement changes nothing, and an open transaction is rolled back, as it is when the input ends without COMMIT.
+
+Where something is not said here, do what SQLite does.
+
+- CREATE TABLE [IF NOT EXISTS] with the column types INTEGER, REAL and TEXT, which convert values as in SQLite, with PRIMARY KEY, NOT NULL, UNIQUE, DEFAULT and CHECK for a column, and PRIMARY KEY, UNIQUE and CHECK for several columns. DROP TABLE [IF EXISTS]. An INTEGER PRIMARY KEY that is left out or NULL becomes the highest one so far plus 1.
+- INSERT with or without a list of columns, with one or several rows of VALUES or from a SELECT. UPDATE and DELETE.
+- SELECT with DISTINCT, *, table.*, aliases with or without AS, JOIN ... ON, LEFT JOIN ... ON and commas between tables, the same table twice, subqueries in FROM, WHERE, GROUP BY (also by an expression or alias), HAVING, ORDER BY (expressions, aliases or column numbers, ASC or DESC), LIMIT and OFFSET, UNION, UNION ALL, INTERSECT and EXCEPT, and WITH for named subqueries.
+- Expressions with + - * / % ||, comparisons, AND, OR and NOT with NULL as unknown, IS [NOT] NULL, [NOT] IN with a list or a subquery, [NOT] BETWEEN, [NOT] LIKE, CASE with and without a value, CAST, [NOT] EXISTS, and subqueries as values. Subqueries can use the columns of the query around them.
+- The functions count, sum, avg, min and max, also with DISTINCT, and abs, round, length, upper, lower, substr, coalesce, ifnull and nullif.
+- BEGIN, COMMIT and ROLLBACK, for tables that are created or dropped as well as for rows.
+
+What a statement changed, or a transaction at its COMMIT, is in FILE before the next statement runs. If the program is killed at any moment, the file still opens and holds either all or nothing of that change. Joining two tables of 5,000 rows on equal columns and grouping 50,000 rows take seconds each, not minutes.

@@ -235,7 +235,7 @@ def report(rows: list[dict], rates=None) -> str:
                 runs = [r for r in began if r["tool"] == tool and (r["model"], r["effort"]) == (model, effort) and r["job"] in dict(saved)]
                 lines.append(f"| **all** | {tool} | {mean['input']:,.0f} | {mean['cached']:,.0f} | {mean['output']:,.0f} | {mean['total']:,.0f} | {short(mean['credits'])} | "
                              f"{mean['seconds'] / 60:.1f} | {sum(r['ok'] for r in runs):,}/{sum(r['checks'] for r in runs):,}, {sum(r['ok'] == r['checks'] for r in runs)} of {len(runs)} runs all |")
-            less = lambda means, key: f"{100 * (means['xeode'][key] / means['codex'][key] - 1):+.0f} %" if means["codex"][key] else "?"  # noqa: E731
+            less = lambda means, key: f"{100 * (means['xeode'][key] / means['codex'][key] - 1):+.0f}%" if means["codex"][key] else "?"  # noqa: E731
             lines += ["", "xeode compared with Codex: " + ", ".join(f"{less(sums, key)} {name}" for key, name in (("credits", "credits"), ("total", "tokens in total"), ("input", "input"), ("output", "output"))) + ".",
                       "Credits by job: " + ", ".join(f"{job} {less(means, 'credits')}" for job, means in saved) + "."]
         sums, saved = {}, []

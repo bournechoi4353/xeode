@@ -3,10 +3,10 @@
 Does xeode really use less of your ChatGPT plan than OpenAI's own Codex, and is its code as good? Here is everything we measured,
 including what went wrong. To check it yourself, run [one command](benchmarks/README.md).
 
-**In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49 % less. Every single run of xeode was cheaper than every run of Codex on the same job. Codex passed every hidden check in 15 of 15 runs, xeode in 13 of 15.
+**In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Codex passed every hidden check in 15 of 15 runs, xeode in 13 of 15.
 
-The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25 % fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it passed 98 % of the checks
-and Codex 95 %, but it used 51 % more credits: see [cheaper models](#cheaper-models).
+The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it passed 98% of the checks
+and Codex 95%, but it used 51% more credits: see [cheaper models](#cheaper-models).
 
 What to keep in mind:
 
@@ -23,8 +23,8 @@ What to keep in mind:
   cost 200 credits as new input, 10 as cached input and 1,000 as output.
 - **Checks** test what the finished program does. The agents never get them.
 
-We compare credits, because a sum of tokens would flatter us: in the runs below, xeode used 93 % fewer tokens in all. But most of Codex's tokens are cached input, which costs next to nothing.
-By credits, it is 49 %.
+We compare credits, because a sum of tokens would flatter us: in the runs below, xeode used 93% fewer tokens in all. But most of Codex's tokens are cached input, which costs next to nothing.
+By credits, it is 49%.
 
 ## 1. Five new jobs
 
@@ -49,7 +49,7 @@ their default settings, and had to finish without help. The texts, the checks an
 | **All five** | Codex | 3,229,325 | 3,073,902 | 67,580 | **129.4** | 27.5 | 15 of 15 runs passed every check |
 |  | xeode | 170,853 | 85,575 | 47,715 | **65.6** | 17.0 | 13 of 15 runs passed every check |
 
-- xeode used 49 % fewer credits: 33 % on the chess engine, 36 % on the database, 52 % on the regular expressions, 61 % on TinyDB and 59 % on Click.
+- xeode used 49% fewer credits: 33% on the chess engine, 36% on the database, 52% on the regular expressions, 61% on TinyDB and 59% on Click.
   It saves more on work in an existing project, where an agent looks around a lot, than on programs from nothing, which are mostly code that has to be written either way.
 - The main reason is the number of steps, because every step sends the whole conversation again. By the logs, Codex took about 21 steps for a job, xeode 3.5 on average.
 - xeode was also faster: 17 minutes for one round of all five, Codex 27.
@@ -62,7 +62,7 @@ could have been clearer, but it and the check were fixed before the runs, so thi
 
 ### The first set of runs
 
-On 23 December 2026 both tools did the five jobs three times each. xeode needed 47 % fewer credits than Codex, and 12 of its 15 runs
+On 23 December 2026 both tools did the five jobs three times each. xeode needed 47% fewer credits than Codex, and 12 of its 15 runs
 passed every check:
 
 | Job | | Input | of it cached | Output | Credits, average and each run | Minutes | Checks passed in each run |
@@ -117,24 +117,24 @@ We publish them because they show what kind of work saves how much.
 
 | Job | Codex | xeode before 0.2.0 | xeode 0.2.0 | 0.2.0 against Codex |
 |---|---|---|---|---:|
-| Fix a bug in HTTPX | 3.0 (3.2, 2.8) | 1.2 (1.1, 1.4) | 1.2 (1.3, 1.1, 1.2) | −61 % |
-| Add a property to HTTPX | 2.6 (2.6, 2.6) | 0.8 (0.8, 0.8) | 1.0 (0.9, 1.3, 0.9) | −61 % |
-| Find one failure in 1,500 noisy tests | 2.2 (2.1, 2.2) | 1.0 (1.1, 0.9) | 1.0 (0.9, 1.2, 0.9) | −54 % |
-| Rename an option across HTTPX | 2.5 (2.9, 2.1) | 0.7 (0.8, 0.7) | 0.8 (0.7, 0.7, 1.0) | −68 % |
-| Split a long module | 4.1 (4.2, 4.1) | 2.0 (1.7, 2.4) | 2.9 (3.1, 3.0, 2.5) | −31 % |
-| Four regressions in Django | 7.8 (8.8, 6.8) | 3.3 (2.5, 3.5, 3.9) | 3.6 (3.7, 3.9, 3.3) | −53 % |
-| Colour fields for Django | 6.9 (6.7, 7.1) | 3.7 (3.9, 3.4, 3.9) | 4.6 (4.8, 4.4, 4.6) | −33 % |
-| Spreadsheet engine | 11.1 (10.7, 11.5) | 6.3 (6.1, 6.4) | 7.3 (6.3, 8.7, 6.8) | −34 % |
-| Room booking web service | 11.8 (12.5, 11.2) | 8.7 (8.0, 9.4) | 9.7 (9.9, 10.1, 9.0) | −18 % |
-| Interpreter for a small language | 9.8 (10.0, 9.6) | 7.4 (7.1, 7.7) | 7.5 (7.2, 7.6, 7.9) | −23 % |
-| Small version control tool | 12.5 (12.4, 12.7) | 6.3 (5.9, 6.8) | 7.0 (6.8, 7.1, 7.1) | −44 % |
-| **All** | **74.4** | **41.6** | **46.6** | **−37 %** |
+| Fix a bug in HTTPX | 3.0 (3.2, 2.8) | 1.2 (1.1, 1.4) | 1.2 (1.3, 1.1, 1.2) | −61% |
+| Add a property to HTTPX | 2.6 (2.6, 2.6) | 0.8 (0.8, 0.8) | 1.0 (0.9, 1.3, 0.9) | −61% |
+| Find one failure in 1,500 noisy tests | 2.2 (2.1, 2.2) | 1.0 (1.1, 0.9) | 1.0 (0.9, 1.2, 0.9) | −54% |
+| Rename an option across HTTPX | 2.5 (2.9, 2.1) | 0.7 (0.8, 0.7) | 0.8 (0.7, 0.7, 1.0) | −68% |
+| Split a long module | 4.1 (4.2, 4.1) | 2.0 (1.7, 2.4) | 2.9 (3.1, 3.0, 2.5) | −31% |
+| Four regressions in Django | 7.8 (8.8, 6.8) | 3.3 (2.5, 3.5, 3.9) | 3.6 (3.7, 3.9, 3.3) | −53% |
+| Colour fields for Django | 6.9 (6.7, 7.1) | 3.7 (3.9, 3.4, 3.9) | 4.6 (4.8, 4.4, 4.6) | −33% |
+| Spreadsheet engine | 11.1 (10.7, 11.5) | 6.3 (6.1, 6.4) | 7.3 (6.3, 8.7, 6.8) | −34% |
+| Room booking web service | 11.8 (12.5, 11.2) | 8.7 (8.0, 9.4) | 9.7 (9.9, 10.1, 9.0) | −18% |
+| Interpreter for a small language | 9.8 (10.0, 9.6) | 7.4 (7.1, 7.7) | 7.5 (7.2, 7.6, 7.9) | −23% |
+| Small version control tool | 12.5 (12.4, 12.7) | 6.3 (5.9, 6.8) | 7.0 (6.8, 7.1, 7.1) | −44% |
+| **All** | **74.4** | **41.6** | **46.6** | **−37%** |
 
 Version 0.2.0 needs a little more than the one before it. That is on purpose: see [what changed on purpose](#what-we-made-more-expensive-on-purpose).
 
 - **Editing saves most, writing least.** A fix or a rename is mostly looking around, and that is where an agent wastes tokens. A new
   program is mostly code that has to be written either way.
-- With `gpt-6.2-sol`, nine of these jobs (all but the rename and the split) took 44 % fewer credits in xeode than in Codex, with 24 runs each.
+- With `gpt-6.2-sol`, nine of these jobs (all but the rename and the split) took 44% fewer credits in xeode than in Codex, with 24 runs each.
   That was an early xeode, of 21 December 2026, and we haven't repeated it. One of its runs failed one of 35 checks. All of Codex's runs passed.
 - Every run is in [results.jsonl](benchmarks/tuning/results.jsonl), and the jobs are in [benchmarks/tuning](benchmarks/tuning).
 
@@ -146,9 +146,9 @@ We used these to find out whether xeode finishes big jobs. The checks are the 65
 
 | Job | Codex | xeode 0.2.0 | 0.2.0 against Codex |
 |---|---|---|---:|
-| Markdown to HTML, 652 checks | 22.6 (23.8, 21.4) | 15.4 (14.8, 15.9) | −32 % |
-| JSON Schema validator, 1,205 checks | 19.8 (20.0, 19.5) | 11.8 (11.4, 12.1) | −41 % |
-| **All** | **42.3** | **27.1** | **−36 %** |
+| Markdown to HTML, 652 checks | 22.6 (23.8, 21.4) | 15.4 (14.8, 15.9) | −32% |
+| JSON Schema validator, 1,205 checks | 19.8 (20.0, 19.5) | 11.8 (11.4, 12.1) | −41% |
+| **All** | **42.3** | **27.1** | **−36%** |
 
 For the Markdown job Codex fetched those 652 examples from the web and tested its program with them, in both runs. xeode's commands have
 no network unless you allow it, so it worked from what the model knows and missed one or two.
@@ -159,8 +159,8 @@ The model matters more than the tool. In the night of 22 December 2026 we gave t
 
 | Model, medium thinking | Runs that passed all checks | Credits compared with `gpt-6.3-astra` |
 |---|---|---:|
-| `gpt-6.2-sol` | 25 of 25 | about −60 % |
-| `gpt-6.1-terra` | 29 of 29 | about −85 % |
+| `gpt-6.2-sol` | 25 of 25 | about −60% |
+| `gpt-6.1-terra` | 29 of 29 | about −85% |
 
 These jobs were easy enough for all three. The five new jobs aren't. Both tools did them three times with each of the two cheaper models.
 The tables show the passed checks of each run and the average credits.
@@ -174,9 +174,9 @@ The tables show the passed checks of each run and the average credits.
 | Regular expression engine | 188, 189, 188 of 189 | 188, 188, 188 of 189 | 13.5 | 12.9 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 12.9 | 8.3 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 13.4 | 6.9 |
-| **All five** | **99.9 %**, 13 of 15 runs passed all | **99.9 %**, 12 of 15 runs passed all | **56.1** | **42.2** |
+| **All five** | **99.9%**, 13 of 15 runs passed all | **99.9%**, 12 of 15 runs passed all | **56.1** | **42.2** |
 
-xeode used 25 % fewer credits: 33 % on the chess engine, 36 % on TinyDB and 48 % on Click, but only 4 % on the database and on the regular
+xeode used 25% fewer credits: 33% on the chess engine, 36% on TinyDB and 48% on Click, but only 4% on the database and on the regular
 expressions. With this model xeode wrote as much as Codex did, about 118,000 tokens in one round, and writing is most of the price. The only check that failed is
 [the one with `\g<b>`](#what-failed) again, in two runs of Codex and in all three of xeode.
 
@@ -191,7 +191,7 @@ In xeode, one round of the five jobs took 42 credits with `gpt-6.2-sol` and 66 w
 | Regular expression engine | 132, 182, 177 of 189 | 185, 189, 188 of 189 | 2.8 | 6.7 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 76, 77 of 77 | 2.1 | 1.2 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.6 | 1.4 |
-| **All five** | **95 %**, 9 of 15 runs passed all | **98 %**, 9 of 15 runs passed all | **9.9** | **15.0** |
+| **All five** | **95%**, 9 of 15 runs passed all | **98%**, 9 of 15 runs passed all | **9.9** | **15.0** |
 
 The same at low thinking:
 
@@ -202,7 +202,7 @@ The same at low thinking:
 | Regular expression engine | 135, 179, 185 of 189 | 181, 189, 186 of 189 | 2.2 | 5.2 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 1.6 | 1.1 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.5 | 2.4 |
-| **All five** | **89 %**, 9 of 15 runs passed all | **91 %**, 10 of 15 runs passed all | **8.1** | **13.0** |
+| **All five** | **89%**, 9 of 15 runs passed all | **91%**, 10 of 15 runs passed all | **8.1** | **13.0** |
 
 A small model often answers that such a job is too much, or it writes a part, stops, and says so. `gpt-6.1-terra` did that more in xeode than in Codex, probably because
 xeode's rules ask for the whole job in few steps. So xeode now reads the closing words:
@@ -224,7 +224,7 @@ everything, and the regular expressions missed the same check as above.
 ## 3. What saves tokens, and what doesn't
 
 In the night of 22 December 2026 we tried 53 ideas in 508 runs with `gpt-6.3-astra` at medium thinking. Most did nothing. A single run
-can be 50 % cheaper by luck alone, so an idea needed several runs, or a replay from the same saved state, before we believed it.
+can be 50% cheaper by luck alone, so an idea needed several runs, or a replay from the same saved state, before we believed it.
 The runs are in [ideas.jsonl](benchmarks/tuning/ideas.jsonl); the names in brackets are the ones used there. Two starts that failed on
 a typing mistake of ours are left out.
 
@@ -232,14 +232,14 @@ a typing mistake of ours are left out.
 
 | Idea | What happened |
 |---|---|
-| The model sends its change, the test command and its closing message in one step. If the tests pass, the turn ends without another request (`ending`) | −33 % on small jobs, between +8 and −25 % on larger ones, measured with `gpt-6.2-sol` |
-| Shorter built-in rules, 760 tokens instead of 1,100 (`short`) | −14 %. A first version also dropped the words "tests for each requirement", and then a build failed 3 of 34 checks, so they came back |
-| One edit for many files (`many`) | −88 % on a rename across a package |
-| Code is moved by its line numbers and not written again (`copy`, `moves`) | −50 % on splitting a file |
+| The model sends its change, the test command and its closing message in one step. If the tests pass, the turn ends without another request (`ending`) | −33% on small jobs, between +8 and −25% on larger ones, measured with `gpt-6.2-sol` |
+| Shorter built-in rules, 760 tokens instead of 1,100 (`short`) | −14%. A first version also dropped the words "tests for each requirement", and then a build failed 3 of 34 checks, so they came back |
+| One edit for many files (`many`) | −88% on a rename across a package |
+| Code is moved by its line numbers and not written again (`copy`, `moves`) | −50% on splitting a file |
 | Patches that differ from the file only in blank lines are accepted (`forgive`) | 26 of 636 patches had been refused for this, at about 1,700 tokens each. Too rare to show in the averages |
-| After a break of 30 minutes, when OpenAI's cache is gone, a short record made by code replaces the history (`break-record`) | −27 % in one project, −4 % in another |
+| After a break of 30 minutes, when OpenAI's cache is gone, a short record made by code replaces the history (`break-record`) | −27% in one project, −4% in another |
 | The model is told which `AGENTS.md` files exist (`quiet`) | It had searched for them in 250 of 791 commands. Now it doesn't |
-| The model is told that commands can't open network ports | −25 % on a web service |
+| The model is told that commands can't open network ports | −25% on a web service |
 | Tests for edge cases only for new features, one short test for a fix (`aim`) | No clear difference, and all 24 runs passed |
 
 ### No effect that we could measure
@@ -252,14 +252,14 @@ a typing mistake of ours are left out.
 
 | Idea | What happened |
 |---|---|
-| Low thinking (`low`) | −6 to −20 %, but one of 7 runs failed a hidden check |
+| Low thinking (`low`) | −6 to −20%, but one of 7 runs failed a hidden check |
 | Code in a shorthand that a cheap model writes out (`shorthand`) | Failed 3 of 3 |
 | Tests that were just written go back as names only (`echo`) | The model forgot what its code did: both runs failed |
 | Asking for the design with the least code (`lean`) | More expensive |
 | The code of names in the request is attached (`located`), an index of where they are defined (`index`), search results with their function (`where`) | Nothing, or more expensive |
 | More room for the output of commands that only read (`roomy`) | 5.8 credits instead of 3.5 on fixing bugs in Django: the model asks for more |
-| Code goes back as an outline at the next message (`fold`) | +6 % over four pairs from the same saved state: the model reads its files again |
-| An outline in place of code right after it was written | +8 % |
+| Code goes back as an outline at the next message (`fold`) | +6% over four pairs from the same saved state: the model reads its files again |
+| An outline in place of code right after it was written | +8% |
 
 ### Saves, but isn't built in
 
@@ -275,9 +275,9 @@ of four jobs that Codex did much better, for three reasons:
 - The built-in rules asked for few steps and few words, and the model took that as leave to do only a part. They now ask for everything first.
 - Nothing noticed when the model itself wrote that something was missing. xeode now asks for the rest, for as long as the answers bring more of it, at most eight times.
 
-On the eleven practice jobs this costs about 12 % more credits than before. All 33 runs passed, as they did before.
+On the eleven practice jobs this costs about 12% more credits than before. All 33 runs passed, as they did before.
 
 ## 4. How much trimming does by itself
 
 [offline.py](benchmarks/tuning/offline.py) replays a fixed list of seven steps, among them two test runs and three reads of files, without a model. With xeode's limits, 44,358 tokens
-are sent over all steps. Without them it's 229,159. That is 81 % less, for this list. It says nothing about Codex, which has limits of its own.
+are sent over all steps. Without them it's 229,159. That is 81% less, for this list. It says nothing about Codex, which has limits of its own.

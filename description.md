@@ -132,7 +132,7 @@ Checked in December 2026.
 - macOS only. The sandbox uses `sandbox-exec`, which Apple calls deprecated, though it works. Windows and Linux need their own.
 - `!command` runs in the user's own shell, outside the sandbox, and `/undo` doesn't cover it.
 - Outside a git repository, and in repositories inside the project, `/undo` covers edits but not what commands changed.
-- The smaller the model, the less xeode saves. On the five benchmark jobs it used 49 % fewer credits than Codex with `gpt-6.3-astra` and 25 % fewer with `gpt-6.2-sol`, but 51 to 61 % more with `gpt-6.1-terra`: see "Cheaper models" in [benchmark.md](benchmark.md).
+- The smaller the model, the less xeode saves. On the five benchmark jobs it used 49% fewer credits than Codex with `gpt-6.3-astra` and 25% fewer with `gpt-6.2-sol`, but 51 to 61% more with `gpt-6.1-terra`: see "Cheaper models" in [benchmark.md](benchmark.md).
 - One known gap in xeode3d: a program that already runs as the user and swaps a folder for a link in the moment between the check and the use isn't caught.
 
 ## Working on it

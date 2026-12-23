@@ -28,7 +28,7 @@ uv tool install git+https://github.com/bournechoi4353/xeode.git
 
 ## Why xeode?
 
-- **About half the credits.** xeode takes fewer steps than Codex and trims what it sends. On five jobs of writing new code it used 49 % fewer of OpenAI's credits with the same model. [The numbers, and what they don't show](#the-benchmark).
+- **About half the credits.** xeode takes fewer steps than Codex and trims what it sends. On five jobs of writing new code it used 49% fewer of OpenAI's credits with the same model. [The numbers, and what they don't show](#the-benchmark).
 - **Nothing to set up.** Sign in with ChatGPT once and it works in any folder, on your plan and without an API key. It reads the `AGENTS.md` you already have.
 - **A 3D mode that makes real things.** Describe a bracket, a box or a gearbox, watch it take shape in your browser, and get files to print or build it.
 
@@ -38,16 +38,16 @@ We gave Codex and xeode the same five jobs, three times each, with the same mode
 
 | New code to write | Input tokens | Output tokens | Total tokens | Credits | Runs that passed every check |
 |---|---:|---:|---:|---:|---:|
-| Chess rules engine | 185k → 13k | 8.3k → 7.1k | 193k → 20k | 13 → 9 (−33 %) | 3 of 3 → 3 of 3 |
-| SQL database | 602k → 27k | 19k → 16k | 621k → 44k | 31 → 20 (−36 %) | 3 of 3 → 3 of 3 |
-| Regular expression engine | 1.04M → 41k | 19k → 13k | 1.05M → 55k | 35 → 17 (−52 %) | 3 of 3 → 1 of 3 |
-| Indexes for TinyDB | 681k → 34k | 11k → 5.5k | 691k → 39k | 25 → 10 (−61 %) | 3 of 3 → 3 of 3 |
-| Config files for Click | 727k → 56k | 11k → 5.3k | 738k → 61k | 26 → 11 (−59 %) | 3 of 3 → 3 of 3 |
-| **All five** | **3.23M → 171k** | **68k → 48k** | **3.30M → 219k** | **129 → 66 (−49 %)** | **15 of 15 → 13 of 15** |
+| Chess rules engine | 185k → 13k | 8.3k → 7.1k | 193k → 20k | 13 → 9 (−33%) | 3 of 3 → 3 of 3 |
+| SQL database | 602k → 27k | 19k → 16k | 621k → 44k | 31 → 20 (−36%) | 3 of 3 → 3 of 3 |
+| Regular expression engine | 1.04M → 41k | 19k → 13k | 1.05M → 55k | 35 → 17 (−52%) | 3 of 3 → 1 of 3 |
+| Indexes for TinyDB | 681k → 34k | 11k → 5.5k | 691k → 39k | 25 → 10 (−61%) | 3 of 3 → 3 of 3 |
+| Config files for Click | 727k → 56k | 11k → 5.3k | 738k → 61k | 26 → 11 (−59%) | 3 of 3 → 3 of 3 |
+| **All five** | **3.23M → 171k** | **68k → 48k** | **3.30M → 219k** | **129 → 66 (−49%)** | **15 of 15 → 13 of 15** |
 
 - **Look at the credits, not at the tokens.** Credits are OpenAI's price for the tokens. Most of what Codex sends is cached input, which costs a twentieth, so the total of all tokens flatters us.
 - **The code has to work.** Codex passed every hidden check in 15 of 15 runs, xeode in 13. In the two others, [one of 189 checks](benchmark.md#what-failed) failed.
-- **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25 % fewer credits, and with the small `gpt-6.1-terra` the saving is gone. There xeode got as much of the five jobs done as Codex, or a little more, but used 51 % more credits. [More on that](benchmark.md#cheaper-models).
+- **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25% fewer credits, and with the small `gpt-6.1-terra` the saving is gone. There xeode got as much of the five jobs done as Codex, or a little more, but used 51% more credits. [More on that](benchmark.md#cheaper-models).
 - **Check it yourself** with one command: `python3 benchmarks/run.py`. The jobs, the hidden checks and every run are in [benchmarks](benchmarks/README.md). [benchmark.md](benchmark.md) has all the measurements, also the bad ones.
 
 ### How it works
@@ -62,7 +62,8 @@ An agent sends the whole conversation again with every step it takes. xeode take
 Don't take our word for it:
 
 ```sh
-xeode --inspect-prompt "fix the failing test"   # exactly what would be sent to OpenAI, without sending it
+# shows exactly what would be sent to OpenAI, and sends nothing
+xeode --inspect-prompt "fix the failing test"
 ```
 
 After every turn, one line says what it took:

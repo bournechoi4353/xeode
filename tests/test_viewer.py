@@ -151,6 +151,8 @@ def test_when_it_cannot_open(root, stand, monkeypatch):  # noqa: F811
     planted.mkdir()
     program = Path(os.environ["PATH"].split(os.pathsep)[0], "xeode3d")
     program.rename(planted / "xeode3d")
+    without = [folder for folder in os.environ["PATH"].split(os.pathsep) if not Path(folder, "xeode3d").exists()]  # a real one may be installed
+    monkeypatch.setenv("PATH", os.pathsep.join(without))
     assert Viewers().open(root, stand) == ("", "xeode3d isn't installed")
     monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ['PATH']}")
     assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()

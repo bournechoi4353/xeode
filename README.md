@@ -1,19 +1,60 @@
-# xeode
+<p align="center">
+  <img src="docs/xeode.svg" width="108" height="108" alt="xeode geode logo">
+</p>
+<h1 align="center">xeode</h1>
+<p align="center">
+  A macOS terminal coding agent that uses your ChatGPT plan and keeps token usage in view.
+</p>
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#command-reference">Commands</a> ·
+  <a href="#safety-and-privacy">Safety</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
 
-A terminal coding agent for macOS that runs on your ChatGPT plan and is built to use
-few tokens.
+## Features
 
-## Install
+- **Plan before editing.** Ask xeode to trace a bug, review its proposed fix, then let it edit files and run tests.
+- **Choose what the model sees.** Attach specific lines, files or screenshots. Set a test command so only failures go back to the model.
+- **Track token usage.** Inspect the current context, see which steps used tokens and get a warning before large requests.
+- **Organize project chats.** Search conversations, resume a session or ask a side question without changing the main conversation.
+- **Recover from mistakes.** Undo file changes or rewind to an earlier message. See [checkpoint limits](#safety-and-privacy).
 
-Needs Python 3.12 or later and git.
+## Quick start
 
-    python3 -m venv .venv
-    .venv/bin/pip install -e '.[dev]'
-    .venv/bin/xeode login
+You'll need **macOS**, **Python 3.12 or later**, **Git** and a **ChatGPT account**. Requests count toward your plan's usage limits.
 
-`login` opens your browser to continue with ChatGPT. Tokens are kept in macOS Keychain.
+### 1. Install from source
 
-## Use
+```sh
+git clone https://github.com/bournechoi4353/xeode.git
+cd xeode
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+xeode login
+```
+
+Sign in with ChatGPT in your browser. xeode stores authentication tokens in macOS Keychain.
+In a new terminal, run `source /path/to/xeode/.venv/bin/activate` with the path to your clone.
+
+### 2. Open your project
+
+```sh
+cd /path/to/your/project
+xeode
+```
+
+### 3. Try a first task
+
+Enter `/plan`, then ask a question such as:
+
+> Find where the CLI handles invalid options. Suggest a clearer error message and a regression test.
+
+Review the plan and enter `/go` to start making changes. Press **Esc** to stop work or type `/help` to explore commands.
+
+## Launch options
 
     xeode                     open the app in the current project
     xeode -c                  open it on the latest chat
@@ -22,10 +63,14 @@ Needs Python 3.12 or later and git.
     xeode --auto              don't ask before project edits and sandboxed commands
     xeode probe               check which token-saving options your account accepts
 
+With `-p`, anything needing approval is refused unless you add `--auto`.
+
+## Keyboard and mouse controls
+
 xeode fills the terminal window. This project's chats are on the left, the open chat is on
 the right, and the message box is at the bottom. Click anything, or use the keys:
 
-| | |
+| Shortcut | Action |
 |---|---|
 | Enter, Ctrl-J | send, new line. Messages sent while it works wait their turn |
 | Esc | stop the work, or close a menu |
@@ -39,9 +84,11 @@ the right, and the message box is at the bottom. Click anything, or use the keys
 The model and effort at the top right are menus. Narrow windows hide the chat list; Tab
 shows it.
 
-Type `/` for commands. The ones worth knowing first:
+## Command reference
 
-| | |
+Type `/` to browse the command menu. You can also mention files directly in a message.
+
+| Input | Action |
 |---|---|
 | `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or an image |
 | `!command`, `!!command` | run it yourself; `!!` also shows the output to the model |
@@ -51,8 +98,11 @@ Type `/` for commands. The ones worth knowing first:
 | `/check pytest -q` | run after edits; only failures are sent to the model |
 | `/why`, `/cost`, `/context` | what used the tokens, totals, and what is in context |
 | `/map` | show a map of the code; `/map on` adds about 1,000 tokens to new sessions |
+| `/model` | list models available to your account |
 | `/rename NAME` | name the open chat |
 | `/theme`, `/vim`, `/alerts` | colours, vim keys, and a bell or notification when work finishes |
+
+## Configuration
 
 xeode asks before a message that would send over 20,000 uncached tokens
 (`warn_tokens` in the config).
@@ -62,12 +112,10 @@ project) or `~/.xeode/commands/NAME.md`. `$ARGUMENTS` and `$1` to `$9` are fille
 a `description:` header is shown in the menu. Custom themes go in
 `~/.xeode/themes/NAME.toml`, for example `accent = "1;35"`.
 
-With `-p`, anything needing approval is refused unless you add `--auto`.
-
 Put standing instructions in `AGENTS.md` and keep it short, since it is part of every
 request. Settings are in `~/.xeode/config.toml`.
 
-## Limits worth knowing
+## Safety and privacy
 
 - OpenAI provides no way to read your remaining allowance. Check
   <https://chatgpt.com/settings/usage>.
@@ -81,7 +129,14 @@ request. Settings are in `~/.xeode/config.toml`.
 - Whether images work depends on the model. A refused image is removed from the session.
 - Session logs in `~/.xeode` contain your prompts and tool output, readable only by you.
 
-## Compared with Codex
+## Benchmarks
+
+Across 11 single-message coding tasks, xeode used **44% fewer estimated credits**
+and **47% fewer new tokens** than Codex. The sample was small, and these estimates
+do not measure your remaining ChatGPT allowance.
+
+<details>
+<summary>Task results, methodology and limitations</summary>
 
 Averages for the same prompts, model and effort (`gpt-6.3-astra`, medium), December 2026.
 Credits are worked out from OpenAI's [rate card](https://help.openai.com/en/articles/20001106-codex-rate-card):
@@ -116,7 +171,20 @@ token, and used in xeode it also passed the hidden checks in all 29 runs of thes
 Harder work may show a difference that these don't. OpenAI doesn't say whether what's included in a plan is counted at the same rates.
 Repeat this with `bench/compare.py`; it uses your allowance.
 
-## Develop
+</details>
 
-    .venv/bin/pytest
-    .venv/bin/python bench/offline.py
+## Development
+
+From the repository root with the virtual environment active:
+
+```sh
+python -m pip install -e '.[dev]'
+python -m pytest
+python bench/offline.py
+```
+
+See the [benchmark results](bench/results.jsonl) for individual runs.
+
+## License
+
+xeode is available under the [MIT License](LICENSE).

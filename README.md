@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/xeode.svg" width="108" height="108" alt="xeode geode logo">
+  <img src="docs/xeode.svg" width="96" height="96" alt="xeode geode logo">
 </p>
 <h1 align="center">xeode</h1>
 <p align="center">
-  Plan changes, review diffs and run tests in your terminal using your ChatGPT plan.
+  <b>An open-source alternative to OpenAI's Codex CLI that used about half the credits<br>in our benchmark, with a built-in 3D modeling mode.</b>
 </p>
 <p align="center">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-30303c?style=flat-square">
@@ -11,192 +11,190 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-b8a8f8?style=flat-square"></a>
 </p>
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#command-reference">Commands</a> ·
-  <a href="#safety-and-privacy">Safety</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#development">Development</a>
+  <img src="docs/demo.gif" width="100%" alt="xeode fixes a crash, runs the tests and shows the tokens it used, then designs a hinged box from a sketch in its 3D mode">
 </p>
-
-<p align="center">
-  <img src="docs/session.svg" width="100%" alt="xeode terminal showing project chats, a Python diff for blank searches, and passing pytest results">
-</p>
-<p align="center">
-  <sub>Example session · Review a fix and its test results without leaving the terminal.</sub>
-</p>
-
-## Features
-
-- **Plan before editing.** Ask xeode to trace a bug, review its proposed fix, then let it edit files and run tests.
-- **Choose what the model sees.** Attach specific lines, files or screenshots. Set a test command so only failures go back to the model.
-- **Track token usage.** Inspect the current context, see which steps used tokens and get a warning before large requests.
-- **Organize project chats.** Search conversations, resume a session or ask a side question without changing the main conversation.
-- **Recover from mistakes.** Undo file changes or rewind to an earlier message. See [checkpoint limits](#safety-and-privacy).
-
-## Quick start
-
-You'll need **macOS**, **Python 3.12 or later**, **Git** and a **ChatGPT account**. Requests count toward your plan's usage limits.
-
-### 1. Install from source
 
 ```sh
-git clone https://github.com/bournechoi4353/xeode.git
-cd xeode
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-xeode login
+uv tool install git+https://github.com/bournechoi4353/xeode.git
 ```
 
-Sign in with ChatGPT in your browser. xeode stores authentication tokens in macOS Keychain.
-In a new terminal, run `source /path/to/xeode/.venv/bin/activate` with the path to your clone.
+<p align="center">
+  <sub>Needs macOS, <a href="https://docs.astral.sh/uv/">uv</a>, git and a ChatGPT account. Then run <code>xeode</code> in your project.</sub>
+</p>
 
-### 2. Open your project
+> [!WARNING]
+> **xeode is in early development.** Things may break or change without notice, so use it at your own risk.
+> Keep your work in git, and look at what it wants to do before you say yes.
+
+## Why xeode?
+
+- **About half the credits.** xeode takes fewer steps than Codex and trims what it sends. On five jobs of writing new code it used 49 % fewer of OpenAI's credits with the same model. [The numbers, and what they don't show](#the-benchmark).
+- **Nothing to set up.** Sign in with ChatGPT once and it works in any folder, on your plan and without an API key. It reads the `AGENTS.md` you already have.
+- **A 3D mode that makes real things.** Describe a bracket, a box or a gearbox, watch it take shape in your browser, and get files to print or build it.
+
+## The benchmark
+
+We gave Codex and xeode the same five jobs, three times each, with the same model (`gpt-6.3-astra`) at medium thinking. All of them are about writing new code: three programs from nothing, and a big feature for each of two open-source libraries. The averages, Codex → xeode:
+
+| New code to write | Input tokens | Output tokens | Total tokens | Credits | Runs that passed every check |
+|---|---:|---:|---:|---:|---:|
+| Chess rules engine | 185k → 13k | 8.3k → 7.1k | 193k → 20k | 13 → 9 (−33 %) | 3 of 3 → 3 of 3 |
+| SQL database | 602k → 27k | 19k → 16k | 621k → 44k | 31 → 20 (−36 %) | 3 of 3 → 3 of 3 |
+| Regular expression engine | 1.04M → 41k | 19k → 13k | 1.05M → 55k | 35 → 17 (−52 %) | 3 of 3 → 1 of 3 |
+| Indexes for TinyDB | 681k → 34k | 11k → 5.5k | 691k → 39k | 25 → 10 (−61 %) | 3 of 3 → 3 of 3 |
+| Config files for Click | 727k → 56k | 11k → 5.3k | 738k → 61k | 26 → 11 (−59 %) | 3 of 3 → 3 of 3 |
+| **All five** | **3.23M → 171k** | **68k → 48k** | **3.30M → 219k** | **129 → 66 (−49 %)** | **15 of 15 → 13 of 15** |
+
+- **Look at the credits, not at the tokens.** Credits are OpenAI's price for the tokens. Most of what Codex sends is cached input, which costs a twentieth, so the total of all tokens flatters us.
+- **The code has to work.** Codex passed every hidden check in 15 of 15 runs, xeode in 13. In the two others, [one of 189 checks](benchmark.md#what-failed) failed.
+- **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25 % fewer credits, and with the small `gpt-6.1-terra` the saving is gone. There xeode got as much of the five jobs done as Codex, or a little more, but used 51 % more credits. [More on that](benchmark.md#cheaper-models).
+- **Check it yourself** with one command: `python3 benchmarks/run.py`. The jobs, the hidden checks and every run are in [benchmarks](benchmarks/README.md). [benchmark.md](benchmark.md) has all the measurements, also the bad ones.
+
+### How it works
+
+An agent sends the whole conversation again with every step it takes. xeode takes fewer steps and carries less:
+
+- **One look, one patch.** The model asks for everything it needs in one step. Then it sends the change, the test command and its closing message together. If the tests pass, the turn is over, without another request.
+- **Trimmed before it's sent.** Test logs and other output are cut to the part that matters, and the full text is saved where the model can search it. Lines it has already read aren't sent twice.
+- **Edits by reference.** To move or rename code, the model says "lines 40 to 95" or "replace this everywhere". Your computer does the rest, so nothing gets written out again.
+- **A short, steady start.** The built-in instructions take about 900 tokens and never change, so OpenAI's cheap cached rate applies. Long chats are shortened, and nothing is lost: the full log stays on your disk.
+
+Don't take our word for it:
 
 ```sh
-cd /path/to/your/project
-xeode
+xeode --inspect-prompt "fix the failing test"   # exactly what would be sent to OpenAI, without sending it
 ```
 
-### 3. Try a first task
+After every turn, one line says what it took:
 
-Enter `/plan`, then ask a question such as:
+```
+Tokens used: 4,639 new, 0 cached (about 7,215 more kept out, 60%), 2 requests, 21s
+```
 
-> Find where the CLI handles invalid options. Suggest a clearer error message and a regression test.
+The part in brackets is what xeode cut or didn't send again. It isn't a comparison with Codex: what Codex would have used on the same turn can't be known without running it.
 
-Review the plan and enter `/go` to start making changes. Press **Esc** to stop work or type `/help` to explore commands.
+## The 3D mode
 
-## Launch options
+<p align="center">
+  <img src="docs/viewer.png" width="100%" alt="The 3D viewer in a browser, showing a hinged enclosure that xeode designed from a sketch">
+</p>
 
-    xeode                     open the app in the current project
-    xeode -c                  open it on the latest chat
-    xeode --plain             a plain scrolling prompt instead of the full-screen app
-    xeode -p "fix the test"   handle one request and exit
-    xeode --auto              don't ask before project edits and sandboxed commands
-    xeode probe               check which token-saving options your account accepts
+Say what you want. A sketch or a photo helps:
 
-With `-p`, anything needing approval is refused unless you add `--auto`.
+```sh
+xeode 3d "a mounting bracket for a NEMA 17 motor"
+```
 
-## Keyboard and mouse controls
+or inside xeode:
 
-xeode fills the terminal window. This project's chats are on the left, the open chat is on
-the right, and the message box is at the bottom. Click anything, or use the keys:
+> /3d a hinged enclosure for @sketch.png
+>
+> /3d a wall hook that holds a 2 kg bag
 
-| Shortcut | Action |
+The design opens in your browser and changes while the model works. Turn it, cut it open, change its sizes, move its joints, load a part to see where it breaks, or click a place and ask for a change there. Screws, bearings and motors have the sizes of ones you can buy, and gears really mesh.
+
+| You get | |
 |---|---|
-| Enter, Ctrl-J | send, new line. Messages sent while it works wait their turn |
-| Esc | stop the work, or close a menu |
-| Tab | go to the chat list: type to search, Enter to open, Ctrl-X to delete |
-| Ctrl-N, Ctrl-B | new chat, hide or show the list |
-| Page Up, Page Down, mouse wheel | scroll. Click "more" to unfold a long result |
-| drag | select text and copy it |
-| Y, A, N | answer a question: yes, always, no. Or type what to do instead |
-| Ctrl-Q | quit |
+| `3MF`, `STL` | to print, with the plates laid out for your printer |
+| `STEP` | for CAD programs and workshops |
+| `DXF`, `SVG`, `PDF` | outlines for a laser or router, and templates at full size |
+| shopping list, assembly guide | what to buy, and every step with a picture |
 
-The model and effort at the top right are menus. Narrow windows hide the chat list; Tab
-shows it.
+The 3D mode is an extra, called [xeode3d](xeode3d/README.md). To install it:
 
-## Command reference
+```sh
+git clone https://github.com/bournechoi4353/xeode.git && cd xeode
+uv run --project xeode3d --frozen --all-extras xeode3d setup
+```
 
-Type `/` to browse the command menu. You can also mention files directly in a message.
+When the whole design stands, xeode goes through it once more piece by piece, with tests for each. That makes better designs and takes far more of your plan than writing code; `/pieces off` leaves it out. Results are estimates, never proof that something is safe.
 
-| Input | Action |
+## Quickstart and commands
+
+1. Install xeode with the line at the top and run `xeode login`. Sign in with ChatGPT in your browser. Your tokens go to the macOS Keychain. If macOS asks about it later, that is xeode reading its own entry: choose *Always Allow*.
+2. Run `xeode` in your project.
+3. Ask for something: "find out why the search crashes on an empty text, and fix it". xeode shows each change and command, and you say yes or no.
+
+Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's limits.
+
+### Command line
+
+| | |
 |---|---|
-| `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or an image |
+| `xeode`, `xeode -c` | open the app, or open it on the latest chat |
+| `xeode -p "fix the test"` | do one thing and exit. Without `--auto` it can only look. Text piped in goes along: `pytest \| xeode -p "why?"` |
+| `xeode --auto` | don't ask before edits in the project and sandboxed commands |
+| `xeode 3d "a phone stand"` | design something in 3D |
+| `xeode --inspect-prompt "..."` | show what would be sent, without sending it |
+| `xeode --model NAME --effort LEVEL` | another model or thinking level for this run |
+| `xeode --plain` | a plain scrolling prompt in place of the full-screen app |
+
+### In the app
+
+| | |
+|---|---|
+| `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or a picture |
 | `!command`, `!!command` | run it yourself; `!!` also shows the output to the model |
-| `/plan`, `/go` | look without changing files, then carry out the plan (Shift-Tab toggles) |
-| `/undo`, `/redo`, `/rewind` | reverse file changes, or go back to an earlier message |
-| `/btw question` | ask something without adding it to the conversation |
-| `/check pytest -q` | run after edits; only failures are sent to the model |
-| `/why`, `/cost`, `/context` | what used the tokens, totals, and what is in context |
-| `/map` | show a map of the code; `/map on` adds about 1,000 tokens to new sessions |
-| `/model` | list models available to your account |
-| `/rename NAME` | name the open chat |
-| `/theme`, `/vim`, `/alerts` | colours, vim keys, and a bell or notification when work finishes |
+| `/mode` | ask first, auto, or plan (look, but change nothing) |
+| `/plan`, `/go` | make a plan, then carry it out |
+| `/undo`, `/redo`, `/rewind` | take changes back, or return to an earlier message |
+| `/btw QUESTION` | ask something on the side, without adding it to the chat |
+| `/check pytest -q` | run this after edits; only failures go to the model |
+| `/cost`, `/why`, `/context`, `/budget` | what was used, why, what the model sees now, and a limit |
+| `/github` | whether pushing to GitHub works, and signing in to it |
+| `/3d`, `/view`, `/pieces` | design in 3D, show a design, work through it piece by piece |
+| `/model`, `/effort`, `/theme`, `/vim`, `/alerts` | settings |
 
-## Configuration
+`/help` lists all of them.
 
-xeode asks before a message that would send over 20,000 uncached tokens
-(`warn_tokens` in the config).
+### Keys
 
-Your own commands are Markdown prompts in `.xeode/commands/NAME.md` (shared with the
-project) or `~/.xeode/commands/NAME.md`. `$ARGUMENTS` and `$1` to `$9` are filled in, and
-a `description:` header is shown in the menu. Custom themes go in
-`~/.xeode/themes/NAME.toml`, for example `accent = "1;35"`.
+| | |
+|---|---|
+| Enter, Ctrl-J | send, new line. Messages you send while it works wait their turn |
+| Esc | stop the work |
+| Shift-Tab | change the mode: ask first, auto, plan |
+| Y, A, N | answer a question: yes, always, no. Or type what to do instead |
+| Tab | the list of chats: type to search, Enter to open, Ctrl-X to delete |
+| Ctrl-N, Ctrl-B, Ctrl-Q | new chat, hide the list, quit |
 
-Put standing instructions in `AGENTS.md` and keep it short, since it is part of every
-request. Settings are in `~/.xeode/config.toml`.
+You can also click everything, scroll with the wheel, and drag to copy.
 
-## Safety and privacy
+### Settings
 
-- OpenAI provides no way to read your remaining allowance. Check
-  <https://chatgpt.com/settings/usage>.
-- `/undo` covers project files that git doesn't ignore. Outside a git repo it covers
-  edits, but not changes made by commands.
-- In a git repo, checkpoints are kept as `refs/xeode/*`. They can include untracked files
-  that aren't ignored, and are not pushed by a normal `git push`.
-- `!command` runs in your own shell: it isn't sandboxed, and `/undo` doesn't cover it.
-- `/rewind` can't go back past a summary, or past a break of over 30 minutes in a longer
-  chat: old output and code are then left out to save tokens. The full log is still kept.
-- Whether images work depends on the model. A refused image is removed from the session.
-- Session logs in `~/.xeode` contain your prompts and tool output, readable only by you.
+Settings are in `~/.xeode/config.toml`. The ones people change:
 
-## Benchmarks
+| | default | |
+|---|---|---|
+| `model`, `effort` | your choice at the first start, `"medium"` | the model matters most for what a job costs: see [cheaper models](benchmark.md#cheaper-models). Less thinking saves a little more and misses something now and then |
+| `mode` | `"ask"` | `"auto"` starts without asking before edits and sandboxed commands |
+| `warn_tokens` | `20000` | ask before a message that sends more new tokens than this |
+| `budget` | `0` | a limit of new tokens for each chat; 0 is none |
+| `alerts` | `"bell"` | or `"desktop"`, or `"off"` |
 
-Across 11 single-message coding tasks, xeode used **44% fewer estimated credits**
-and **47% fewer new tokens** than Codex. The sample was small, and these estimates
-do not measure your remaining ChatGPT allowance.
+Standing instructions belong in `AGENTS.md`. Keep it short, because it is part of every request. Your own slash commands are Markdown files in `.xeode/commands/`.
 
-<details>
-<summary>Task results, methodology and limitations</summary>
+## Safety
 
-Averages for the same prompts, model and effort (`gpt-6.3-astra`, medium), December 2026.
-Credits are worked out from OpenAI's [rate card](https://help.openai.com/en/articles/20001106-codex-rate-card):
-200 per million uncached input tokens, 10 cached and 1,000 output. "New" is uncached input
-plus output.
+- Commands run in a sandbox of macOS: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- `/undo` covers files that git doesn't ignore. Outside a git repository, and in repositories inside your project, it covers edits but not what commands changed.
+- Checkpoints are kept in your repository as `refs/xeode/*`. A normal `git push` doesn't send them.
+- Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI, and nowhere else.
+- OpenAI offers no way to read what is left of your plan. Look at <https://chatgpt.com/settings/usage>.
 
-| Task | Runs (Codex / xeode) | Codex credits | xeode credits | Saved | Codex new tokens | xeode new tokens | Saved |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Fix a bug | 2 / 2 | 3.0 | 1.2 | 59% | 7,870 | 4,162 | 47% |
-| Add a feature | 2 / 2 | 2.6 | 0.8 | 68% | 6,275 | 2,307 | 63% |
-| Fix a failing test, noisy output | 2 / 2 | 2.2 | 1.0 | 53% | 6,012 | 3,925 | 35% |
-| Rename an option across a package | 2 / 2 | 2.5 | 0.8 | 70% | 6,274 | 2,729 | 57% |
-| Split a long file into three | 2 / 2 | 4.1 | 2.0 | 50% | 9,819 | 6,678 | 32% |
-| Fix four bugs in Django's source | 2 / 3 | 7.8 | 3.3 | 58% | 16,932 | 10,539 | 38% |
-| Add a field type across Django | 2 / 3 | 6.9 | 3.7 | 46% | 15,036 | 8,618 | 43% |
-| Write a spreadsheet engine | 2 / 2 | 11.1 | 6.3 | 43% | 19,656 | 7,333 | 63% |
-| Write a room booking web service | 2 / 2 | 11.8 | 8.7 | 27% | 21,752 | 15,922 | 27% |
-| Write a small programming language | 2 / 2 | 9.8 | 7.4 | 24% | 17,672 | 8,577 | 51% |
-| Write a small version control tool | 2 / 2 | 12.5 | 6.3 | 49% | 21,447 | 7,464 | 65% |
-
-Over all eleven tasks that is 44% fewer credits and 47% fewer new tokens. In these runs
-xeode's most expensive run of each task cost less than Codex's cheapest, and every run
-passed its hidden checks. Neither is guaranteed: runs of the same task can differ by half,
-and there are only a few of each.
-
-Savings are smallest when most of the work is writing new code. These are single messages.
-xeode saves part of its tokens by ending a turn without sending the last code back, and pays
-for that code if you send another message.
-
-A cheaper model saves more than any of this. `gpt-6.1-terra` costs an eighth as much per
-token, and used in xeode it also passed the hidden checks in all 29 runs of these tasks.
-Harder work may show a difference that these don't. OpenAI doesn't say whether what's included in a plan is counted at the same rates.
-Repeat this with `bench/compare.py`; it uses your allowance.
-
-</details>
+xeode isn't made or endorsed by OpenAI.
 
 ## Development
 
-From the repository root with the virtual environment active:
-
 ```sh
+git clone https://github.com/bournechoi4353/xeode.git && cd xeode
+python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e '.[dev]'
 python -m pytest
-python bench/offline.py
 ```
 
-See the [benchmark results](bench/results.jsonl) for individual runs.
+[description.md](description.md) sums up what xeode is and how everything works, and [benchmark.md](benchmark.md) holds every measurement, including the ideas that failed.
 
 ## License
 
-xeode is available under the [MIT License](LICENSE).
+[MIT](LICENSE)

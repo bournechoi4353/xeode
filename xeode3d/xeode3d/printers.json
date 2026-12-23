@@ -1,0 +1,36 @@
+{
+  "Bambu Lab H2D": {
+    "names": ["H2D", "Bambu H2D", "H2D Pro", "Bambu Lab H2D Pro"], "default": true, "bed": [350, 320], "area": [25, 0, 325, 320], "height": 320, "apart": [[145, 310, 256, 320]],
+    "remark": "what both nozzles reach; one alone reaches 325 x 320 mm",
+    "source": "https://bambulab.com/en/h2d/tech-specs"
+  },
+  "Bambu Lab H2C": {
+    "names": ["H2C", "Bambu H2C"], "bed": [330, 320], "area": [25, 0, 325, 320], "height": 320, "apart": [[145, 310, 251, 320]],
+    "remark": "what both nozzles reach",
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab H2S": {
+    "names": ["H2S", "Bambu H2S"], "bed": [340, 320], "area": [0, 0, 340, 320], "height": 340,
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab X1 Carbon": {
+    "names": ["X1 Carbon", "X1C", "X1", "X1E", "Bambu X1C", "Bambu X1 Carbon", "Bambu Lab X1", "Bambu Lab X1E"], "bed": [256, 256], "area": [0, 0, 256, 256], "height": 250, "apart": [[0, 0, 18, 28]],
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab P1S": {
+    "names": ["P1S", "P1P", "Bambu P1S", "Bambu P1P", "Bambu Lab P1P"], "bed": [256, 256], "area": [0, 0, 256, 256], "height": 250, "apart": [[0, 0, 18, 28]],
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab P2S": {
+    "names": ["P2S", "Bambu P2S"], "bed": [256, 256], "area": [0, 0, 256, 256], "height": 256, "apart": [[153, 235, 216, 256]],
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab A1": {
+    "names": ["A1", "Bambu A1"], "bed": [256, 256], "area": [0, 0, 256, 256], "height": 256,
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  },
+  "Bambu Lab A1 mini": {
+    "names": ["A1 mini", "Bambu A1 mini"], "bed": [180, 180], "area": [0, 0, 180, 180], "height": 180,
+    "source": "Bambu Studio 02.04.00.70, profiles/BBL/machine"
+  }
+}

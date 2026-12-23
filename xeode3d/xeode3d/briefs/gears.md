@@ -1,0 +1,8 @@
+1. The job. Which torque and speed come in here, from the loads above, at the worst moment and all day? Is the ratio what the whole needs?
+2. The teeth. {run} test {id} --torque GEAR=NM --as NAME says how strong they are at their feet, and how hard they press on each other. Their feet should hold twice the worst moment, and 3.5 times what is there all day, because teeth tire. Too weak: a wider face, a larger module, or a better material. Far stronger than needed: a finer or narrower pair makes everything around it smaller too.
+3. Their numbers. Under 17 teeth are undercut and weak. Without a common factor every tooth meets every other, and they wear evenly. The face is some 6 to 14 modules wide, all of it meets, and the pinion is a little wider than the gear.
+4. Can they be bought? Think of the standard sizes (module or pitch, bore, width) and of makers that sell them. If not, say who cuts them and from what.
+5. The distance between the axes. The holes of which part set it? If that is more than one part, what lines them up? There is a little play between the teeth, and what the holes are off must not use it up.
+6. What turns each gear with its shaft, and does that hold this torque: key, hex, flat, spline, screws (force = torque / radius)? What keeps the gear in its place along the shaft, on both sides?
+7. The teeth push their shafts apart with about a third of the force between them. Is there a bearing close to each gear, or does a shaft reach out and bend, so that the teeth only meet at one end?
+8. What covers the teeth from fingers, chips and cables, and how does grease get to them?

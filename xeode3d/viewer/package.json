@@ -1,0 +1,17 @@
+{
+  "name": "xeode3d-viewer",
+  "private": true,
+  "type": "module",
+  "description": "The page `xeode3d view` shows. Users don't need Node: the built files are kept in ../xeode3d/site.",
+  "license": "MIT",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build"
+  },
+  "devDependencies": {
+    "@types/three": "0.188.0",
+    "three": "0.188.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.5"
+  }
+}

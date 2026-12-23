@@ -3,14 +3,26 @@
 </p>
 <h1 align="center">xeode</h1>
 <p align="center">
-  A macOS terminal coding agent that uses your ChatGPT plan and keeps token usage in view.
+  Plan changes, review diffs and run tests in your terminal using your ChatGPT plan.
+</p>
+<p align="center">
+  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-30303c?style=flat-square">
+  <img alt="Python 3.12 or later" src="https://img.shields.io/badge/python-3.12%2B-a8b8ff?style=flat-square">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-b8a8f8?style=flat-square"></a>
 </p>
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#command-reference">Commands</a> ·
   <a href="#safety-and-privacy">Safety</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="LICENSE">MIT license</a>
+  <a href="#development">Development</a>
+</p>
+
+<p align="center">
+  <img src="docs/session.svg" width="100%" alt="xeode terminal showing project chats, a Python diff for blank searches, and passing pytest results">
+</p>
+<p align="center">
+  <sub>Example session · Review a fix and its test results without leaving the terminal.</sub>
 </p>
 
 ## Features

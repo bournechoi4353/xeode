@@ -12,20 +12,19 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .sandbox import SECRET_NAME, which
+from .sandbox import SECRET_NAME, holds, which
 
 PATIENCE = 30  # seconds for a viewer to start
 
 
 def installed(root: Path) -> tuple[str, str]:
-    """The xeode3d on the PATH, or why not. It runs outside the sandbox, so a project can't bring its own, nor a link to another program."""
-    found = shutil.which("xeode3d") or which("xeode3d")
-    if not found:
-        return "", "xeode3d isn't installed"
-    file = Path(found)
-    if root in (file.parent.resolve() / file.name).parents or root in file.resolve().parents:
-        return "", f"{found} is part of this project, so it wasn't trusted"
-    return found, ""
+    """The xeode3d on xeode's own PATH, or why not. It runs outside the sandbox, so it can't be one that a command put there, or a link to it."""
+    found = shutil.which("xeode3d")
+    if found and not holds(root, found):
+        return found, ""
+    if found := found or which("xeode3d"):
+        return "", f"{found} is where commands can write, so it wasn't trusted"
+    return "", "xeode3d isn't installed"
 
 
 def environment() -> dict[str, str]:

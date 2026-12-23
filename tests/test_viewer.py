@@ -13,7 +13,7 @@ from test_agent import FakeUI, call, make, root  # noqa: F401
 from test_features import app_for
 from test_screen import idle, shown, until, use
 
-from xeode import context
+from xeode import context, sandbox
 from xeode.config import home
 from xeode.tools import Toolbox
 from xeode.viewer import Viewers
@@ -167,6 +167,14 @@ def test_when_it_cannot_open(root, stand, tmp_path, monkeypatch):  # noqa: F811
     (planted / "xeode3d").rename(program)
     (planted / "xeode3d").symlink_to(program)  # the project can lead it to any program, such as a shell
     assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()
+    (planted / "xeode3d").unlink()
+    planted.rmdir()
+    planted.symlink_to(tmp_path)  # or lead the whole folder to where a command has put one, such as the chat's temporary folder
+    assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()
+    with monkeypatch.context() as started:  # as in the app, whose own PATH hasn't got the project's folders
+        started.setattr(sandbox, "_user_path", "")
+        sandbox.keep_out(root)
+        assert "wasn't trusted" in Viewers().open(root, stand)[1] and not (stand / "heard").exists()
 
 
 def test_the_viewer_is_only_opened_where_it_makes_sense(root, stand, tmp_path):  # noqa: F811

@@ -45,10 +45,10 @@ def keep_out(here: Path, writable=()) -> None:
     _user_path, users = os.environ.get("PATH", ""), Path.home().resolve()
     projects = [p for p in here.parents if (p / ".git").exists() and not users.is_relative_to(p)]  # a .git that git doesn't take for one counts too
     places = [here, *projects, *map(_real, writable)]
-    os.environ["PATH"] = os.pathsep.join(p for p in _user_path.split(os.pathsep) if os.path.isabs(p) and not any(_holds(place, p) for place in places))
+    os.environ["PATH"] = os.pathsep.join(p for p in _user_path.split(os.pathsep) if os.path.isabs(p) and not any(holds(place, p) for place in places))
 
 
-def _holds(place: str | Path, path: str) -> bool:
+def holds(place: str | Path, path: str) -> bool:
     """Whether a path is in a folder, whatever the two are called: a name can differ in case or lead through a link."""
     for name in (Path(path), Path(_real(path))):
         for above in (name, *name.parents):

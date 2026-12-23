@@ -172,16 +172,40 @@ def replace(text: str, rules: list[Hunk]) -> str:
     return text
 
 
-def _find(lines: list[str], want: list[str], start: int, at_end: bool) -> list[int]:
-    """Positions where `want` matches, preferring exact over whitespace-tolerant matches."""
+def _find(lines: list[str], want: list[str], start: int, at_end: bool, anchor: bool = False) -> list[int]:
+    """Positions where `want` stands exactly, or else but for spaces at line ends. Only an anchor may be indented differently:
+    new lines would end up at the wrong depth."""
     last = len(lines) - len(want)
-    for normal in (lambda s: s, str.rstrip, str.strip):
+    for normal in (lambda s: s, str.rstrip, *([str.strip] if anchor else [])):
         target = [normal(s) for s in want]
         spots = [last] if at_end else range(start, last + 1)
         found = [i for i in spots if i >= start and [normal(s) for s in lines[i:i + len(want)]] == target]
         if found:
             return found
     return []
+
+
+def _room(lines: list[str], later: list[Hunk], start: int) -> int:
+    """Where a change has to end at the latest so that all the later ones can follow it in order."""
+    end = len(lines)
+    for hunk in reversed(later):
+        want = hunk.old or [hunk.anchor] if hunk.anchor else hunk.old
+        spots = [i for i in _find(lines, want, start, hunk.at_end, not hunk.old) if i + len(want) <= end]
+        end = spots[-1] if spots else end
+    return end
+
+
+def _fitted(lines: list[str], at: int, hunk: Hunk) -> list[str]:
+    """The new lines. Those that stay are taken from the file, and new ones end like the line above."""
+    new, end = [], "\r" if lines and lines[max(at - (not hunk.old), 0)].endswith("\r") else ""
+    for mark, text in hunk.body:
+        if mark == "+":
+            new.append(text + end)
+            continue
+        if mark == " ":
+            new.append(lines[at])
+        at += 1
+    return new
 
 
 def _find_loosely(lines: list[str], hunk: Hunk, start: int) -> list[tuple[int, int, list[str]]]:
@@ -211,45 +235,66 @@ def _find_loosely(lines: list[str], hunk: Hunk, start: int) -> list[tuple[int, i
 
 
 def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
-    newline = "\r\n" if "\r\n" in original else "\n"
-    body = original.replace("\r\n", "\n")
+    # In a file with both kinds of line endings, every line keeps its own: there, \r is a part of the line.
+    newline = "\r\n" if "\r\n" in original and original.count("\r\n") == original.count("\n") else "\n"
+    body = original.replace(newline, "\n")
     ends = body.endswith("\n") or not body
     lines = (body[:-1] if body.endswith("\n") else body).split("\n") if body else []
-    cursor, total = 0, len(lines)
+    before, cursor = list(lines), 0
+    numbered = any(hunk.line for hunk in hunks)
     for number, hunk in enumerate(hunks, 1):
         where = f"{path}, change {number}"
+        order = f"{where}: list the changes to a file from top to bottom"
         if not hunk.anchor and not hunk.changes:
             continue
-        at = hunk.line - 1 + len(lines) - total  # changes go from top to bottom, so all earlier ones are above it
+        at = hunk.line - 1 + len(lines) - len(before)  # changes go from top to bottom, so all earlier ones are above it
         if hunk.line and at < cursor:
-            raise PatchError(f"{where}: list the changes to a file from top to bottom")
+            raise PatchError(order)
         known = hunk.line and [x.rstrip() for x in lines[at:at + len(hunk.old)]] == [x.rstrip() for x in hunk.old]
         if hunk.anchor and not known:
-            spots = _find(lines, [hunk.anchor], cursor, False)
-            if not spots:
+            spots = _find(lines, [hunk.anchor], cursor, False, True)
+            above = [] if spots else _find(lines, [hunk.anchor], 0, False, True)
+            if not spots and not above:
                 raise PatchError(f"{where}: no line matches '@@ {hunk.anchor[:80]}'")
             if len(spots) > 1 and not hunk.old:
                 raise PatchError(f"{where}: '@@ {hunk.anchor[:80]}' matches {len(spots)} lines")
-            cursor = spots[0] + 1
-            # The anchor is sometimes repeated as the first context line.
-            if hunk.old and hunk.old[0].strip() == hunk.anchor:
-                cursor -= 1
-        new, covered = hunk.new, len(hunk.old)
+            if above:  # it can name the function that the change before this one is in, too
+                below = _find(lines, hunk.old, above[-1], False) if hunk.old else []
+                if not below or below[0] < cursor:
+                    raise PatchError(order)
+            else:
+                cursor = spots[0] + 1
+                # The anchor is sometimes repeated as the first context line.
+                if hunk.old and hunk.old[0].strip() == hunk.anchor:
+                    cursor -= 1
+        new, covered = None, len(hunk.old)
         if hunk.old:
             spots = [at] if known else _find(lines, hunk.old, cursor, hunk.at_end)
             loose = [] if spots else _find_loosely(lines, hunk, cursor)
             if len(loose) == 1 or loose and hunk.anchor:
                 at, covered, new = loose[0]
                 spots = [at]
+            above = [] if spots or hunk.anchor else _find(lines, hunk.old, 0, False)
+            if above and _find(before, hunk.old, 0, False):
+                if len(above) > 1 or numbered:
+                    raise PatchError(order)
+                spots = above  # there's no other place, so the order doesn't matter
             if not spots:
                 raise PatchError(f"{where}: these lines aren't in the file (read it again):\n"
                                  + "\n".join(hunk.old[:5]))
             if len(spots) > 1 and not hunk.anchor:
-                raise PatchError(f"{where}: matches {len(spots)} places; add context lines or an @@ line")
+                end = _room(lines, hunks[number:], cursor)
+                fits = [i for i in spots if i + covered <= end]
+                if len(fits) != 1:
+                    raise PatchError(f"{where}: matches {len(spots)} places; add context lines or an @@ line")
+                spots = fits
             at = spots[0]
         else:
             at = cursor if hunk.anchor else len(lines)
+        new = _fitted(lines, at, hunk) if new is None else new
         lines[at:at + covered] = new
         cursor = at + len(new)
     result = "\n".join(lines) + ("\n" if ends and lines else "")
+    if not original.endswith(("\r", "\n")):
+        result = result.removesuffix("\r")  # half of a line ending, and the last line has none
     return result.replace("\n", newline)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xeode"
-version = "0.1.0"
+version = "0.2.0"
 description = "A token-frugal terminal coding agent that runs on your ChatGPT plan"
 readme = "README.md"
 license = "MIT"

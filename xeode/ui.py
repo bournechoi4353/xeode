@@ -6,6 +6,7 @@ working indicator, so scrolling, selecting and searching keep working.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,8 @@ from contextlib import contextmanager
 from . import geode, themes
 from .markdown import Markdown
 from .output import safe
+from .tools import ABSENT
+from .viewer import Viewers
 
 DIFF_LINES = 200
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -44,11 +47,17 @@ class Terminal:
         self.use_theme("default")
         self._lock = threading.RLock()
         self._indicator = False  # the working line is on screen
+        self._asking = False  # a question is, so nothing may be drawn over it
+        self.viewers = Viewers()
+        self.missed = False  # whether something was left out that auto mode would have done
 
     def use_theme(self, name: str) -> None:
         self.mono = name == "mono"
         self.theme = themes.load(name)
         self._markdown = Markdown(self.theme["strong"], self.theme["code"])
+
+    def use_vim(self, on: bool) -> None:
+        """The plain prompt looks at the setting each time."""
 
     def paint(self, role: str, text: str) -> str:
         code = self.theme.get(role)
@@ -83,7 +92,7 @@ class Terminal:
             frame = 0
             while not stop.wait(0.1):
                 with self._lock:
-                    if self._streaming or stop.is_set():
+                    if self._streaming or self._asking or stop.is_set():
                         continue
                     text = f"{FRAMES[frame % len(FRAMES)]} {label} {time.monotonic() - began:.0f}s, Ctrl-C stops"
                     try:
@@ -174,6 +183,18 @@ class Terminal:
     def opened(self, agent) -> None:
         """A different conversation is now open."""
 
+    def show_design(self, root, folder) -> str:
+        """Show a 3D design in the user's browser. Returns what to tell the model."""
+        if not self.interactive:
+            return "the viewer wasn't opened: nobody is at the screen"
+        with self.busy("Opening the 3D viewer"):
+            url, problem = self.viewers.open(root, folder)
+        if problem:
+            self.warn(f"The 3D viewer didn't open: {problem}")
+            return "the viewer didn't open; the user has been told why"
+        self.info(f"The 3D viewer is open in your browser: {url}")
+        return "the viewer is open in the user's browser"
+
     def pick(self, title: str, options: list[tuple[str, str]], current: str = "") -> str | None:
         """Let the user choose from (value, description) pairs. None means this display can't."""
         return None
@@ -196,6 +217,15 @@ class Terminal:
 
     # -- questions --------------------------------------------------------
 
+    def _input(self, choices: str) -> str:
+        with self._lock:
+            self._clear()
+            self._asking = True
+        try:
+            return input(choices).strip()
+        finally:
+            self._asking = False
+
     def ask(self, question: str) -> bool:
         """A yes/no question about cost. Without anyone to ask, the work goes ahead."""
         if not self.interactive or self.auto:
@@ -203,7 +233,7 @@ class Terminal:
         self._print(self.paint("strong", safe(question)))
         while True:
             try:
-                answer = input("[y]es, [n]o: ").strip().lower()
+                answer = self._input("[y]es, [n]o: ").lower()
             except EOFError:
                 return False
             if answer in ("y", "yes", "n", "no"):
@@ -216,13 +246,15 @@ class Terminal:
                 self.activity(question)
             return True, ""
         if not self.interactive:
-            return False, " (nobody is available to approve it)"
+            self.missed |= auto
+            return False, ABSENT
         self.alert("Waiting for your approval")
         self._print(self.paint("strong", safe(question)))
-        choices = "[y]es, [n]o" + (", [a]lways this session" if key else "") + ", or type what to do instead: "
+        choices = ("[y]es, [n]o" + (", [a]lways this session" if key else "") + (", [s]top asking (auto mode)" if auto else "")
+                   + ", or type what to do instead: ")
         while True:
             try:
-                answer = input(choices).strip()
+                answer = self._input(choices)
             except EOFError:
                 return False, ""
             finally:
@@ -232,7 +264,12 @@ class Terminal:
             if key and answer.lower() in ("a", "always"):
                 self.allowed.add(key)
                 return True, ""
+            if auto and answer.lower() in ("s", "stop"):
+                self.auto = True
+                return True, ""
             if answer.lower() in ("n", "no"):
                 return False, ""
-            if len(answer) > 1:
+            if re.match(r"!|/[\w-]+(\s|$)", answer):
+                self.info("Answer the question first.")  # not a no with this as the reason
+            elif len(answer) > 1:
                 return False, f" and said: {answer}"

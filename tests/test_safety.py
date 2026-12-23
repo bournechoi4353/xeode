@@ -1,12 +1,11 @@
 import os
-import shutil
 import subprocess
 import sys
 
 import pytest
 
 from xeode import sandbox
-from xeode.journal import Journal, State, UndoConflict
+from xeode.journal import Journal, UndoConflict
 
 
 @pytest.fixture
@@ -77,6 +76,90 @@ def test_command_changes_are_undone(repo, tmp_path):
     assert sorted(journal.record_trees(before, journal.snapshot())) == ["a.txt", "made.txt"]
     Journal(repo, tmp_path / "j", "s").undo()  # survives a restart
     assert (repo / "a.txt").exists() and not (repo / "made.txt").exists()
+
+
+@pytest.mark.parametrize("script", [
+    "rm work && ln -s /etc/hosts work", "ln -s work new", "rm link", "rm link && echo real > link", "ln -sfn work link",
+    "rm work && mkdir work && echo b > work/b", "rm -r d && echo file > d", "rm -r d && ln -s /etc d", "chmod +x work && echo more >> work"])
+def test_links_and_folders_come_back(repo, tmp_path, script):
+    (repo / "work").write_text("mine\n")
+    (repo / "d").mkdir()
+    (repo / "d/x").write_text("x\n")
+    (repo / "link").symlink_to("a.txt")
+
+    def look():
+        kind = lambda p: os.readlink(p) if p.is_symlink() else (p.read_text(), os.access(p, os.X_OK)) if p.is_file() else "folder"
+        return {str(p.relative_to(repo)): kind(p) for p in repo.rglob("*") if ".git" not in p.parts}
+    journal, was = Journal(repo, tmp_path / "j", "s"), look()
+    journal.begin_turn()
+    before = journal.snapshot()
+    subprocess.run(script, shell=True, cwd=repo, check=True)
+    now = look()
+    assert journal.record_trees(before, journal.snapshot()) and now != was
+    assert journal.undo() and look() == was
+    assert journal.redo() and look() == now
+
+
+def commanded(repo, tmp_path, script):
+    """A journal with what a command changed."""
+    journal = Journal(repo, tmp_path / "j", "s")
+    journal.begin_turn()
+    before = journal.snapshot()
+    subprocess.run(script, shell=True, cwd=repo, check=True, capture_output=True)
+    journal.record_trees(before, journal.snapshot())
+    return journal
+
+
+def test_undo_never_leaves_the_project(repo, tmp_path):
+    (repo / "d").mkdir()
+    (repo / "d/x").write_text("x\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    journal = commanded(repo, tmp_path, "rm d/x")
+    (repo / "d").rmdir()
+    (repo / "d").symlink_to(other)
+    with pytest.raises(UndoConflict, match="d is a link now"):
+        journal.undo()
+    assert not (other / "x").exists()
+    (repo / "d").unlink()
+    assert journal.undo() == ["d/x"] and (repo / "d/x").read_text() == "x\n"
+
+
+def test_undo_does_not_remove_what_it_does_not_know(repo, tmp_path):
+    journal = commanded(repo, tmp_path, "rm a.txt && mkdir a.txt")
+    (repo / "a.txt/later").write_text("the user's\n")
+    with pytest.raises(UndoConflict, match="a folder with other files is in its place"):
+        journal.undo()
+    assert (repo / "a.txt/later").read_text() == "the user's\n"
+
+
+def test_an_undo_that_fails_changes_nothing(repo, tmp_path):
+    (repo / "shut").mkdir()
+    (repo / "shut/b").write_text("b\n")
+    journal = commanded(repo, tmp_path, "echo 1 > a.txt; echo 2 > shut/b; ln -s a.txt new")
+    (repo / "shut").chmod(0o555)
+    with pytest.raises(UndoConflict, match="shut/b couldn't be written"):
+        journal.undo()
+    (repo / "shut").chmod(0o755)
+    assert (repo / "a.txt").read_text() == "1\n" and (repo / "shut/b").read_text() == "2\n" and os.readlink(repo / "new") == "a.txt"
+    assert len(journal.undo()) == 3 and (repo / "shut/b").read_text() == "b\n" and not (repo / "new").is_symlink()
+
+
+def test_undo_leaves_alone_who_may_read_a_file(repo, tmp_path):
+    (repo / "a.txt").chmod(0o600)
+    journal = commanded(repo, tmp_path, "echo x > a.txt")
+    journal.undo()
+    assert (repo / "a.txt").stat().st_mode & 0o777 == 0o600 and (repo / "a.txt").read_text().startswith("1\n2")
+
+
+def test_what_git_cannot_save_keeps_nothing_else_from_undo(repo, tmp_path):
+    """A repository without a commit, and a file that can't be read at first and must not be taken for a new one afterwards."""
+    (repo / "a.txt").write_text("mine\n")
+    (repo / "shut").write_text("private\n")
+    (repo / "shut").chmod(0)
+    journal = commanded(repo, tmp_path, "chmod 600 shut; git init -q new; echo hi > new/f; echo changed > a.txt")
+    assert journal.unsaved == {"shut", "new/"} and journal.undo() == ["a.txt"]
+    assert (repo / "a.txt").read_text() == "mine\n" and (repo / "shut").read_text() == "private\n" and (repo / "new/f").exists()
 
 
 def test_works_without_git(tmp_path):

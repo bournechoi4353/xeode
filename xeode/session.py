@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import home, write_atomic
-from .context import CALLS, Context, result, text_of, typed
+from .context import CALLS, Context, Entry, result, text_of, typed
 from .output import safe
 
 TITLE = 70  # characters
+DESIGN = "Design this as a 3D model: "  # how /3d begins a message
 INTERRUPTED = "Interrupted before a result was recorded. Check the current state before repeating this."
 
 
@@ -87,6 +88,7 @@ class Session:
         self.settings: dict = {}
         self.last_reply = 0.0
         self.turn = 0
+        self.asked: list[tuple[int, list[Entry]]] = []  # each message from the user with what came with it, by turn
         self._load()
 
     # -- loading ----------------------------------------------------------
@@ -103,8 +105,10 @@ class Session:
         if kind == "reset":
             context.reset(event["prefix"], event["items"])
         elif kind == "add":
-            context.add(event["items"], event.get("reasoning", 0), event.get("turn", 0))
-            self.turn = max(self.turn, event.get("turn", 0))
+            added, turn = context.add(event["items"], event.get("reasoning", 0), event.get("turn", 0)), event.get("turn", 0)
+            if turn:
+                self.turn = max(self.turn, turn)
+                self.asked.append((turn, added))
             if event.get("measured"):
                 context.measured(event["measured"])
                 self.last_reply = event["ts"]
@@ -119,6 +123,7 @@ class Session:
                 context.drop(entry)
             elif kind == "rewind":
                 context.rewind(entry)
+                self.asked = [(turn, said) for turn, said in self.asked if turn < (entry.turn or turn + 1)]
 
     # -- changes ----------------------------------------------------------
 
@@ -188,7 +193,7 @@ class Session:
                     except json.JSONDecodeError:
                         continue
                     if event["e"] == "add" and (text := next((text_of(i) for i in event["items"] if typed(i)), "")):
-                        return " ".join(safe(text).split())[:TITLE]
+                        return " ".join(safe(text.removeprefix(DESIGN)).split())[:TITLE]
         except OSError:
             pass
         return ""

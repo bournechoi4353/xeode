@@ -1,8 +1,12 @@
+import base64
 import json
+import os
+import re
 import time
 import struct
 import sys
 import zlib
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -10,15 +14,18 @@ from conftest import completed, message
 from prompt_toolkit.document import Document
 from test_agent import BIG, FakeUI, call, make, outputs, patch, root  # noqa: F401
 
-from xeode import codemap, commands, insight, mentions, themes
+from xeode import cli, codemap, commands, insight, themes
 from xeode.agent import Stopped
 from xeode.api import ApiError
 from xeode.cli import App
-from xeode.config import home
+from xeode.config import Config, home
 from xeode.context import text_of
+from xeode.credentials import MemoryStore
 from xeode.journal import UndoConflict
+from xeode.output import estimate
 from xeode.prompt import Complete, match_files
 from xeode.session import Session
+from xeode.ui import Terminal
 
 mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs the macOS sandbox")
 
@@ -178,6 +185,16 @@ def test_check_reports_only_failures(root):
 
 
 @mac
+@pytest.mark.parametrize("check, good", [
+    ("cat a.py | grep -q nothing | tail -3", False), ("echo '1 failed, 2 passed in 0.01s'; true", False),
+    ("yes 'all is well' | head -3", True), ("echo '2 passed, 1 xfailed in 0.01s' | tail -1", True)])
+def test_check_sees_through_pipes(root, check, good):
+    agent, api = make(root, edit(1, 2), completed(message("a")), completed(message("b")), check_retries=1)
+    agent.check_path.write_text(check)
+    assert agent.turn("edit") == ("a" if good else "b") and len(api.bodies) == (2 if good else 3)
+
+
+@mac
 def test_check_stops_after_its_retries(root):
     agent, api = make(root, edit(1, 2), completed(message("a")), edit(2, 3, 2), completed(message("b")), check_retries=1)
     agent.check_path.write_text("false")
@@ -209,6 +226,18 @@ def test_mentions_attach_files_and_ranges(root):
     assert "unchanged" in agent.tools.call(call("read", path="a.py", start=2, end=3))
     assert agent.session.settings["saved"]["not repeated"] > 0
     assert Session.recent(root)[0][1].startswith("see @a.py")
+
+
+def test_a_3d_model_is_not_sent_as_pages_of_numbers(root, monkeypatch):
+    (root / "my motor.STEP").write_text("ISO-10303-21;\n" + "#1 = CARTESIAN_POINT('',(0.,0.,0.));\n" * 5_000)
+    monkeypatch.setattr("shutil.which", lambda name, **_: f"/bin/{name}")
+    agent, api = make(root, completed(message("ok")))
+    agent.turn('make a bracket for @"my motor.STEP"')
+    text = text_of(api.bodies[0]["input"][-1])
+    assert "my motor.STEP is a 3D model or a drawing, 185 kB; `xeode3d -C DIR import 'my motor.STEP'` brings it into the design in DIR and tells what is in it" in text and "CARTESIAN" not in text
+    assert "CARTESIAN" in agent.tools.read("my motor.STEP", 2, 3)  # but it can still be read
+    monkeypatch.setattr("shutil.which", lambda name, **_: None)
+    assert "give line numbers" in agent.tools.read("my motor.STEP")
 
 
 def test_mentioned_secrets_and_outside_files_still_ask(root, tmp_path):
@@ -393,3 +422,237 @@ def test_long_and_endless_output_and_leftover_processes(root):
     assert agent.tools.execute("sleep 60 & echo started", 30) == ("exit 0", "started\n")
     assert "timed out" in agent.tools.execute("echo a; sleep 60", 1)[0]
     assert time.monotonic() - began < 10
+
+
+# -- pictures in tool results --------------------------------------------------
+
+@pytest.fixture
+def toolbox(root):  # noqa: F811
+    return make(root)[0].tools
+
+
+def drawing(path, width=512, height=512):
+    import struct
+    import zlib
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * width) * height)) + chunk(b"IEND", b""))
+
+
+def run_item(command):
+    return {"type": "function_call", "name": "code.run", "arguments": json.dumps({"command": command}), "call_id": "c"}
+
+
+def test_reading_an_image_shows_it_once(toolbox):
+    from xeode import context
+    drawing(toolbox.root / "look.png")
+    call = {"type": "function_call", "name": "code.read", "arguments": '{"path": "look.png"}', "call_id": "c"}
+    item = context.result(call, toolbox.call(call), toolbox.shown)
+    assert [p["type"] for p in item["output"]] == ["input_text", "input_image"]
+    assert context.text_of(item) == "look.png is attached" and 300 < context.item_tokens(item) < 330
+    assert "already saw" in toolbox.call(call) and not toolbox.shown
+    drawing(toolbox.root / "look.png", 256, 256)
+    assert "attached" in toolbox.call(call) and toolbox.shown
+
+
+def test_a_picture_xeode3d_drew_comes_with_the_output(toolbox, tmp_path):
+    drawing(toolbox.root / "look.png")
+    said = toolbox.call(run_item(f"echo built; echo 'picture: {toolbox.root}/look.png' # xeode3d build"))
+    assert said == "built\nlook.png is attached" and len(toolbox.shown) == 1
+    # Other commands can't have files sent, and neither can a path outside the project.
+    toolbox.forget()
+    assert toolbox.call(run_item(f"echo 'picture: {toolbox.root}/look.png'")) and not toolbox.shown
+    drawing(tmp_path / "other.png")
+    assert toolbox.call(run_item(f"echo 'picture: {tmp_path}/other.png' # xeode3d")) and not toolbox.shown
+
+
+def test_a_patch_ending_in_a_build_brings_its_picture(toolbox):
+    drawing(toolbox.root / "look.png")
+    patch = "*** Begin Patch\n*** Add File: model.py\n+x = 1\n*** Run: echo 'picture: look.png' # xeode3d build{}\n*** End Patch"
+    call = {"type": "custom_tool_call", "name": "code.patch", "call_id": "c"}
+    assert toolbox.call(call | {"input": patch.format("")}).endswith("look.png is attached") and toolbox.shown
+    # A design that builds can still be wrong, so a closing message written in advance is never sent.
+    done = patch.replace("Add File: model.py\n+x = 1", "Update File: model.py\n@@\n-x = 1\n+x = 2").format("\n*** Done: Made a stand.")
+    said = toolbox.call(call | {"input": done})
+    assert "already saw" in said and "Done was not sent" in said and not toolbox.closing
+
+
+# -- work on a 3D design isn't held back to save tokens -------------------------
+
+LONG = "i=0; while [ $i -lt 3000 ]; do echo part $i is fine; i=$((i+1)); done"
+
+
+def test_a_design_shows_the_model_everything(toolbox):
+    turn = lambda: toolbox.journal.begin_turn()
+    (toolbox.root / "model.py").write_text("".join(f"part_{i} = box({i}, 2, 3)  # {'x' * 20}\n" for i in range(900)))
+    look = {"type": "function_call", "name": "code.read", "arguments": '{"path": "model.py"}', "call_id": "c"}
+    turn()
+    assert "left out" in toolbox.call(run_item(LONG)) and "read from" in toolbox.call(look)
+    said = toolbox.call(run_item(LONG + "  # xeode3d build"))
+    assert "left out" not in said and "part 1500 is fine" in said and toolbox.designing
+    toolbox.forget()
+    assert "part_899" in toolbox.call(look)
+    turn()  # "make it thicker" comes without a command from xeode3d at first
+    assert toolbox.designing and "left out" not in toolbox.call(run_item(LONG))
+    turn()
+    assert not toolbox.designing and "left out" in toolbox.call(run_item(LONG))
+
+
+def test_even_a_design_cannot_fill_the_context_by_mistake(toolbox):
+    said = toolbox.call(run_item("i=0; while [ $i -lt 40000 ]; do echo vertex $i 1.25 3.5; i=$((i+1)); done  # xeode3d"))
+    assert "left out" in said and "full output" in said and 50_000 < estimate(said) < 62_000
+
+
+@mac
+def test_pictures_for_a_design_are_larger(toolbox):
+    from xeode import context, images
+    drawing(toolbox.root / "sketch.png", 3000, 1500)
+    size = lambda part: struct.unpack(">II", base64.b64decode(part["image_url"].split(",")[1])[16:24])
+    look = {"type": "function_call", "name": "code.read", "arguments": '{"path": "sketch.png"}', "call_id": "c"}
+    toolbox.call(look)
+    assert size(toolbox.shown[0]) == (1024, 512)
+    # The user sent it before anyone knew that this is a design. Small writing has to be readable, so it goes again.
+    drawing(toolbox.root / "look.png", 1536, 1536)
+    said = toolbox.call(run_item("echo 'picture: look.png' # xeode3d build"))
+    assert said == "look.png is attached\nsketch.png is attached again, larger"
+    assert [size(p) for p in toolbox.shown] == [(1536, 1536), (2048, 1024)]
+    assert "again" not in toolbox.call(run_item("echo built # xeode3d build")) and not toolbox.shown
+    assert images.tokens(toolbox.shown[0] if toolbox.shown else toolbox.picture("look.png")) == 48 * 48 * 6 // 5
+    toolbox.forget()
+    toolbox.call(look)
+    assert size(toolbox.shown[0]) == (3000, 1500)
+    assert context.item_tokens(context.result(look, "here", toolbox.shown)) > 5_000
+
+
+def test_every_picture_of_a_command_is_attached(toolbox):
+    for i in (1, 2):
+        drawing(toolbox.root / f"look{i}.png", 64 * i, 64)
+    said = toolbox.call(run_item("printf 'picture: look1.png\\npicture: look2.png\\n' # xeode3d render"))
+    assert said == "look1.png is attached\nlook2.png is attached" and len(toolbox.shown) == 2
+
+
+def test_a_design_gets_more_steps_room_and_words(root):  # noqa: F811
+    build = lambda n: completed(call("run", n, command=f"{LONG}  # xeode3d build {n}"))
+    agent, api = make(root, *(build(n) for n in range(5)), completed(message("Built.")), completed(message("Yes.")),
+                      max_steps=3, compact_at=5_000)
+    assert agent.compact_at == 5_000
+    assert agent.turn("a stand") == "Built." and agent.compact_at > 100_000
+    words = [b["text"]["verbosity"] for b in api.bodies]
+    assert words == ["low"] + ["medium"] * 5 and not any("tool_choice" in b for b in api.bodies)
+    # Changing it back would lose the cache, so it stays for as long as the history does.
+    agent.turn("is it strong?")
+    agent.journal.begin_turn()
+    assert not agent.tools.designing and agent.compact_at == 5_000 and agent.body()["text"]["verbosity"] == "medium"
+    agent.restart([])
+    assert agent.body()["text"]["verbosity"] == "low"
+
+
+def test_normal_work_keeps_its_limits(root):  # noqa: F811
+    agent, api = make(root, *(completed(call("run", n, command=f"echo {n}")) for n in range(3)), max_steps=3)
+    with pytest.raises(Stopped, match="after 3 steps"):
+        agent.turn("go on")
+    assert {b["text"]["verbosity"] for b in api.bodies} == {"low"} and agent.compact_at == agent.config.compact_at
+
+
+def test_the_model_hears_about_xeode3d_only_if_it_is_installed(tmp_path, monkeypatch):
+    from xeode import agent
+    seen = {}
+    for installed in (None, "/bin/xeode3d"):
+        monkeypatch.setattr(agent.shutil, "which", lambda name: installed)
+        root = tmp_path / str(installed is None)
+        root.mkdir()
+        from xeode.config import Config
+        from xeode.context import text_of
+        from xeode.session import Session
+        made = agent.Agent(None, Config(model="gpt-6.2-test"), Session(root), Terminal(interactive=False))
+        seen[installed] = "xeode3d" in text_of(made.context.prefix[1])
+    assert seen == {None: False, "/bin/xeode3d": True}
+
+
+# -- what a turn used, and what is sent ----------------------------------------
+
+def test_the_receipt_counts_one_turn(root):  # noqa: F811
+    agent, _ = make(root, completed(call("run", command="seq 1 20000")), completed(message("Done")), completed(message("Hi")))
+    app = app_for(agent)
+    app.work("count")
+    first = app.ui.shown[-1]
+    assert first.startswith("Tokens used: 140 new, 80 cached (about ") and "2 requests" in first
+    kept, percent = re.search(r"about ([\d,]+) more kept out, (\d+)%", first).groups()
+    kept = int(kept.replace(",", ""))
+    assert kept == insight.saved(agent) and int(percent) == kept * 100 // (kept + 140)
+    app.work("hello")
+    assert app.ui.shown[-1].startswith("Tokens used: 70 new, 40 cached, 1 request,")  # nothing was kept out this time
+
+
+def test_the_receipt_leaves_out_what_is_next_to_nothing(root):  # noqa: F811
+    agent, _ = make(root, completed(message("Hi")), completed(message("Hi")))
+    app = app_for(agent)
+    before, kept = agent.spent, insight.saved(agent)
+    app.work("hello")
+    app.work("again")
+    agent.session.saved("shortened", 1)
+    assert insight.saved(agent) - kept == 1 and "kept out" not in insight.receipt(agent, before, kept)
+
+
+def test_piped_text_is_read(root, monkeypatch, tmp_path):  # noqa: F811
+    ui, read = Terminal(interactive=False), lambda file: (monkeypatch.setattr(sys, "stdin", file), cli.piped(ui))[1]
+    (tmp_path / "log").write_text("first\nlast\n")
+    assert read(open(tmp_path / "log")) == "first\nlast" and read(open(os.devnull)) == ""
+    there, here = os.pipe()
+    os.write(here, b"from a pipe")
+    os.close(here)
+    assert read(open(there)) == "from a pipe"
+    monkeypatch.setattr(sys, "stdin", None)
+    assert cli.piped(ui) == ""
+
+
+def test_a_run_without_a_user_says_what_it_may_not_do(root):  # noqa: F811
+    ui = Terminal(interactive=False)
+    agent, _ = make(root, ui=ui)
+    assert "Use read and search" in agent.tools.call(call("run", command="ls")) and ui.missed
+    assert "Show the change" in agent.tools.call(patch("*** Add File: b.py\n+x = 1")) and not (root / "b.py").exists()
+
+
+def test_inspect_shows_what_would_be_sent(root, monkeypatch, capsys):  # noqa: F811
+    with monkeypatch.context() as patched:
+        patched.chdir(root)
+        patched.setattr(cli, "KeychainStore", MemoryStore)  # signed out, and with nothing to send with
+        patched.setattr(cli.httpx, "Client", lambda **_: None)
+        assert cli.main(["--inspect-prompt", "explain @a.py", "--model", "gpt-6.2-test"]) == 0
+    out, err = capsys.readouterr()
+    shown = json.loads(out)
+    assert "Nothing was sent" in err and not list((home() / "projects").glob("*/sessions/*"))
+    agent, api = make(root, completed(message("It sets x")))
+    agent.turn("explain @a.py")
+    sent = api.bodies[0]
+    assert shown == sent | {"reasoning": shown["reasoning"], "text": shown["text"]} and shown.keys() == sent.keys()
+
+
+def test_the_first_model_is_asked_for_until_it_is_clear(monkeypatch, capsys):
+    client = SimpleNamespace(models=lambda: [{"slug": "gpt-6.2-big", "display_name": "GPT-6.2 Big"}, {"slug": "gpt-6.1-small", "display_name": "GPT-6.1 Small"}])
+    for answers, chosen in ((["hello", "3", "2"], "gpt-6.1-small"), ([""], "gpt-6.2-big"), (["GPT-6.1 small"], "gpt-6.1-small"), (["gpt-6.1-small"], "gpt-6.1-small")):
+        waiting = list(answers)
+        monkeypatch.setattr("builtins.input", lambda _: waiting.pop(0))
+        config = Config()
+        cli.choose_model(client, config, Terminal(interactive=True))
+        assert config.model == chosen == Config.load().model and not waiting
+        assert capsys.readouterr().out.count("Type a number from 1 to 2, or press Enter for GPT-6.2 Big.") == len(answers) - 1
+
+
+def test_3d_needs_the_other_program_and_then_asks_the_model(root, monkeypatch):  # noqa: F811
+    agent, api = make(root, completed(message("Built")))
+    app = app_for(agent)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert "xeode3d setup" in run(app, "/3d a bracket")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    assert "Say what to design" in run(app, "/3d") and not api.bodies
+    run(app, "/3d a bracket")
+    assert "Design this as a 3D model: a bracket" in json.dumps(api.bodies[0])
+    assert Session.title(agent.session.dir) == "a bracket"
+
+
+@pytest.mark.parametrize("args, says", [(["3d"], "say what to design"), (["login", "x"], "login takes nothing after it")])
+def test_wrong_arguments_are_explained(args, says, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert says in capsys.readouterr().err

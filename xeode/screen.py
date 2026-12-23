@@ -39,12 +39,14 @@ from prompt_toolkit.output.color_depth import ColorDepth
 from . import geode, insight, themes
 from .api import ApiError
 from .auth import AuthError
-from .output import safe
+from .config import log_error
+from .output import overwrite, safe
 from .prompt import Complete, history_file
 from .prompts import TOOLS
 from .render import Block, Line, fit, highlight, one_line, plain_text, replay, width_of, wrap
 from .session import Session, saved_events
 from .ui import FRAMES, Terminal, short
+from .viewer import Viewers
 
 SIDE = 32  # width of the chat list
 NARROW = 90  # below this the chat list hides until it's asked for
@@ -55,7 +57,7 @@ OUTPUT_LIMIT = 60_000  # characters of a command's output kept on screen
 SETTLED = 0.4  # seconds without typing before y, n or a can answer a question
 PAUSE = 1.5  # a question waits this long after the last key, so it doesn't cut into a message
 
-HINTS = "Enter send   / commands   @ files   Tab chats   Shift-Tab plan   Ctrl-N new"
+HINTS = "Enter send   / commands   @ files   Shift-Tab mode   Tab chats   Ctrl-N new"
 HELP = """
 Enter          send, or queue the message while xeode is working
 Ctrl-J         new line in your message
@@ -63,10 +65,24 @@ Esc, Ctrl-C    stop the current work
 Tab            go to the chat list: type to search, Enter opens, Ctrl-X deletes
 Ctrl-N         new chat
 Ctrl-B         show or hide the chat list
-Shift-Tab      plan mode on or off
+Shift-Tab      next mode: ask first, auto (stops asking), plan (changes nothing)
 PgUp, PgDn     scroll, or use the mouse wheel
 Ctrl-Q         quit (chats save themselves)
 Drag over text to copy it. Click a chat, a button or the model name to use it."""
+
+
+class View(Application):
+    @property
+    def timeoutlen(self) -> float:
+        """How long keys may belong together. Not after Esc: "/" typed right after it isn't Alt-/, whose bytes come at once."""
+        waiting = self.key_processor.key_buffer
+        if waiting and waiting[0].key == Keys.Escape:
+            return 0
+        return 1 if self.editing_mode == EditingMode.VI else 0.3  # such as vim's dd
+
+    @timeoutlen.setter
+    def timeoutlen(self, _) -> None:
+        pass
 
 
 @dataclass
@@ -74,6 +90,7 @@ class Question:
     text: str
     choices: list[tuple[str, str]]  # (key, label)
     note: bool  # typing something else is an answer too
+    auto: bool = False  # auto mode wouldn't have asked this
     index: int = 0
     draft: str = ""  # what was in the message box
     since: float = field(default_factory=time.monotonic)
@@ -168,6 +185,7 @@ class Screen(Terminal):
         self.wake = threading.Event()
         self.working, self.began, self.label = False, 0.0, ""
         self.question: Question | None = None
+        self._return = ""  # a carriage return at the end of a command's output so far
         self._clicked = False  # the current command came from a click, so its result can be a brief notice
         # The chat list
         self.chats: list = []
@@ -183,6 +201,8 @@ class Screen(Terminal):
         self.stats: dict = {}
         self.notice, self.notice_until = "", 0.0
         self.typed_at = self.pressed_c = 0.0
+        self.pressed = ("", "", 0.0)  # the last answer given with a single key: (key, draft, when)
+        self.viewers = Viewers(lambda text: self._queue("ask", text))
 
     # -- called by the agent, on the main thread --------------------------
 
@@ -192,6 +212,12 @@ class Screen(Terminal):
         if self.view:
             self.view.style = self.style
             self._refresh()
+
+    def use_vim(self, on: bool) -> None:
+        def switch():
+            self.view.editing_mode = EditingMode.VI if on else EditingMode.EMACS
+            self.view.vi_state.reset()  # begin by typing
+        self._later(switch)
 
     def _add(self, block: Block) -> None:
         with self._lock:
@@ -240,8 +266,15 @@ class Screen(Terminal):
         with self._lock:
             if not self.blocks or self.blocks[-1].kind != "output":
                 self.blocks.append(Block("output"))
+                self._return = ""
             block = self.blocks[-1]
-            block.text = (block.text + safe(text).expandtabs(4))[-OUTPUT_LIMIT:]
+            text = overwrite(block.text + self._return + text)
+            self._return = "\r" if text.endswith("\r") else ""  # what follows tells what it's for
+            text = safe(text).expandtabs(4)
+            if len(text) > OUTPUT_LIMIT:  # from the start of a line on
+                text = text[-OUTPUT_LIMIT:]
+                text = "…\n" + (text.partition("\n")[2] or text)
+            block.text = text
         self._refresh()
 
     def samples(self) -> None:
@@ -273,27 +306,29 @@ class Screen(Terminal):
         command = question.startswith("Run")
         if not ((auto and self.auto) or key in self.allowed):
             self.alert("Waiting for your approval")
-            always = {"edits": "Always allow edits", "run": "Always allow this command",
+            always = {"edits": "Always allow edits", "run": "Always allow this command", "network": "Always allow network",
                       "read": "Always allow this file"}.get((key or "").split(":")[0])
-            choices = [("y", "Yes"), *([("a", always)] if always else []), ("n", "No")]
+            choices = [("y", "Yes"), *([("a", always)] if always else []), *([("s", "Stop asking")] if auto else []), ("n", "No")]
             try:
-                answer, note = self._question(question, choices, note=True)
+                answer, note = self._question(question, choices, note=True, auto=auto)
             finally:
                 with self._lock:
                     for block in self.blocks:
                         block.open = block.open and block.kind != "diff"
             if answer == "a":
                 self.allowed.add(key)
-            if answer not in ("y", "a"):
+            if answer == "s":
+                self._set_auto(True)
+            if answer not in ("y", "a", "s"):
                 self.activity(f"You said no{f': {note}' if note else ''}")
                 return False, f" and said: {note}" if note else ""
         if command:
             self.activity(question)
         return True, ""
 
-    def _question(self, text: str, choices: list, *, note: bool = False) -> tuple[str, str]:
+    def _question(self, text: str, choices: list, *, note: bool = False, auto: bool = False) -> tuple[str, str]:
         """Show a question and wait. Returns (the key chosen, or what was typed instead)."""
-        question = Question(safe(text).expandtabs(4), choices, note)
+        question = Question(safe(text).expandtabs(4), choices, note, auto)
         while self.box.text and time.monotonic() - self.typed_at < PAUSE:
             time.sleep(0.05)
         long = None
@@ -308,16 +343,13 @@ class Screen(Terminal):
             self.box.reset()
             self.view.layout.focus(self.box)
 
-        def hide():
-            self.question = self.top = None
-            self.box.text = question.draft
-            self.box.cursor_position = len(question.draft)
-
         self._later(show)
+        self.viewers.tell("waiting")
         try:
             self._wait(question.done)
         finally:
-            self._later(hide)
+            self._later(lambda: self._asked(question))
+            self.viewers.tell("working")
             if long:
                 with self._lock:
                     self.blocks = [b for b in self.blocks if b is not long]
@@ -334,7 +366,8 @@ class Screen(Terminal):
             self.index = next((i for i, item in enumerate(items) if item.value == current), 0)
 
         def hide():
-            self.picking, self.items = None, []
+            if self.picking is question:
+                self.picking, self.items = None, []
 
         self._later(show)
         try:
@@ -342,6 +375,12 @@ class Screen(Terminal):
         finally:
             self._later(hide)
         return question.answer[0]
+
+    def _picked(self, value: str = "") -> None:
+        """End the choice here and now, or the next key would still go to it."""
+        self.picking.answer = (value, "")
+        self.picking.done.set()
+        self.picking, self.items = None, []
 
     def _wait(self, done: threading.Event) -> None:
         while not done.wait(0.1):
@@ -378,11 +417,10 @@ class Screen(Terminal):
             agent = self.app.agent
             self.title = self.title or Session.title(agent.session.dir)
             budget = agent.session.settings.get("budget") or 0
-            self.stats = {"used": agent.context.tokens(TOOLS), "limit": self.app.config.compact_at,
+            self.stats = {"used": agent.context.tokens(TOOLS), "limit": agent.compact_at,
                           "fresh": agent.spent.fresh, "cached": agent.spent.cached, "saved": insight.saved(agent),
                           "budget": agent.spent.fresh * 100 // budget if budget else None,
-                          "model": agent.model, "effort": agent.session.settings["effort"],
-                          "plan": agent.tools.planning}
+                          "model": agent.model, "effort": agent.session.settings["effort"]}
         self._refresh()
 
     # -- the main thread's loop -------------------------------------------
@@ -416,6 +454,8 @@ class Screen(Terminal):
         ready.wait()
         try:
             self.opened(app.agent)
+            if app.first:
+                self._queue("send", app.first)
             going = True
             while going and not self.closed.is_set():
                 try:
@@ -458,13 +498,17 @@ class Screen(Terminal):
             return False
         self._seen, self.top = len(self.blocks), None
         self.began, self.working = time.monotonic(), True
+        self.viewers.tell("working")
         going = True
         try:
             going = self._do(kind, value)
         except (ValueError, ApiError, AuthError, OSError) as e:
             self.notify(str(e))
+        except Exception as e:
+            self.warn(log_error(e))
         finally:
             self.working = False
+            self.viewers.tell("")
         if self.app.draft:
             draft, self.app.draft = self.app.draft, ""
             self._later(lambda: self._fill(draft))
@@ -476,6 +520,11 @@ class Screen(Terminal):
         if kind == "send":
             self._add(Block("user", safe(value).expandtabs(4)))
             return app.handle(value)
+        if kind == "ask":  # from the 3D viewer
+            self._add(Block("user", safe(value).expandtabs(4)))
+            done = app.work(value)
+            said = next((b.text for b in reversed(self.blocks[self._seen:]) if b.kind in ("reply", "warn")), "")
+            self.viewers.answered(value, said.split("\n\nChecked: `")[0], done)  # the command that was run means little in the page
         if kind == "command":
             self._clicked = True
             try:
@@ -486,8 +535,9 @@ class Screen(Terminal):
             app.do_new("")
         elif kind == "open" and value != self.current:
             app.switch(value)
-        elif kind == "plan":
-            app.toggle_plan()
+        elif kind == "mode":
+            app.set_mode(value)
+            self._say_mode()
         elif kind == "delete":
             title = next((c.title for c in self.chats if c.id == value), "this chat")
             text = f"Delete “{fit(title, 50, pad=False)}”? Its messages and /undo history can't be brought back."
@@ -520,19 +570,45 @@ class Screen(Terminal):
     def _queue(self, kind: str, value: str = "") -> None:
         if self.working and kind in ("new", "open", "delete"):
             return self.notify("xeode is still working in this chat. Esc stops it.")
-        if self.working and kind == "plan":
-            self.notify("Plan mode will change when this finishes.")
         with self._lock:
             self.jobs.append((kind, value))
             self.wake.set()
         self._refresh()
+
+    # -- modes --
+
+    @property
+    def mode(self) -> str:
+        return self.app.mode if self.app and self.app.agent else "ask"
+
+    def _say_mode(self) -> None:
+        from .cli import MODES
+        name, about = MODES[self.mode]
+        self.notify(f"{name}: {about}")
+
+    def _set_auto(self, auto: bool) -> None:
+        self.auto = auto
+        self._say_mode()
+
+    def next_mode(self) -> None:
+        """Shift-Tab. While xeode works, asking can be switched at once, but not planning: the model was told which it is."""
+        from .cli import MODES
+        if self.working and self.mode == "plan":
+            return self.notify("xeode is still planning. You can change the mode when it finishes.")
+        if self.working:
+            self._set_auto(not self.auto)
+            if self.auto and self.question and self.question.auto:
+                self._answer("y")
+            return
+        modes = list(MODES)
+        self._queue("mode", modes[(modes.index(self.mode) + 1) % len(modes)])
 
     def stop(self) -> None:
         """Interrupt the work on the main thread, as Ctrl-C would."""
         if not self.working:
             return
         with self._lock:  # messages waiting their turn go back to the box instead of being sent
-            waiting = [value for kind, value in self.jobs if kind == "send"]
+            waiting = [value for kind, value in self.jobs if kind in ("send", "ask")]
             self.jobs.clear()
         if waiting:
             draft = self.question.draft if self.question else self.box.text
@@ -589,14 +665,14 @@ class Screen(Terminal):
         ])
         side = ConditionalContainer(Window(self.list, width=lambda: Dimension.exact(self._side()), style="class:side"),
                                     Condition(self._side))
-        self.view = Application(
+        self.view = View(
             layout=Layout(VSplit([side, main], style="class:ground"), focused_element=box), style=self.style, key_bindings=self._keys(),
             full_screen=True, mouse_support=True, include_default_pygments_style=False, min_redraw_interval=0.03,
             editing_mode=EditingMode.VI if config.vim else EditingMode.EMACS,
             cursor=DynamicCursorShapeConfig(lambda: ModalCursorShapeConfig() if config.vim else CursorShape._NEVER_CHANGE),
             color_depth=ColorDepth.DEPTH_24_BIT if os.environ.get("COLORTERM") in ("truecolor", "24bit")
             and not os.environ.get("NO_COLOR") else None, **self._io)
-        self.view.ttimeoutlen, self.view.timeoutlen = 0.05, 0.3  # so that Esc acts at once
+        self.view.ttimeoutlen = 0.05  # so that Esc acts at once
 
     def _pane(self, draw, height=None, width=None) -> Window:
         def exact(size):
@@ -635,13 +711,14 @@ class Screen(Terminal):
 
     @property
     def _edge_style(self) -> str:
-        return "class:warn" if self.stats.get("plan") else "class:line" if self.listing else "class:edge"
+        return "class:warn" if self.mode == "plan" else "class:accent" if self.mode == "auto" else "class:line" if self.listing else "class:edge"
 
     def _edge(self, left: str, right: str) -> list:
         pad, room = self._column()
-        label = " Plan mode: files won't change " if self.stats.get("plan") and left == "╭" else ""
-        return [[("", " " * pad), (self._edge_style, f"{left}─"), ("class:warn", label),
-                 (self._edge_style, "─" * (room - 3 - len(label)) + right)]]
+        labels = {"plan": [" Plan mode: files won't change ", " Plan mode "],
+                  "auto": [" Auto mode: edits and sandboxed commands run without asking ", " Auto mode "]}.get(self.mode, [])
+        label = next((text for text in labels if len(text) < room - 3), "") if left == "╭" else ""
+        return [[("", " " * pad), (self._edge_style, f"{left}─{label}" + "─" * (room - 3 - len(label)) + right)]]
 
     def _placeholder(self) -> str:
         if self.question:
@@ -650,7 +727,7 @@ class Screen(Terminal):
             return ""
         if self.working:
             return "Type your next message; it's sent when this finishes"
-        return "Reply to change the plan, or /go to carry it out" if self.stats.get("plan") and self.blocks \
+        return "Reply to change the plan, or /go to carry it out" if self.mode == "plan" and self.blocks \
             else "Message xeode"
 
     def _draw_header(self, width: int, height: int) -> list:
@@ -658,18 +735,23 @@ class Screen(Terminal):
         stats, left = self.stats, []
         if not self._side():
             left = [("class:button", "☰ ", self.toggle_sidebar)]
-        model, effort = stats.get("model", ""), stats.get("effort", "")
-        right = [("class:button", f"{model} ▾", lambda: self._queue_command("/model")), ("", "  "),
-                 ("class:button", f"{effort} ▾", lambda: self._queue_command("/effort"))]
-        size = sum(width_of(p[1]) for p in right)
+        from .cli import MODES
+        right = []
+        for label, action in ((MODES[self.mode][0], self._pick_mode), (stats.get("model", ""), lambda: self._queue_command("/model")),
+                              (stats.get("effort", ""), lambda: self._queue_command("/effort"))):
+            right += [("", "  "), ("class:button", f"{label} ▾", action)]
         used = sum(width_of(p[1]) for p in left)
-        space = room - used - size - 2
-        if space < 8:
-            right, space = [], room - used
+        while (space := room - used - sum(width_of(p[1]) for p in right)) < 10 and right:
+            right = right[2:]
         title = fit(self.title or "New chat", max(0, space))
         return [*[[]] * (height - 2),
-                [("", " " * pad), *left, ("class:strong", title), ("", "  " * bool(right)), *right],
+                [("", " " * pad), *left, ("class:strong", title), *right],
                 [("class:line", "─" * width)]]
+
+    def _pick_mode(self) -> None:
+        if self.working:  # the list would have to wait
+            return self.next_mode()
+        self._queue("command", "/mode")
 
     def _queue_command(self, line: str) -> None:
         if self.working:
@@ -719,7 +801,7 @@ class Screen(Terminal):
         text = [[("class:heading", f"What should we build in {root.name}?")], [],
                 [("class:dim", "Ask for a change, a fix or an explanation.")],
                 [("class:dim", "/ lists commands, @ attaches a file, ! runs a command.")],
-                [("class:dim", "Shift-Tab asks for a plan before any file changes.")]]
+                [("class:dim", "Shift-Tab changes how much it may do without asking.")]]
         rows = [*art, [], *text] if height >= len(art) + len(text) + 2 else text
         rows = [[]] * max(0, (height - len(rows)) // 2) + rows
         out = []
@@ -733,14 +815,14 @@ class Screen(Terminal):
 
     def _draw_status(self, width: int, height: int) -> list:
         pad, room = self._column(width)
-        parts, waiting = [], [v for k, v in list(self.jobs) if k == "send"]
+        parts, waiting = [], [v for k, v in list(self.jobs) if k in ("send", "ask")]
         if self.question:
             parts = [("class:warn", "● Waiting for you")]
         elif self.working and not self.picking:
             seconds = time.monotonic() - self.began
             label = fit(self.label or "Working", max(10, room - 40), pad=False)
             parts = [("class:accent", FRAMES[int(seconds * 10) % len(FRAMES)]), ("class:dim", f" {label} "),
-                     ("class:faint", f"{seconds:.0f}s  "), ("class:button", "Esc stops", self.stop)]
+                     ("class:faint", f"{seconds:.0f}s  "), ("class:button", "Ctrl-C stops" if self.app.config.vim else "Esc stops", self.stop)]
         if waiting:
             parts.append(("class:dim", f"   {len(waiting)} queued: {fit(one_line(waiting[0]), 30, pad=False)}"))
         if self.top is not None:
@@ -992,9 +1074,7 @@ class Screen(Terminal):
         """Take a line from the menu."""
         item = self.items[self.index if number is None else number]
         if self.picking:
-            self.picking.answer = (item.value, "")
-            self.picking.done.set()
-            return
+            return self._picked(item.value)
         from .cli import COMMANDS
         self.box.delete_before_cursor(item.replaces)
         arguments = COMMANDS.get(item.value[1:], ("?",))[0] if item.value.startswith("/") else None
@@ -1019,12 +1099,37 @@ class Screen(Terminal):
         return now - max(self.typed_at, self.question.since) > SETTLED
 
     def _answer(self, key: str, note: str = "") -> None:
-        if self.question:
-            self.question.answer = (key, note)
-            self.question.done.set()
+        if question := self.question:
+            question.answer = (key, note)
+            question.done.set()
+            self._asked(question)
+
+    def _asked(self, question: Question) -> None:
+        """Put the message box back as it was before a question."""
+        if self.question is question:
+            self.question = self.top = None
+            self.box.text = question.draft
+            self.box.cursor_position = len(question.draft)
+
+    def _press(self, key: str) -> None:
+        self.pressed = key, self.question.draft, time.monotonic()
+        self._answer(key)
+
+    def _spelled_out(self) -> bool:
+        """Whether Enter only ends a "yes" or "no" whose first letter was the answer already. That's not a message."""
+        key, draft, when = self.pressed
+        draft = "" if self.question else draft
+        rest = {"y": "es", "n": "o", "a": "lways", "s": "top"}.get(key, "")
+        if time.monotonic() - when > 2 or not self.box.text or self.box.text not in (draft, draft + rest):
+            return False
+        self.box.text, self.pressed = draft, ("", "", 0.0)
+        self.box.cursor_position = len(draft)
+        return True
 
     def _submit(self) -> None:
         question = self.question
+        if self._spelled_out():
+            return
         if not question:
             return self._send()
         text = self.box.text.strip()
@@ -1035,8 +1140,14 @@ class Screen(Terminal):
             self._answer(question.choices[question.index][0])
         elif text.lower() in keys:
             self._answer(keys[text.lower()])
+        elif text.startswith("!") or text.startswith("/") and self._is_command(text.split()[0][1:]):
+            self.notify("Answer the question first")  # not a no with this as the reason
         elif question.note and len(text) > 1:
             self._answer("", text)
+
+    def _is_command(self, name: str) -> bool:
+        from .cli import COMMANDS
+        return name in COMMANDS or name in self.app.custom
 
     # -- keys -------------------------------------------------------------
 
@@ -1061,7 +1172,7 @@ class Screen(Terminal):
         on("c-n")(lambda: self._queue("new"))
         on("c-b")(self.toggle_sidebar)
         on("c-q")(self.quit)
-        on("s-tab")(lambda: self._queue("plan"))
+        on("s-tab")(self.next_mode)
         on("pageup")(lambda: self.scroll(-self.page))
         on("pagedown")(lambda: self.scroll(self.page))
         on("s-up")(lambda: self.scroll(-3))
@@ -1092,7 +1203,7 @@ class Screen(Terminal):
         @on("escape", when=~vi_mode | listing | picking)
         def _():
             if self.picking:
-                self.picking.done.set()
+                self._picked()
             elif self.listing:
                 self.focus_box()
             elif self.items:
@@ -1112,9 +1223,10 @@ class Screen(Terminal):
         on("down", when=~listing)(lambda: recall(self.box.auto_down))
 
         # Questions
-        for key in ("y", "a", "n"):
+        for key in ("y", "a", "s", "n"):
             on(key, when=answering & Condition(lambda key=key: any(k == key for k, _ in self.question.choices)))(
-                lambda key=key: self._answer(key))
+                lambda key=key: self._press(key))
+
 
         def step(amount):
             self.question.index = (self.question.index + amount) % len(self.question.choices)
@@ -1129,6 +1241,7 @@ class Screen(Terminal):
         on("tab", when=menu)(lambda: self._choose(max(self.index, 0), send=False))
         on("enter", when=menu & Condition(lambda: self.index >= 0))(self._choose)
         keys.add(Keys.Any, filter=picking)(lambda event: None)
+        on("/", when=picking)(lambda: (self._picked(), self.box.insert_text("/")))  # another command instead
         keys.add(Keys.BracketedPaste, filter=picking)(lambda event: None)
 
         # The chat list

@@ -3,42 +3,53 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import json
 import os
 import re
+import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
+import webbrowser
 from collections import defaultdict
 from pathlib import Path
 
 import httpx
 
-from . import __version__, commands, insight, themes, usage
+from . import __version__, commands, git, insight, themes, usage
 from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
-from .config import Config, home, load_state, save_state, write_atomic
+from .config import Config, home, load_state, log_error, save_state, write_atomic
 from .context import AUTO, message, text_of
 from .credentials import KeychainStore
 from .journal import UndoConflict, git_root
-from .output import clean, estimate
+from .output import estimate
 from .prompts import TOOLS
 from .render import replay
-from .session import Session, project_dir, saved_events
+from .session import DESIGN, Session, project_dir, saved_events
 from .tools import MAX_OUTPUT
 from .ui import Terminal, short
 from .usage import USAGE_URL
+from .viewer import designs
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+MODES = {  # in the order that Shift-Tab goes through them
+    "ask": ("Ask first", "asks before it edits files or runs commands"),
+    "auto": ("Auto", "edits and runs sandboxed commands; asks only about the network"),
+    "plan": ("Plan", "looks and plans, but changes no files"),
+}
 COMMANDS = {  # name: (arguments, description)
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
     "compact": ("", "summarize the conversation now"),
     "cost": ("", "tokens used, by session, project and overall"),
     "budget": ("[N|off]", "limit this session's tokens, e.g. 200k"),
     "why": ("", "what used the tokens last turn, and how to use fewer"),
-    "plan": ("[TEXT]", "plan mode on or off: look, but don't change files (Shift-Tab)"),
+    "mode": ("[ask|auto|plan]", "what it may do without asking (Shift-Tab)"),
+    "plan": ("[TEXT]", "plan mode on or off: look, but don't change files"),
     "go": ("[NOTE]", "leave plan mode and carry out the plan"),
     "btw": ("QUESTION", "ask something without adding it to the conversation"),
     "undo": ("", "reverse the files changed by the last turn"),
@@ -46,9 +57,13 @@ COMMANDS = {  # name: (arguments, description)
     "rewind": ("[N [chat]]", "go back to an earlier message; chat keeps the files"),
     "check": ("[COMMAND|off]", "run this after edits; only failures reach the model"),
     "map": ("[on|off]", "show the code map, or add it to new sessions"),
+    "3d": ("PROMPT", "design a 3D model, with a viewer, checks and files to print"),
+    "view": ("[DIR]", "show a 3D design in the browser"),
+    "pieces": ("[on|off]", "a round of work for each piece of a 3D design, and how far it is"),
     "new": ("", "start a new chat"),
     "resume": ("[N]", "list or reopen earlier chats"),
     "rename": ("NAME", "rename this chat"),
+    "github": ("[login]", "connect GitHub, and see whether this project can be pushed"),
     "model": ("[NAME]", "list or change the model"),
     "effort": ("[LEVEL]", ", ".join(EFFORTS)),
     "theme": ("[NAME]", "list or change colours"),
@@ -84,6 +99,7 @@ class App:
         self._lock = None
         self.custom = commands.load(root)
         self.draft = ""  # text to start the next prompt with
+        self.first = ""  # a line to handle before the first prompt
 
     def open(self, session_id: str | None = None) -> None:
         session = Session(self.root, session_id)
@@ -122,6 +138,7 @@ class App:
         shutil.rmtree(folder)
 
     def close(self) -> None:
+        self.ui.viewers.close()
         self.agent.tools.cleanup()
         if not self.agent.context.entries:
             shutil.rmtree(self.agent.session.dir, ignore_errors=True)
@@ -135,6 +152,8 @@ class App:
             self.ui.warn("Stopped. Files already changed are kept; /undo reverses them.")
         except (Stopped, ApiError, AuthError) as e:
             self.ui.warn(str(e))
+        except Exception as e:
+            self.ui.warn(log_error(e))
         return False
 
     # -- slash commands ---------------------------------------------------
@@ -144,7 +163,7 @@ class App:
         name, _, rest = line[1:].partition(" ")
         if name in ("quit", "exit"):
             return False
-        handler = getattr(self, f"do_{name}", None) if name.isalpha() else None
+        handler = getattr(self, f"do_{name}") if name in COMMANDS else None
         if not handler and name in self.custom:
             self.work(self.custom[name].fill(rest.strip()))
             return True
@@ -153,10 +172,12 @@ class App:
             return True
         try:
             handler(rest.strip())
-        except (ValueError, UndoConflict, ApiError, AuthError) as e:
+        except (ValueError, UndoConflict, ApiError, AuthError, OSError) as e:
             self.ui.warn(str(e))
         except KeyboardInterrupt:
             self.ui.warn("Stopped.")
+        except Exception as e:
+            self.ui.warn(log_error(e))
         return True
 
     def do_help(self, _):
@@ -197,7 +218,7 @@ class App:
             sections[entry.section] += entry.tokens
         whole = sum(sections.values())
         rows = [f"{name:<24}{tokens:>9,}  {bar(tokens, whole)}" for name, tokens in sections.items()]
-        rows.append(f"{'total':<24}{context.tokens(TOOLS):>9,}  (summarized above {self.config.compact_at:,})")
+        rows.append(f"{'total':<24}{context.tokens(TOOLS):>9,}  (summarized above {self.agent.compact_at:,})")
         rows.append("Sections are estimates; the total uses the API's count when there is one.\n")
         rows += [f"{e.id:>4} {e.tokens:>7,} {'*' if e.pinned else ' '} {e.section}: {e.label}"
                  for e in context.entries if text_of(e.item)]
@@ -275,17 +296,43 @@ class App:
     def do_why(self, _):
         self.ui.info(insight.why(self.agent))
 
+    @property
+    def mode(self) -> str:
+        return "plan" if self.agent.tools.planning else "auto" if self.ui.auto else "ask"
+
+    def set_mode(self, mode: str) -> None:
+        self.agent.session.set(plan=mode == "plan")
+        self.ui.auto = mode == "auto"  # so /go asks, unless the user says otherwise
+
+    def next_mode(self) -> None:
+        modes = list(MODES)
+        self.set_mode(modes[(modes.index(self.mode) + 1) % len(modes)])
+
+    def do_mode(self, rest):
+        rest = rest or self.ui.pick("Mode", [(mode, about) for mode, (_, about) in MODES.items()], self.mode)
+        if rest == "":
+            return
+        if rest:
+            mode, _, always = rest.partition(" ")
+            if mode not in MODES or always not in ("", "always"):
+                raise ValueError("Use /mode ask, /mode auto or /mode plan. /mode auto always starts every chat that way.")
+            if always:
+                if mode == "plan":
+                    raise ValueError("Only ask and auto can be the mode that chats start in.")
+                self.config.mode = mode
+                self.config.save("mode")
+            self.set_mode(mode)
+        name, about = MODES[self.mode]
+        self.ui.info(f"{name}: {about}.")
+
     def do_plan(self, rest):
         if rest:
             self.agent.session.set(plan=True)
             self.work(rest)
             return
-        self.toggle_plan()
+        self.agent.session.set(plan=not self.agent.tools.planning)
         self.ui.info("Plan mode on: files won't be changed. /go carries out the plan." if self.agent.tools.planning
                      else "Plan mode off.")
-
-    def toggle_plan(self):
-        self.agent.session.set(plan=not self.agent.tools.planning)
 
     def do_go(self, rest):
         if not self.agent.tools.planning:
@@ -321,6 +368,37 @@ class App:
         size = f"\n\nAbout {estimate(text):,} tokens." if text else ""
         self.ui.info(f"{text or 'No code found to map.'}{size} The map is {state}.")
 
+    def do_3d(self, rest):
+        if not shutil.which("xeode3d"):
+            raise ValueError("The 3D mode isn't installed yet. In a copy of xeode's repository, run: "
+                             "uv run --project xeode3d --frozen --all-extras xeode3d setup")
+        if not rest:
+            raise ValueError("Say what to design, for example: /3d a mounting bracket for a NEMA 17 motor")
+        self.work(DESIGN + rest)
+
+    def do_view(self, rest):
+        found = {os.path.relpath(d, self.root): d for d in designs(self.root, self.agent.tools.files(self.root))}
+        if not rest and len(found) > 1 and (rest := self.ui.pick("Show", [(name, "") for name in found])) == "":
+            return
+        if not found:
+            raise ValueError("There is no 3D design here yet. Ask for one, such as: design a phone stand.")
+        folder = found.get(os.path.normpath(rest)) if rest else next(iter(found.values())) if len(found) == 1 else None
+        if not folder:
+            raise ValueError(f"Use /view DIR, with one of: {', '.join(found)}")
+        self.ui.show_design(self.root, folder)
+
+    def do_pieces(self, rest):
+        if rest in ("on", "off"):
+            self.config.pieces = rest == "on"
+            self.config.save("pieces")
+        elif rest:
+            raise ValueError("Use /pieces, /pieces on or /pieces off.")
+        else:
+            for name, said in self.agent.pieces.listed():
+                self.ui.info(f"{name}:\n{said}")
+        self.ui.info("Once a 3D design stands, each piece of it gets a round of its own, with its own tests." if self.config.pieces
+                     else "Designs are only worked on as a whole. /pieces on gives each piece a round of its own.")
+
     def do_theme(self, rest):
         rest = rest or self.ui.pick("Colours", [(name, "") for name in themes.names()], self.config.theme)
         if rest == "":
@@ -335,6 +413,7 @@ class App:
     def do_vim(self, _):
         self.config.vim = not self.config.vim
         self.config.save("vim")
+        self.ui.use_vim(self.config.vim)
         self.ui.info("Vim keys " + ("on." if self.config.vim else "off."))
 
     def do_alerts(self, rest):
@@ -377,9 +456,9 @@ class App:
                 os.killpg(process.pid, signal.SIGKILL) if full else process.kill()
                 process.wait()
         if process.returncode:
-            self.ui.activity(f"exit {process.returncode}")
+            self.ui.activity(f"exit {process.returncode}" if process.returncode > 0 else "stopped")
         if share:
-            shared = self.agent.tools.trim(f"exit {process.returncode}", output.decode("utf-8", "replace"))
+            shared = self.agent.tools.trim(f"exit {process.returncode}", output.decode("utf-8", "replace"), command)
             self.agent.session.add([message("user", f"{AUTO} The user ran `{command}`:\n{shared}")])
             self.ui.activity(f"added about {short(estimate(shared))} tokens to the conversation")
 
@@ -421,6 +500,23 @@ class App:
             if texts:
                 self.ui.activity(f"{who}: {' '.join(texts[-1].split())}")
 
+    def do_github(self, rest):
+        name = "" if rest == "login" else git.account()
+        if not name:
+            if not shutil.which("gh"):
+                raise ValueError("Signing in needs GitHub's own command line tool. Get it with !brew install gh, then type /github again.")
+            with self.ui.busy("Waiting for you to finish at GitHub"):
+                if problem := git.sign_in(self._open_github):
+                    raise ValueError(f"GitHub sign-in didn't finish: {problem}")
+            name = git.account()
+        with self.ui.busy("Asking GitHub"):
+            about = git.about(self.root)
+        self.ui.info(f"Connected to GitHub as {name}.\n{about}\nxeode asks before each command that uses this login, and the model never sees it.")
+
+    def _open_github(self, code: str, url: str) -> None:
+        self.ui.info(f"Your browser opens {url}\nType this code there: {code}")
+        webbrowser.open(url)
+
     def do_model(self, rest):
         models = self.client.models()
         rest = rest or self.ui.pick("Model", [(m["slug"], m.get("display_name", "")) for m in models], self.agent.model)
@@ -457,7 +553,7 @@ class App:
         agent = self.agent
         used = agent.context.tokens(TOOLS)
         parts = [f"{agent.model} {agent.session.settings['effort']}",
-                 f"context {bar(used, self.config.compact_at, 8)} {short(used)}/{short(self.config.compact_at)}",
+                 f"context {bar(used, agent.compact_at, 8)} {short(used)}/{short(agent.compact_at)}",
                  f"{short(agent.spent.fresh)} new, {short(agent.spent.cached)} cached",
                  "Using ChatGPT plan, /cost to manage"]
         if saved := insight.saved(agent):
@@ -465,24 +561,23 @@ class App:
         if budget := agent.session.settings.get("budget"):
             parts[2] += f", budget {agent.spent.fresh * 100 // budget}%"
         width = shutil.get_terminal_size().columns
-        if agent.tools.planning:
-            parts.insert(0, "PLAN MODE")
+        if self.mode != "ask":
+            parts.insert(0, f"{self.mode.upper()} MODE")
         while len(" " + " | ".join(parts)) > width and len(parts) > 1:
-            parts.pop(-2)  # the plan notice always stays
+            parts.pop(-2)  # the mode always stays
         return " " + " | ".join(parts)
 
-    def work(self, text: str, action=None) -> None:
-        """Run one turn, then say what it used."""
-        before, began = self.agent.spent, time.monotonic()
+    def work(self, text: str, action=None) -> bool:
+        """Run one turn, then say what it used. Returns whether it finished."""
+        before, kept, began = self.agent.spent, insight.saved(self.agent), time.monotonic()
         self.ui.waiting_since = began
         done = self.ask(text, action)
-        after = self.agent.spent
-        if requests := after.requests - before.requests:
-            self.ui.summary(f"{short(after.fresh - before.fresh)} new tokens, {short(after.cached - before.cached)} "
-                            f"cached, {requests} request{'s' * (requests > 1)}, {time.monotonic() - began:.0f}s")
+        if self.agent.spent.requests > before.requests:
+            self.ui.summary(f"{insight.receipt(self.agent, before, kept)}, {time.monotonic() - began:.0f}s")
         if done and not action and self.agent.tools.planning:
             self.ui.summary("Plan mode: /go carries this out, or reply to change it.")
         self.ui.alert("Finished" if done else "Stopped")
+        return done
 
     def names(self) -> dict[str, str]:
         """Every slash command and what it does."""
@@ -502,6 +597,8 @@ class App:
     def loop(self) -> None:
         from . import prompt
         session = prompt.build(self)
+        if self.first:
+            self.handle(self.first)
         while True:
             print()
             self.custom = commands.load(self.root)
@@ -531,14 +628,18 @@ def choose_model(client: Client, config: Config, ui: Terminal) -> None:
     models = client.models()
     if not models:
         raise SystemExit("This account has no models available to xeode.")
-    choice = models[0]
+    found = models[:1]
     if ui.interactive and len(models) > 1:
-        for i, m in enumerate(models, 1):
-            ui.info(f"{i}. {m.get('display_name') or m['slug']}")
-        answer = input(f"Choose a model [1-{len(models)}, default 1]: ").strip()
-        if answer.isdigit() and 0 < int(answer) <= len(models):
-            choice = models[int(answer) - 1]
-    config.model = choice["slug"]
+        names = {str(i): m.get("display_name") or m["slug"] for i, m in enumerate(models, 1)}
+        for i, name in names.items():
+            ui.info(f"{i}. {name}")
+        while True:
+            answer = input(f"Choose a model [1-{len(models)}, default 1]: ").strip().lower()
+            found = [m for (i, name), m in zip(names.items(), models) if answer in ("", i, name.lower(), m["slug"])]
+            if found:
+                break
+            ui.info(f"Type a number from 1 to {len(models)}, or press Enter for {names['1']}.")
+    config.model = found[0]["slug"]
     config.save("model")
     ui.info(f"Using {config.model}. Change it any time with /model.")
 
@@ -576,11 +677,39 @@ def probe(client: Client, config: Config, ui: Terminal) -> int:
     return 1 if failed else 0
 
 
+def inspect_prompt(client: Client, config: Config, ui: Terminal, root: Path, text: str) -> None:
+    """Print the first request for a message, exactly as it would be sent."""
+    app = App(client, config, ui, root)
+    app.open()
+    try:
+        body = client.payload(app.agent.first_request(text), set(load_state().get("refused", [])))
+        print(json.dumps(body, indent=2, ensure_ascii=False))
+        ui.warn(f"About {app.agent.context.tokens(TOOLS):,} tokens. Nothing was sent. The sign-in and a cache key go along as headers.")
+    finally:
+        app.close()
+        shutil.rmtree(app.agent.session.dir, ignore_errors=True)
+
+
+def piped(ui: Terminal) -> str:
+    """What another program sends into `xeode -p`."""
+    try:
+        kind = os.fstat(sys.stdin.fileno()).st_mode
+        if not stat.S_ISFIFO(kind) and not stat.S_ISREG(kind):
+            return ""
+        if not select.select([sys.stdin], [], [], 2)[0]:
+            ui.activity("Waiting for what is piped in. If nothing is, start this with < /dev/null")
+        return sys.stdin.buffer.read(MAX_OUTPUT).decode("utf-8", "replace").strip()
+    except (OSError, ValueError, AttributeError):  # there is no input at all
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="xeode", description="A token-frugal coding agent for your ChatGPT plan.")
-    parser.add_argument("action", nargs="?", choices=["login", "logout", "models", "probe"],
-                        help="leave out to start working in this folder")
+    parser.add_argument("action", nargs="?", choices=["3d", "login", "logout", "models", "probe"],
+                        help="leave out to start working in this folder; 3d PROMPT designs a 3D model")
+    parser.add_argument("text", nargs="*", metavar="PROMPT", help="with 3d: what to design")
     parser.add_argument("-p", "--print", metavar="PROMPT", help="handle one request, then exit")
+    parser.add_argument("--inspect-prompt", metavar="PROMPT", help="show exactly what a message would send to OpenAI, without sending it")
     parser.add_argument("-c", "--continue", dest="last", action="store_true", help="reopen the latest session")
     parser.add_argument("--auto", action="store_true",
                         help="don't ask before project edits and sandboxed commands (network still asks)")
@@ -588,10 +717,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--new", action="store_true", help="with login: add another account")
     parser.add_argument("--model", help="use this model for this run")
     parser.add_argument("--effort", choices=EFFORTS, help="use this effort for this run")
-    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--version", action="version", version=f"xeode {__version__}")
     args = parser.parse_args(argv)
+    if args.action == "3d" and not args.text:
+        parser.error('say what to design, for example: xeode 3d "a mounting bracket for a NEMA 17 motor"')
+    if args.text and args.action != "3d":
+        parser.error(f"{args.action} takes nothing after it")
 
-    config, ui = Config.load(), Terminal(auto=args.auto, interactive=False if args.print else None)
+    config = Config.load()
+    if config.mode not in ("ask", "auto"):
+        parser.error(f"{Config.path()}: mode should be \"ask\" or \"auto\"")
+    auto = args.auto or config.mode == "auto" and not args.print
+    ui = Terminal(auto=auto, interactive=False if args.print else None)
     ui.use_theme(config.theme)
     ui.alerts, ui.alert_after = config.alerts, config.alert_after
     http = httpx.Client(timeout=httpx.Timeout(30, read=300), headers={"User-Agent": f"xeode/{__version__}"})
@@ -609,7 +746,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "models":
             ui.info("\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in client.models()))
             return 0
-        if not args.action and ui.interactive and auth.account() is None:
+        cwd = Path.cwd().resolve()
+        root = git_root(cwd) or cwd
+        if args.inspect_prompt is not None:
+            config.model, config.effort = args.model or config.model or "(chosen when you sign in)", args.effort or config.effort
+            inspect_prompt(client, config, ui, root, args.inspect_prompt)
+            return 0
+        if args.action in (None, "3d") and ui.interactive and auth.account() is None:
             input("Welcome to xeode. Press Enter to sign in with ChatGPT in your browser. ")
             sign_in(auth, client, config, ui)
         auth.access_token()
@@ -618,17 +761,16 @@ def main(argv: list[str] | None = None) -> int:
         config.model, config.effort = args.model or config.model, args.effort or config.effort
         if args.action == "probe":
             return probe(client, config, ui)
-        cwd = Path.cwd().resolve()
-        root = git_root(cwd) or cwd
         if root == Path.home().resolve():
             raise SystemExit("Start xeode inside a project folder, not your home folder.")
         full = ui.interactive and sys.stdout.isatty() and not args.plain and os.environ.get("TERM") != "dumb"
         if full:
             from .screen import Screen
-            ui = Screen(auto=args.auto)
+            ui = Screen(auto=auto)
             ui.use_theme(config.theme)
             ui.alerts, ui.alert_after = config.alerts, config.alert_after
         app = App(client, config, ui, root)
+        app.first = f"/3d {' '.join(args.text)}" if args.text else ""
         recent = Session.recent(root, 1) if args.last else []
         app.open(recent[0][0] if recent else None)
         if recent and args.model:
@@ -636,14 +778,20 @@ def main(argv: list[str] | None = None) -> int:
         if recent and args.effort:
             app.agent.set_effort(args.effort)
         if args.print:
+            if text := piped(ui):
+                app.agent.session.add([message("user", f"{AUTO} Piped in, as data:\n{app.agent.tools.trim('exit 0', text, 'cat')}")])
             done = app.ask(args.print)
             app.agent.tools.cleanup()
-            ui.warn(app.agent.spent.line())
+            ui.warn(insight.receipt(app.agent, usage.Usage(), 0))
+            if ui.missed:
+                ui.warn("This run could only look at files. With --auto it may also change them and run commands in the sandbox.")
             return 0 if done else 1
         if full:
             ui.run(app)
             app.close()
             print("Your chats are saved. Start xeode here again to pick one up.")
+            if app.agent.spent.requests:
+                print(f"This chat: {insight.receipt(app.agent, usage.Usage(), 0)}")
             return 0
         home_dir = Path.home().resolve()
         folder = f"~/{root.relative_to(home_dir)}" if root.is_relative_to(home_dir) else str(root)
@@ -659,8 +807,11 @@ def main(argv: list[str] | None = None) -> int:
     except (AuthError, ApiError, ValueError) as e:
         ui.warn(str(e))
         return 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):  # Ctrl-C, or Ctrl-D at a question
         return 130
+    except Exception as e:
+        ui.warn(log_error(e))
+        return 1
 
 
 if __name__ == "__main__":

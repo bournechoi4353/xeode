@@ -4,12 +4,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from . import images
 from .output import estimate
 
 CALLS = {"function_call": "function_call_output", "custom_tool_call": "custom_tool_call_output"}
 DROPPED = "[removed by the user to save space]"
 AUTO = "[added by xeode, not typed by the user]"  # starts user-role text such as attached files
-IMAGE_TOKENS = 1_300  # about the most a 1024px image costs; the API's count replaces it
 
 
 def message(role: str, text: str) -> dict:
@@ -27,18 +27,18 @@ def text_of(item: dict) -> str:
     if kind == "custom_tool_call":
         return f"{item['name']}\n{item.get('input', '')}"
     if kind in CALLS.values():
-        return str(item.get("output", ""))
+        output = item.get("output") or ""
+        return output if isinstance(output, str) else "".join(p.get("text", "") for p in output)
     return ""
 
 
-def has_image(item: dict) -> bool:
-    content = item.get("content")
-    return isinstance(content, list) and any(p.get("type") == "input_image" for p in content)
+def pictures(item: dict) -> list[dict]:
+    content = item.get("output") if item.get("type") in CALLS.values() else item.get("content")
+    return [p for p in content if p.get("type") == "input_image"] if isinstance(content, list) else []
 
 
 def item_tokens(item: dict) -> int:
-    images = sum(p.get("type") == "input_image" for p in item["content"]) if has_image(item) else 0
-    return estimate(text_of(item)) + 4 + images * IMAGE_TOKENS
+    return estimate(text_of(item)) + 4 + sum(map(images.tokens, pictures(item)))
 
 
 def typed(item: dict) -> bool:
@@ -82,13 +82,16 @@ class Context:
         self.prefix, self.entries, self._measured, self.cached = prefix, [], [], 0
         self.add(items)
 
-    def add(self, items: list[dict], reasoning_tokens: int = 0, turn: int = 0) -> None:
+    def add(self, items: list[dict], reasoning_tokens: int = 0, turn: int = 0) -> list[Entry]:
+        """`turn` is for the first item: what follows it was attached to it."""
+        count = len(self.entries)
         for item in items:
             tokens = reasoning_tokens if item.get("type") == "reasoning" else item_tokens(item)
             if item.get("type") == "reasoning":
                 reasoning_tokens = 0  # the API gives one total per reply
             self.entries.append(Entry(self._next, item, tokens, turn=turn))
-            self._next += 1
+            self._next, turn = self._next + 1, 0
+        return self.entries[count:]
 
     def measured(self, tokens: int) -> None:
         """Record the real size, as reported by the API for everything up to now."""
@@ -138,5 +141,8 @@ class Context:
         return [e.item for e in self.entries if e.item.get("type") in CALLS and e.item["call_id"] not in done]
 
 
-def result(call: dict, output: str) -> dict:
+def result(call: dict, output: str, shown: list[dict] = ()) -> dict:
+    """What a tool call returned. `shown` holds pictures to go with the text."""
+    if shown:
+        output = [{"type": "input_text", "text": output}, *shown]
     return {"type": CALLS[call["type"]], "call_id": call["call_id"], "output": output}

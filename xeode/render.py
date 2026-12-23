@@ -326,7 +326,8 @@ class Block:
         return self._cut(diff_lines(self.text, width), DIFF_SHOWN)
 
     def _output(self, width):
-        return self._cut(wrap([("class:output", self.text.rstrip("\n"))], width, [("class:line", "  │ ")]), OUTPUT_SHOWN)
+        # The end counts, as in a terminal: that's where the result of a test run is.
+        return self._cut(wrap([("class:output", self.text.rstrip("\n"))], width, [("class:line", "  │ ")]), OUTPUT_SHOWN, tail=True)
 
     def _info(self, width):
         return wrap([("class:info", self.text)], width, [("", "  ")]), 0, None

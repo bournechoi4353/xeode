@@ -124,7 +124,7 @@ def _refresh_worker(shared, count, out):
 
 
 def test_processes_share_one_refresh():
-    ctx = multiprocessing.get_context("fork")
+    ctx = multiprocessing.get_context("spawn")  # a fork of a program with threads can hang
     with ctx.Manager() as manager:
         source = signed_in_store(expires_at=0)
         shared = manager.dict({k: source.get(k) for k in source.data})

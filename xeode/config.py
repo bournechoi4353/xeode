@@ -5,7 +5,9 @@ import json
 import os
 import re
 import tempfile
+import time
 import tomllib
+import traceback
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -14,6 +16,15 @@ def home() -> Path:
     path = Path(os.environ.get("XEODE_HOME") or Path.home() / ".xeode")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
+
+
+def log_error(error: BaseException) -> str:
+    """Keep what a report about a bug in xeode needs. Returns what to tell the user."""
+    said = re.sub(r"[\w.~+/=-]{40,}", "[hidden]", f"{type(error).__name__}: {error}")[:500]  # it could be a login
+    path = home() / "errors.log"
+    with open(path, "a", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {said}\n{''.join(traceback.format_tb(error.__traceback__))}\n")
+    return f"That was a bug in xeode, not in your project ({said}). Details for a report are in {path}."
 
 
 def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -34,6 +45,7 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
 class Config:
     model: str = ""  # chosen at first sign-in from the account's own list
     effort: str = "medium"
+    mode: str = "ask"  # or "auto": start without asking before edits and sandboxed commands
     verbosity: str = "low"
     compact_at: int = 60_000  # tokens in context before summarizing
     cold_saves: int = 4_000  # after a break, shorten the history if that sends at least this much less
@@ -41,6 +53,7 @@ class Config:
     read_tokens: int = 4_000  # most tokens one read may return
     output_ok_tokens: int = 1_000  # preview size for commands that succeed
     output_fail_tokens: int = 2_500  # preview size for commands that fail
+    output_show_tokens: int = 10_000  # preview size for commands that only show files
     agents_tokens: int = 4_000
     plan_tokens: int = 1_500
     failures_tokens: int = 500
@@ -51,6 +64,7 @@ class Config:
     warn_tokens: int = 20_000  # ask before sending this many uncached tokens; 0 never asks
     map_tokens: int = 0  # size of the code map in each session's start; 0 leaves it out
     image_pixels: int = 1024  # images are shrunk to fit this square
+    pieces: bool = True  # once a 3D design stands, each piece of it gets a round of its own
     theme: str = "default"
     vim: bool = False
     alerts: str = "bell"  # or "desktop" or "off"

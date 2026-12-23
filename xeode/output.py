@@ -8,6 +8,23 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 CHARS_PER_TOKEN = 3.6  # a cautious guess for code; real counts come from the API
 MAX_LINE = 500
 
+TESTS_FAILED = re.compile(r"""
+    ^(?:=+\ )?(?=.*\ in\ [\d.]+s\b)(?:\d+\ \w+,\ )*[1-9]\d*\ (?:failed|errors?)\b  # pytest
+    | ^FAILED\ \((?:failures|errors|unexpected)                                     # unittest
+    | ^test\ result:\ FAILED                                                        # cargo
+    | ^\ *(?:---\ )?FAIL(?:$|[\s:])                                                 # go, jest, vitest
+    | ^\s*Tests:?\s.*\b[1-9]\d*\ failed\b                                          # jest, vitest
+    | ^\s*[1-9]\d*\ failing\b                                                      # mocha
+    | ^\#\ fail\ [1-9] | ^not\ ok\ \d+(?!.*\#\ (?:TODO|SKIP))                      # node, TAP
+""", re.M | re.X)
+
+QUOTED = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*\"""")
+WRITES = re.compile(r">(?!\s*/dev/null|&\d)")
+STEPS = re.compile(r"&&|\|\||[;|\n()]|(?<!\S)[{}](?!\S)")  # a brace on its own opens a group; in a/{b,c}.py it is part of a name
+SHOWS = {"cat", "sed", "head", "tail", "nl", "awk", "less", "more", "bat", "git show", "git diff", "git blame"}
+BESIDE = {"cd", "ls", "echo", "printf", "pwd", "grep", "egrep", "fgrep", "rg", "find", "fd", "wc", "sort", "uniq", "cut", "tr", "column", "tree",
+          "file", "stat", "test", "[", "true", "for", "done", "if", "fi", "which", "git status", "git log", "git ls-files", "git grep"}
+
 
 def estimate(text: str) -> int:
     wide = sum(1 for c in text if ord(c) > 0x2E80) if not text.isascii() else 0
@@ -17,6 +34,11 @@ def estimate(text: str) -> int:
 def safe(text: str) -> str:
     """Remove escape sequences, so untrusted text can't control the terminal."""
     return CONTROL.sub("", ANSI.sub("", text))
+
+
+def overwrite(text: str) -> str:
+    """What a terminal would show: after a carriage return, as in a progress bar, the line is written anew."""
+    return re.sub(r"[^\n]*\r(?=[^\n])", "", text.replace("\r\n", "\n"))
 
 
 def clean(text: str) -> str:
@@ -41,17 +63,40 @@ def clean(text: str) -> str:
     return "\n".join(out).strip("\n")
 
 
+def shows_failures(text: str) -> bool:
+    """Whether a test run says that tests failed. The exit code doesn't always: `pytest; echo done` ends with 0."""
+    return bool(TESTS_FAILED.search(clean(text)))
+
+
+def shows_files(command: str) -> bool:
+    """Whether a command only prints files, so that what it prints was asked for and isn't noise."""
+    command, shows = QUOTED.sub("x", command), False
+    if WRITES.search(command):
+        return False
+    for step in STEPS.split(command):
+        words = step.split()
+        while words and words[0] in ("do", "then", "else"):
+            words = words[1:]
+        if not words or words[1:] in (["-V"], ["--version"]):
+            continue
+        name = " ".join(words[:2]) if words[0] == "git" else words[0]
+        if name not in SHOWS and name not in BESIDE:
+            return False
+        shows |= name in SHOWS
+    return shows
+
+
 def clip_line(line: str, limit: int = MAX_LINE) -> str:
     return line if len(line) <= limit else f"{line[:limit]}[+{len(line) - limit} chars]"
 
 
-def preview(text: str, tokens: int) -> tuple[str, bool]:
+def preview(text: str, tokens: int, start: float = 0.3) -> tuple[str, bool]:
     """Keep the start and (mostly) the end. Returns the text and whether it was cut."""
     lines = [clip_line(line) for line in text.split("\n")]
     if estimate("\n".join(lines)) <= tokens:
         return "\n".join(lines), any(len(line) > MAX_LINE for line in text.split("\n"))
     head, tail, i, j = [], [], 0, len(lines)
-    head_budget, tail_budget = tokens * 0.3, tokens * 0.7
+    head_budget, tail_budget = tokens * start, tokens * (1 - start)
     while i < j and (cost := estimate(lines[i])) <= head_budget:
         head.append(lines[i])
         head_budget -= cost
@@ -60,4 +105,4 @@ def preview(text: str, tokens: int) -> tuple[str, bool]:
         j -= 1
         tail.append(lines[j])
         tail_budget -= cost
-    return "\n".join([*head, f"[... {j - i} lines omitted ...]", *reversed(tail)]), True
+    return "\n".join([*head, f"[... lines {i + 1}-{j} left out ...]", *reversed(tail)]), True

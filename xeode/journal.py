@@ -11,16 +11,20 @@ from pathlib import Path
 
 from .config import write_atomic
 
-# Repo config must not be able to run programs when xeode calls git.
-GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
+# Repo config must not be able to run programs when xeode calls git, nor may a folder pass itself off as a repository.
+GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "safe.bareRepository=explicit"]
 ABSENT = ""
+LINK = 0o120000  # git's mode for a symlink
 
 
 @dataclass
 class State:
-    """A file's content (as a blob name) and mode. ABSENT means no file."""
+    """A file's content (as a blob name) and mode; of a symlink, where it leads. ABSENT means that nothing is there."""
     blob: str = ABSENT
     mode: int = 0o644
+
+    def same(self, other: "State") -> bool:
+        return self.blob == other.blob and (self.mode == LINK) == (other.mode == LINK)
 
 
 class UndoConflict(Exception):
@@ -42,8 +46,13 @@ class Journal:
         self.blobs = directory / "blobs"
         self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.log = directory / "journal.jsonl"
-        self.is_git = git_root(root) is not None
+        self.unsaved: set[str] = set()  # what git couldn't save, so nobody knows whether a command changed it
+        self.look()
         self.turn = max((e["turn"] for e in self._entries()), default=0)
+
+    def look(self) -> None:
+        """Whether this is a git repository, which a command may just have made of it."""
+        self.is_git = git_root(self.root) is not None
 
     # -- recording --------------------------------------------------------
 
@@ -75,7 +84,9 @@ class Journal:
         return name
 
     def state(self, path: Path) -> State:
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
+            return State(self.put(os.fsencode(os.readlink(path))), LINK)
+        if not path.is_file():
             return State()
         return State(self.put(path.read_bytes()), path.stat().st_mode & 0o777)
 
@@ -84,13 +95,17 @@ class Journal:
 
     # -- git --------------------------------------------------------------
 
-    def _git(self, *args: str, index: str | None = None, data: bytes | None = None) -> bytes:
+    def _call(self, *args: str | bytes, index: str | None = None) -> subprocess.CompletedProcess:
         env = os.environ | ({"GIT_INDEX_FILE": index} if index else {})
-        return subprocess.run([*GIT, "-C", str(self.root), *args], input=data, env=env,
-                              capture_output=True, check=True).stdout
+        return subprocess.run([*GIT, "-C", str(self.root), *args], env=env, capture_output=True)
+
+    def _git(self, *args: str | bytes, index: str | None = None) -> bytes:
+        out = self._call(*args, index=index)
+        out.check_returncode()
+        return out.stdout
 
     def snapshot(self) -> str | None:
-        """Write the working tree as a git tree, using a private copy of the index."""
+        """Write the working tree as a git tree, using a private copy of the index. None if git can't."""
         if not self.is_git:
             return None
         real = Path(self._git("rev-parse", "--absolute-git-dir").decode().strip()) / "index"
@@ -101,7 +116,14 @@ class Journal:
                 Path(index).write_bytes(real.read_bytes())
             else:
                 os.unlink(index)
-            self._git("add", "-A", "--", ".", index=index)
+            # Repositories inside this one stay as they are: git would look into them with their own settings, which can name programs.
+            inner = [row.split(b"\t", 1)[1] for row in self._git("ls-files", "-s", "-z", index=index).split(b"\0") if row.startswith(b"160000 ")]
+            added = self._call("add", "-A", "--ignore-errors", "--", ".", *(b":(exclude,literal)" + name for name in inner), index=index)
+            if added.returncode == 1:  # all but some, such as a new repository that has no commit yet
+                left = self._git("ls-files", "-z", "-m", "-o", "--exclude-standard", index=index).split(b"\0")
+                self.unsaved |= {os.fsdecode(name) for name in left if name and name not in inner}
+            else:
+                added.check_returncode()
             return self._git("write-tree", index=index).decode().strip()
         except subprocess.CalledProcessError:
             return None
@@ -127,19 +149,21 @@ class Journal:
         parts, changed = raw.split("\0"), []
         for meta, path in zip(parts[::2], parts[1::2]):
             old_mode, new_mode, old, new, _ = meta.lstrip(":").split()
-            if "120000" in (old_mode, new_mode) or "160000" in (old_mode, new_mode):
-                continue  # symlinks and submodules aren't undone
-            if not path.startswith(prefix):
+            relative = path.removeprefix(prefix)
+            if not path.startswith(prefix) or relative in self.unsaved:
                 continue
-            relative = path[len(prefix):]
 
             def load(mode, blob):
-                if mode == "000000":
+                if mode in ("000000", "160000"):  # nothing, or a repository of its own, which isn't undone
                     return State()
+                if mode == "120000":
+                    return State(self.put(self._git("cat-file", "blob", blob)), LINK)
                 data = self._git("cat-file", "--filters", f"--path={path}", blob)
                 return State(self.put(data), 0o755 if mode == "100755" else 0o644)
-            self.record(relative, load(old_mode, old), load(new_mode, new))
-            changed.append(relative)
+            was, now = load(old_mode, old), load(new_mode, new)
+            if was != now:
+                self.record(relative, was, now)
+                changed.append(relative)
         return changed
 
     # -- undo and redo ----------------------------------------------------
@@ -183,31 +207,82 @@ class Journal:
         originals: dict[str, State] = {}
         for path, source, goal in steps:
             if path not in planned:
-                planned[path] = originals[path] = self.state(self.root / path)
+                planned[path] = originals[path] = self._there(path)
             planned[path] = self._reverse(path, planned[path], goal, source)
-        self.checkpoint(f"before-{kind}")
+        self._check_room(planned)
+        try:
+            self.checkpoint(f"before-{kind}")
+        except subprocess.SubprocessError as e:
+            raise UndoConflict("git couldn't save a checkpoint first. Nothing was changed.") from e
         for path in planned:
-            if self.state(self.root / path) != originals[path]:
+            if self._there(path) != originals[path]:
                 raise UndoConflict(f"{path} changed in the meantime. Try again.")
-        for path, state in planned.items():
-            target = self.root / path
-            if state.blob == ABSENT:
-                target.unlink(missing_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                write_atomic(target, (self.blobs / state.blob).read_bytes(), state.mode)
+        done = []
+        try:
+            for path in sorted(planned, key=lambda p: planned[p].blob != ABSENT):  # what goes makes room for the rest
+                if planned[path] != originals[path]:
+                    done.append(path)
+                    self._place(path, planned[path])
+        except OSError as e:
+            for one in reversed(done):
+                if self._there(one) != originals[one]:
+                    self._place(one, originals[one])
+            raise UndoConflict(f"{path} couldn't be written ({e.strerror}). Nothing was changed.") from e
         for turn in turns:
             self._append({"turn": turn, kind: turn})
         return sorted(planned)
 
+    def _above(self, path: str) -> list[Path]:
+        """The folders in the project that a path goes through."""
+        return [self.root / p for p in [*Path(path).parents][-2::-1]]
+
+    def _there(self, path: str) -> State:
+        """What is at a path now. Below a link there is nothing of the project's own."""
+        try:
+            return State() if any(p.is_symlink() for p in self._above(path)) else self.state(self.root / path)
+        except OSError as e:
+            raise UndoConflict(f"{path} can't be read ({e.strerror}). Nothing was changed.") from e
+
+    def _check_room(self, planned: dict[str, State]) -> None:
+        """Files can't go below a link, which may lead out of the project, or where a folder now holds something else."""
+        goes = {self.root / path for path, state in planned.items() if state.blob == ABSENT}
+        for path, state in planned.items():
+            target = self.root / path
+            if state.blob == ABSENT:
+                continue
+            for p in self._above(path):
+                if (p.is_symlink() or p.is_file()) and p not in goes:
+                    raise UndoConflict(f"{path} can't be put back: {p.relative_to(self.root)} is a {'link' if p.is_symlink() else 'file'} now. Nothing was changed.")
+            if target.is_dir() and not target.is_symlink() and any(p not in goes for p in target.rglob("*") if p.is_symlink() or not p.is_dir()):
+                raise UndoConflict(f"{path} can't be put back: a folder with other files is in its place. Nothing was changed.")
+
+    def _place(self, path: str, state: State) -> None:
+        """Make a path what a state says. Of a folder in its place only empty ones are left."""
+        target = self.root / path
+        if target.is_dir() and not target.is_symlink():
+            for folder, *_ in os.walk(target, topdown=False):
+                os.rmdir(folder)
+        if state.blob == ABSENT or state.mode == LINK:
+            target.unlink(missing_ok=True)
+        if state.blob == ABSENT:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = (self.blobs / state.blob).read_bytes()
+        os.symlink(os.fsdecode(data), target) if state.mode == LINK else write_atomic(target, data, state.mode)
+
     def _reverse(self, path: str, current: State, before: State, after: State) -> State:
-        if current.blob == after.blob:
-            return before
-        if current.blob == before.blob:
+        if current.same(after):
+            if ABSENT in (current.blob, before.blob) or LINK in (current.mode, before.mode):
+                return before
+            mode = current.mode  # who may read a file isn't part of a change, only whether it can be run
+            if bool(before.mode & 0o111) != bool(after.mode & 0o111):
+                mode = mode | (mode & 0o444) >> 2 if before.mode & 0o111 else mode & ~0o111
+            return State(before.blob, mode)
+        if current.same(before):
             return current
         conflict = UndoConflict(f"{path} was edited after the agent changed it, and the edits overlap. "
                                 "Nothing was changed.")
-        if ABSENT in (current.blob, before.blob, after.blob):
+        if ABSENT in (current.blob, before.blob, after.blob) or LINK in (current.mode, before.mode, after.mode):
             raise conflict
         merged = subprocess.run(
             [*GIT, "merge-file", "-p", *(str(self.blobs / s.blob) for s in (current, after, before))],

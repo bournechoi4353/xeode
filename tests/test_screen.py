@@ -172,7 +172,151 @@ def test_typing_something_else_declines_and_tells_the_model(root):
     assert "use two instead" in json.dumps(api.bodies[1]["input"])
 
 
-def test_a_question_does_not_cut_into_a_message(root, monkeypatch):
+def test_a_command_is_no_answer_to_a_question(root):
+    def steps(ui, press):
+        press("change it\r")
+        until(lambda: ui.question, "the question")
+        for text in ("/cost", "!ls"):
+            time.sleep(2 * screen.SETTLED + 0.1)
+            press(text + "\r")
+            until(lambda: "question first" in ui.notice, "the notice")
+            assert ui.question and ui.box.text == text
+            press("\x15")  # Ctrl-U clears the line
+            until(lambda: not ui.box.text, "clearing")
+            ui.notice = ""
+        press("/tmp is not the place\r")
+        idle(ui)
+    _, _, api = use(root, steps, completed(EDIT), completed(message("OK")))
+    assert "said: /tmp is not the place" in json.dumps(api.bodies[1]["input"])
+
+
+SHIFT_TAB = "\x1b[Z"
+
+
+def test_shift_tab_goes_through_the_modes(root):
+    def steps(ui, press):
+        for mode, says in (("auto", "asks only about the network"), ("plan", "changes no files"), ("ask", "asks before")):
+            press(SHIFT_TAB)
+            until(lambda: ui.mode == mode, mode)
+            idle(ui)
+            assert says in ui.notice and ui.app.mode == mode
+            edge = "".join(p[1] for p in ui._edge("╭", "╮")[0])
+            assert (mode.capitalize() in edge) == (mode != "ask")
+        press("/mode\r")
+        until(lambda: ui.picking and len(ui.items) == 3, "the choices")
+        press("\x1b[B\r")
+        until(lambda: ui.mode == "auto", "choosing")
+    use(root, steps)
+
+
+def test_vim_keys_work_as_soon_as_they_are_on(root):
+    def steps(ui, press):
+        for on in (True, False):
+            press("/vim\r" if on else "i/vim\r")
+            until(lambda: ui.app.config.vim == on and (ui.view.editing_mode.value == "VI") == on, "switching")
+            idle(ui)
+            press("hello")
+            press("\x1b")
+            time.sleep(0.5)
+            press("d")
+            time.sleep(0.5)
+            press("d")
+            until(lambda: ui.box.text == ("" if on else "hellodd"), "typing")
+        ui.box.reset()
+    use(root, steps)
+
+
+def test_asking_can_be_switched_off_at_a_question(root):
+    def steps(ui, press):
+        press("change it\r")
+        until(lambda: ui.question, "the question")
+        assert ("s", "Stop asking") in ui.question.choices
+        if how == "s":
+            time.sleep(screen.SETTLED + 0.1)
+        press(how)
+        until(lambda: not ui.question, "accepting")
+        idle(ui)
+        assert ui.auto
+        press("again\r")
+        idle(ui)
+        until(lambda: "x2 = 'two'" in (root / "a.py").read_text(), "the second edit")
+        idle(ui)
+    second = patch("*** Update File: a.py\n@@\n-x2 = 2\n+x2 = 'two'", 2)
+    for how in ("s", SHIFT_TAB):
+        (root / "a.py").write_text("".join(f"x{i} = {i}\n" for i in range(50)))
+        use(root, steps, completed(EDIT), completed(message("Done")), completed(second), completed(message("Done")))
+        assert "x1 = 'one'" in (root / "a.py").read_text()
+
+
+def test_the_network_still_asks_in_auto_mode_until_allowed(root):
+    def steps(ui, press):
+        press("go\r")
+        until(lambda: ui.question, "the first question")
+        assert ui.question.choices == [("y", "Yes"), ("a", "Always allow network"), ("n", "No")]
+        press(SHIFT_TAB)  # asking first again, which doesn't answer it
+        until(lambda: not ui.auto, "switching")
+        assert ui.question
+        press(SHIFT_TAB)
+        until(lambda: ui.auto, "switching back")
+        assert ui.question
+        time.sleep(screen.SETTLED + 0.1)
+        press("a")
+        idle(ui)
+        until(lambda: any(b.text == "Done" for b in ui.blocks), "the end")  # the second command didn't ask
+        idle(ui)
+        press(SHIFT_TAB)  # plan
+        until(lambda: ui.mode == "plan", "planning")
+        idle(ui)
+        press(SHIFT_TAB)
+        until(lambda: ui.mode == "ask", "asking")
+        idle(ui)
+        press("once more\r")
+        until(lambda: ui.question, "being asked again")
+        assert ("a", "Always allow this command") in ui.question.choices
+        time.sleep(screen.SETTLED + 0.1)
+        press("n")
+        idle(ui)
+    run = lambda n: completed(call("run", n, command=f"echo {n}", network=True))
+    use(root, steps, run(1), run(2), completed(message("Done")), run(3), completed(message("OK")), auto=True)
+
+
+def test_the_mode_cannot_change_under_a_plan(root):
+    gate, go = threading.Event(), threading.Event()
+
+    def slow(_):
+        gate.set()
+        go.wait(5)
+        return completed(message("A plan"))
+
+    def steps(ui, press):
+        press("/plan think\r")
+        gate.wait(5)
+        press(SHIFT_TAB)
+        until(lambda: "still planning" in ui.notice, "saying so")
+        go.set()
+        idle(ui)
+        assert ui.mode == "plan"
+    use(root, steps, slow)
+
+
+def test_the_top_line_drops_buttons_that_do_not_fit(root):
+    def steps(ui, press):
+        def buttons(width):
+            row = ui._draw_header(width, 2)[0]
+            assert sum(width_of(p[1]) for p in row) <= width
+            return "".join(p[1] for p in row)
+        assert all(word in buttons(100) for word in ("Ask first ▾", "gpt-6.2-test ▾", "medium ▾"))
+        assert "Ask first" not in buttons(42) and "medium ▾" in buttons(42)
+        assert "medium" not in buttons(20)
+        for width in range(12, 70):
+            ui._column = lambda _=None, room=width: (0, room)
+            ui.auto = True
+            assert sum(width_of(p[1]) for p in ui._edge("╭", "╮")[0]) == width
+    use(root, steps)
+
+
+@pytest.mark.parametrize("answer", ["n", "no\r", "n\r"])
+def test_a_question_does_not_cut_into_a_message(root, monkeypatch, answer):
     monkeypatch.setattr(screen, "PAUSE", 0.6)
 
     def steps(ui, press):
@@ -185,9 +329,11 @@ def test_a_question_does_not_cut_into_a_message(root, monkeypatch):
         until(lambda: ui.question, "the question")
         assert ui.box.text == ""
         time.sleep(screen.SETTLED + 0.1)
-        press("n")
+        press(answer)
         idle(ui)
         until(lambda: ui.box.text == "half a mess", "getting the draft back")
+        time.sleep(0.2)
+        assert ui.box.text == "half a mess" and not ui.jobs  # and it wasn't sent
     gate, go = threading.Event(), threading.Event()
 
     def slow(_):
@@ -198,7 +344,8 @@ def test_a_question_does_not_cut_into_a_message(root, monkeypatch):
     def start(ui, press):
         press("change it\r")
         steps(ui, press)
-    use(root, start, slow, completed(message("OK")))
+    _, _, api = use(root, start, slow, completed(message("OK")))
+    assert len(api.bodies) == 2
 
 
 def test_stopping_gives_queued_messages_back(root):
@@ -274,7 +421,7 @@ def test_a_chat_open_elsewhere_is_left_alone(root):
         assert ui.current != ids[0]
         ui._queue("delete", ids[0])
         until(lambda: ui.question, "the question")
-        ui._answer("y")
+        ui._later(lambda: ui._answer("y"))
         idle(ui)
     use(root, steps)
     lock.close()
@@ -308,6 +455,61 @@ def test_the_menu_completes_and_picks(root):
     use(root, steps)
 
 
+def test_keys_after_a_menu_are_not_lost(root):
+    def steps(ui, press):
+        def opened():
+            press("/effort\r")
+            until(lambda: ui.picking and ui.items, "the choices")
+        for keys in ("\x1b", "\r"):
+            opened()
+            press(keys)
+            until(lambda: not ui.picking, "closing")  # the display closes it, not the thread that asked
+            press("hello")
+            until(lambda: ui.box.text == "hello", "typing")
+            time.sleep(0.3)
+            assert ui.box.text == "hello"
+            press("\x15")
+            idle(ui)
+        opened()
+        press("\x1b")
+        time.sleep(0.1)
+        press("/")  # not Alt-/
+        until(lambda: ui.box.text == "/" and not ui.picking, "closing and typing")
+        press("\x15a\x1b\rb")
+        until(lambda: ui.box.text == "a\nb", "Alt-Enter")
+        press("\x15\x7f\x15")
+        until(lambda: not ui.box.text, "clearing")
+        idle(ui)
+        opened()
+        press("/eff")  # a new command ends the choice
+        until(lambda: ui.box.text == "/eff" and ui.items and ui.items[0].value == "/effort", "the other menu")
+        idle(ui)
+        time.sleep(0.2)
+        assert ui.items and not ui.picking
+        press("ort low\r")
+        until(lambda: ui.stats["effort"] == "low", "changing it")
+    use(root, steps)
+
+
+@pytest.mark.parametrize("typed, says, left", [("yes\r", "one", ""), ("no\r", "1", ""), ("yellow", "one", "ellow"), ("nope", "1", "ope")])
+def test_an_answer_typed_in_full_is_not_a_message_too(root, typed, says, left):
+    def steps(ui, press):
+        press("change it\r")
+        until(lambda: ui.question, "the question")
+        time.sleep(screen.SETTLED + 0.1)
+        for key in typed:
+            press(key)
+            time.sleep(0.03)
+        idle(ui)
+        time.sleep(0.3)
+        idle(ui)
+        assert ui.box.text == left
+        press("\x15")
+    ui, _, api = use(root, steps, completed(EDIT), completed(message("OK")))
+    assert [b.text for b in ui.blocks if b.kind == "user"] == ["change it"] and len(api.bodies) == 2
+    assert ("x1 = 'one'" in (root / "a.py").read_text()) == (says == "one")
+
+
 def test_your_own_commands_run_inside_the_view(root):
     def steps(ui, press):
         press("!echo out; echo err >&2; exit 3\r")
@@ -315,6 +517,27 @@ def test_your_own_commands_run_inside_the_view(root):
         idle(ui)
     ui, _, api = use(root, steps)
     assert shown(ui)[1:] == [("output", "out\nerr\n"), ("steps", ["exit 3"])] and not api.bodies
+
+
+def test_long_output_shows_its_end(root):
+    def steps(ui, press):
+        press("!seq 1 20000\r")
+        until(lambda: ui.blocks and ui.blocks[-1].text.endswith("\n20000\n"), "running")
+        idle(ui)
+    ui, _, _ = use(root, steps)
+    lines = text(ui.blocks[-1].lines(60))
+    assert "more lines" in lines[0] and lines[-1] == "  │ 20000" and len(lines) < 30
+    kept = ui.blocks[-1].text.split("\n")
+    assert len(ui.blocks[-1].text) <= screen.OUTPUT_LIMIT + 2 and kept[0] == "…" and int(kept[2]) == int(kept[1]) + 1
+
+
+def test_progress_bars_do_not_pile_up(root):
+    def steps(ui, press):
+        press("!for i in 10 50 100; do printf \"\\r$i%%\"; sleep 0.05; done; printf ' done\\r\\n'; sleep 0.05; printf 'a\\r'; sleep 0.05; printf '\\nb\\r'; sleep 0.05; printf 'c'\r")
+        until(lambda: any(b.kind == "output" and b.text.endswith("c") for b in ui.blocks), "running")
+        idle(ui)
+    ui, _, _ = use(root, steps)
+    assert ui.blocks[-1].text == "100% done\na\nc"
 
 
 def test_dragging_selects_and_copies(root, monkeypatch):

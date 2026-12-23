@@ -37,8 +37,8 @@ class Complete(Completer):
         self.app, self.files = app, None
 
     def options(self, command: str) -> list[str]:
-        from .cli import EFFORTS
-        return {"effort": list(EFFORTS), "theme": themes.names(), "alerts": ["off", "bell", "desktop"],
+        from .cli import EFFORTS, MODES
+        return {"effort": list(EFFORTS), "mode": list(MODES), "theme": themes.names(), "alerts": ["off", "bell", "desktop"], "github": ["login"],
                 "map": ["on", "off"], "check": ["off"], "budget": ["off"]}.get(command, [])
 
     def get_completions(self, document, event):
@@ -74,7 +74,7 @@ def build(app) -> PromptSession:
 
     @keys.add("s-tab", filter=~has_completions)
     def _(event):
-        app.toggle_plan()
+        app.next_mode()
         event.app.invalidate()
 
     return PromptSession(

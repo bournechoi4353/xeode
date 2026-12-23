@@ -1,8 +1,10 @@
 import re
+import time
 
 import pytest
 
 from xeode.cli import COMMANDS, App
+from xeode.config import Config
 from xeode.markdown import Markdown
 from xeode.ui import Terminal, short
 
@@ -70,6 +72,59 @@ def test_piped_output_is_plain(capsys):
         ui.activity("read a.py")
     out, err = capsys.readouterr()
     assert out == "**a**\n" and err == "  read a.py\n"
+
+
+def test_a_plain_question_can_be_the_last(monkeypatch, capsys):
+    ui, asked = Terminal(interactive=True), []
+    answers = iter(["s", "n", "s"])
+    monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or next(answers))
+    assert ui.confirm("Run WITH NETWORK ACCESS: x", key="run:x", auto=False) == (False, "") and not ui.auto  # auto mode asks this too
+    assert "stop asking" not in asked[0] and len(asked) == 2
+    assert ui.confirm("Edit a.py?", key="edits", auto=True) == (True, "") and ui.auto and "[s]top asking" in asked[2]
+    assert ui.confirm("Edit b.py?", key="edits", auto=True) == (True, "") and len(asked) == 3
+
+
+def test_a_command_is_no_answer_to_a_plain_question(monkeypatch, capsys):
+    ui, answers = Terminal(interactive=True), iter(["/cost", "!ls", "/new now", "/etc/hosts is the wrong file"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert ui.confirm("Edit a.py?", key="edits", auto=True) == (False, " and said: /etc/hosts is the wrong file")
+    assert capsys.readouterr().out.count("Answer the question first.") == 3
+
+
+def test_nothing_is_drawn_over_a_plain_question(monkeypatch, capsys):
+    ui = Terminal(interactive=True)
+    ui.animated = True
+
+    def answer(prompt):
+        capsys.readouterr()
+        time.sleep(0.35)
+        assert capsys.readouterr().err == ""
+        return "y"
+    monkeypatch.setattr("builtins.input", answer)
+    with ui.busy("Running"):
+        time.sleep(0.25)
+        assert "Running" in capsys.readouterr().err
+        assert ui.confirm("Lend it?", key=None, auto=False) == (True, "")
+        time.sleep(0.25)
+        assert "Running" in capsys.readouterr().err
+
+
+def test_mode_command(tmp_path, xeode_home):
+    app = App(None, Config(model="m"), Terminal(interactive=False), tmp_path)
+    app.open()
+    app.do_mode("auto")
+    assert (app.mode, app.ui.auto, app.agent.tools.planning) == ("auto", True, False) and not Config.path().exists()
+    app.do_mode("plan")
+    assert (app.mode, app.ui.auto, app.agent.tools.planning) == ("plan", False, True)
+    app.do_mode("auto always")
+    assert app.mode == "auto" and Config.load().mode == "auto"
+    app.do_mode("ask always")
+    assert app.mode == "ask" and Config.load().mode == "ask"
+    for wrong in ("yolo", "auto never", "plan always"):
+        with pytest.raises(ValueError):
+            app.do_mode(wrong)
+    assert [app.next_mode() or app.mode for _ in range(3)] == ["auto", "plan", "ask"]
+    app.close()
 
 
 def test_every_command_is_listed():

@@ -39,7 +39,7 @@ class Turn:
             passed = False
             if done := re.match(r"applied: (.+)", output):
                 self.changed.append(done[1])
-                if ran := re.search(r"^\$ (.+)\n(exit \S+)?", output, re.M):
+                if ran := re.search(r"^\$ (.+)\n(exit -?\d+(?:, but tests failed)?)?", output, re.M):
                     passed = ran[2] == "exit 0"
                     self.ran.append(_command(ran[1], ran[2]))
             if passed and (closing := split_ending(text_of(call))[2]):

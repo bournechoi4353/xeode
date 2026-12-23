@@ -4,20 +4,41 @@ from __future__ import annotations
 import hashlib
 import platform
 import re
+import shutil
 import time
 
 from . import codemap, mentions, record, usage
 from .api import ApiError, Client
 from .config import Config
-from .context import AUTO, CALLS, Entry, has_image, item_tokens, message, result, text_of, typed
+from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result, text_of, typed
 from .journal import Journal, git_root
-from .output import clip_line, estimate, preview
-from .prompts import CHECK_OFF, CHECK_ON, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SUMMARY_REQUEST, TOOLS
+from .output import clip_line, estimate, preview, shows_failures
+from .pieces import Pieces
+from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, NEXT_PART, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SUMMARY_REQUEST, TOO_MUCH,
+                      TOOLS)
 from .session import Failures, Session, project_dir
 from .tools import Toolbox, ToolError
 
 CACHE_SECONDS = 30 * 60
 KEEP_USER_TOKENS = 2_000  # user messages carried word for word through a summary
+DESIGN_CONTEXT, DESIGN_STEPS = 200_000, 500  # for work on a 3D design, in place of compact_at and max_steps
+
+# How a model closes when it stopped early. Small models do that with big requests, and say so: of the 2,000 closings saved while this
+# was written, these matched 223 of the 479 from gpt-6.1-terra, and none about code from the bigger models.
+PARTLY = re.compile(r"\b(?:incomplete|unfinished|partial(?:ly)?|unimplemented|(?:only|just) (?:implements? )?(?:a |some |the )?(?:\w+ )?"
+                    r"(?:subset|part|portion|basics)|starting point|remaining (?:\w+ )?(?:features?|functionality|requirements?|parts?|work)|"
+                    r"(?:not|\w+n['’]t)(?: \w+){0,2} (?:implement|support|cover|meet|finish|complete)(?:ed|s)?)\b", re.I)
+# These may also tell what a program does, as in "None if the header is missing".
+MISSING = re.compile(r"\A(?!.*\b(?:if|when|unless|whether)\b).*\b(?:(?:are|still|remains?) missing|(?:still|remains?) (?:unsupported|outstanding)|"
+                     r"missing (?:features?|parts?|functionality|methods?)|lacks?|not yet (?:an?|the|fully|\w+-(?:comp|conf)\w+)|"
+                     r"not (?:yet )?(?:fully|completely) (?:[\w.-]+ ){0,3}?(?:compatible|conformant|compliant|complete|implemented|supported))\b", re.I | re.S)
+GAVE_UP = re.compile(r"\b(?:could ?n['’]t|could not|can['’]t|cannot|was(?:n['’]t| not) able to|unable to|did(?:n['’]t| not)|have(?:n['’]t| not))"
+                     r"(?:(?: \w+){0,2} (?:implement|complete|finish|deliver)(?:e?d)?|(?: \w+){0,2} buil[dt]| honestly claim|"
+                     r"[^.!?\n]{0,200} in (?:this|one|a single) (?:response|reply|turn))\b", re.I)
+# Reasons that asking again doesn't change, such as a push without a login. The sandbox isn't one: what it refuses in /tmp works elsewhere.
+OUTSIDE = re.compile(r"\b(?:network|offline|internet|declined?|push(?:ed|ing)?|log(?:ged)? ?in|sign(?:ed)? ?in|authenticat\w+|credentials?|"
+                     r"passwords?|account|install(?:ed)?|without (?:your|knowing)|need (?:you|your)|find|locate|(?:\w+n['’]t|not) (?:exist|found)|no such)\b", re.I)
+LEFT_OUT_MOST, LEFT_OUT_IDLE = 8, 3  # how often to ask for the rest, and after how many answers in a row that brought nothing to stop
 
 
 class Stopped(Exception):
@@ -40,6 +61,7 @@ class Agent:
         self._compact_after = config.compact_at
         self._warned = False
         self._checked = 0  # changes this turn that the automatic check has seen
+        self.doing, self.pieces = "Working", Pieces(self)
         if not self.context.prefix:
             session.reset(self._prefix(), [])
         if "model" not in session.settings:  # new, or it was cut short while being created
@@ -72,8 +94,11 @@ class Agent:
         others = [clip_line(" ".join(str(p.relative_to(root)).split()), 100) for p in files if p.name == "AGENTS.md" and p.parent != root]
         agents = self._agents_text()
         where = [*(["below"] if agents else []), *others[:20]]
-        parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}\n"
+        python = "" if shutil.which("python") or not shutil.which("python3") else ", python3 but no python"  # as on every new Mac
+        parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}{python}\n"
                  f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
+        if shutil.which("xeode3d"):
+            parts[0] += "\n" + DESIGN_RULES
         if agents:
             parts.append("AGENTS.md:\n" + self._limited("AGENTS.md", agents, self.config.agents_tokens))
         try:
@@ -92,11 +117,13 @@ class Agent:
             parts.append("Approaches that already failed here:\n" + "\n".join(reversed(notes)))
         if self.config.map_tokens and (code := self.code_map(self.config.map_tokens)):
             parts.append("Code map, partial (file: names it defines):\n" + code)
-        project = message("developer", "\n\n".join(parts))
+        return [message("developer", RULES), self.kept(message("developer", "\n\n".join(parts)))]
+
+    def kept(self, item: dict) -> dict:
+        """Mark where a later context may differ from this one: up to there, it can start from the cache."""
         if model_version(self.session.settings.get("model") or self.config.model) >= (5, 6):
-            # Lets a new session in the same project start from the cache.
-            project["content"][0]["prompt_cache_breakpoint"] = {"mode": "explicit"}
-        return [message("developer", RULES), project]
+            item["content"][0]["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        return item
 
     def code_map(self, tokens: int) -> str:
         return codemap.build(self.session.root, self.tools.files(self.session.root), tokens)
@@ -135,6 +162,18 @@ class Agent:
     def model(self) -> str:
         return self.session.settings["model"]
 
+    @property
+    def compact_at(self) -> int:
+        """Tokens in context before it is summarized."""
+        return max(self.config.compact_at, DESIGN_CONTEXT if self.tools.designing else 0)
+
+    def _verbosity(self) -> str:
+        """Low also shortens code, so a 3D design gets more. Measured on the plan route: a change here loses the
+        cached prefix, so it lasts until the history is replaced."""
+        if self.tools.designing and not self.session.settings.get("wordy"):
+            self.session.set(wordy=True)
+        return "medium" if self.config.verbosity == "low" and self.session.settings.get("wordy") else self.config.verbosity
+
     def body(self) -> dict:
         settings = self.session.settings
         return {
@@ -143,11 +182,17 @@ class Agent:
             "tools": TOOLS,
             "parallel_tool_calls": True,
             "reasoning": {"effort": settings["effort"]},
-            "text": {"verbosity": self.config.verbosity},
+            "text": {"verbosity": self._verbosity()},
         }
 
+    def first_request(self, text: str) -> dict:
+        """What a new chat would send for a message."""
+        self._tell()
+        self.session.add([message("user", text), *mentions.attach(text, self.tools)], turn=1)
+        return self.body()
+
     def _send(self, body: dict, kind: str, on_text=lambda _: None):
-        with self.ui.busy("Summarizing" if kind == "compact" else "Working"):
+        with self.ui.busy("Summarizing" if kind == "compact" else self.doing):
             reply = self.client.complete(body, on_text, self.ui.warn, session=self.session.id)
         usage.log(reply.usage, session=self.session.id, project=str(self.session.root),
                   model=body["model"], kind=kind, turn=self.journal.turn)
@@ -199,43 +244,59 @@ class Agent:
         new = [message("user", text), *mentions.attach(text, self.tools)]
         self._confirm_cost(new)
         self.journal.begin_turn()
-        self._checked = 0
+        self._checked, self.doing, self.tools.refused = 0, "Working", False
+        self.pieces.begin()
         if self.cold:
             self._shorten()
         self._tell()
-        self.session.add(new[:1], turn=self.journal.turn)
-        if new[1:]:
-            self.session.add(new[1:])
-        fixes = 0
-        for _ in range(self.config.max_steps):
+        self.session.add(new, turn=self.journal.turn)
+        question = text.rstrip().endswith("?")  # "I can't" may be the answer to it
+        fixes = steps = asked = idle = there = 0
+        while steps < max(self.config.max_steps, DESIGN_STEPS if self.tools.designing else 0):
+            steps += 1
             self._check_budget()
-            if self.context.tokens(TOOLS) > self._compact_after:
+            if self.context.tokens(TOOLS) > max(self._compact_after, self.compact_at):
                 self.compact(working=True)
             reply = self._request()
             calls = [item for item in reply.items if item.get("type") in CALLS]
             text = self._run_calls(calls) if calls else reply.text
             if calls and not text:
+                if self.pieces.handed(self.context.entries[-len(calls):]):
+                    steps = 0
                 continue
             problem = self._auto_check()
             if not problem:
                 if calls:
                     self.ui.stream(text)
                     self.ui.end_stream()
+                before, there = there, self.journal.changes(self.journal.turn)
+                idle = 0 if there > before else idle + 1
+                if asked < LEFT_OUT_MOST and idle <= LEFT_OUT_IDLE and (there or not question) and self._left_out(text):
+                    asked += 1
+                    self.ui.activity("that isn't all that was asked for, so xeode asks for the rest")
+                    if idle and not calls:
+                        self._ask_again(reply)
+                    else:
+                        self.session.add([message("user", f"{AUTO} {LEFT_OUT}")])
+                    continue
+                if self.pieces.more(text):
+                    steps = 0
+                    continue
                 return text
             if fixes == self.config.check_retries:
                 self.ui.warn("The check still fails. Say continue to keep trying.")
                 return text
             fixes += 1
             self.session.add([message("user", problem)])
-        raise Stopped(f"Paused after {self.config.max_steps} steps. Say continue to keep going.")
+        raise Stopped(f"Paused after {steps} steps. Say continue to keep going.")
 
     def _request(self):
         try:
             reply = self._send(self.body(), "turn", self.ui.stream)
         except ApiError as e:
-            pictures = [x for x in self.context.entries[self.context.cached:] if has_image(x.item)]
-            if e.status == 400 and pictures:  # otherwise every later request would fail too
-                for entry in pictures:
+            shown = [x for x in self.context.entries[self.context.cached:] if pictures(x.item)]
+            if e.status == 400 and shown:  # otherwise every later request would fail too
+                for entry in shown:
                     self.session.drop(entry.id)
                 self.ui.warn("OpenAI refused the request, so the image was removed. This model may not accept images.")
             raise
@@ -245,6 +306,23 @@ class Agent:
         self.session.add(reply.items, reasoning=u.reasoning, measured=u.input + u.output)
         return reply
 
+    def _left_out(self, text: str) -> bool:
+        """Whether the model says itself that part of the request is missing. An answer to a question may well say that something isn't
+        supported, so without changed files it has to say that it gave up."""
+        if self.tools.planning or self.tools.designing or self.tools.refused:
+            return False
+        if GAVE_UP.search(text) and not OUTSIDE.search(text) and "?" not in text:  # what the model asks is for the user to answer
+            return True
+        return bool(self.journal.changes(self.journal.turn)) and any(
+            (PARTLY.search(said) or MISSING.search(said)) and not OUTSIDE.search(said)
+            for said in re.split(r"(?<=[.!?])\s+|\n+", text.replace("*", "")))  # some of it may be in bold
+
+    def _ask_again(self, reply) -> None:
+        """Take an answer that only says no out of the conversation, or the next one will say the same. The log keeps it."""
+        self.session.rewind(self.context.entries[-len(reply.items)].id)
+        if note := {TOO_MUCH: NEXT_PART, NEXT_PART: ""}.get(text_of(self.context.entries[-1].item), TOO_MUCH):
+            self.session.add([message("developer", note)])
+
     def _auto_check(self) -> str:
         """Run the user's check if files changed. Returns what to tell the model, or nothing if it passed."""
         command, changes = self.check_command, self.journal.changes(self.journal.turn)
@@ -252,12 +330,12 @@ class Agent:
             return ""
         self.ui.activity(f"check: {command}")
         try:
-            status, output = self.tools.execute(command, self.config.command_timeout)
+            status, output = self.tools.execute(command, self.config.command_timeout, whole=True)
         except ToolError as e:
             self.ui.warn(f"Couldn't run the check: {e}")
             return ""
         self._checked = self.journal.changes(self.journal.turn)
-        if status == "exit 0":
+        if status in ("exit 0", "exit 141") and not shows_failures(output):  # 141: `| head` had seen enough
             return ""
         return f"{AUTO} The automatic check `{command}` failed. Fix the cause.\n{self.tools.trim(status, output)}"
 
@@ -309,7 +387,7 @@ class Agent:
                 self.session.add([result(c, "stopped by the user") for c in calls[i:]])
                 raise
             closing = self.tools.closing if len(calls) == 1 else ""
-            self.session.add([result(call, output)], **({"closing": closing} if closing else {}))
+            self.session.add([result(call, output, self.tools.shown)], **({"closing": closing} if closing else {}))
         return closing
 
     # -- compaction -------------------------------------------------------
@@ -325,14 +403,15 @@ class Agent:
         text, saved = self._shorter()
         if saved < self.config.cold_saves:
             return
-        self._restart(self._notes(text, record.HANDLED))
+        self.tools.forget()
+        self.restart([message("user", self._notes(text, record.HANDLED))])
         self.ui.warn(f"The cache has expired, so old output and code were left out: about {saved:,} tokens less to send. The full log is kept.")
 
-    def _restart(self, notes: str) -> None:
-        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False)
-        self.session.reset(self._prefix(), [message("user", notes)])
+    def restart(self, items: list[dict]) -> None:
+        """Begin a new context with these. The tools must have forgotten what they showed before them."""
+        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False, wordy=False)
+        self.session.reset(self._prefix(), items)
         self._tell()
-        self.tools.forget()
 
     def _notes(self, text: str, last: str) -> str:
         pinned = [text_of(e.item) for e in self.context.entries if e.pinned]
@@ -358,7 +437,8 @@ class Agent:
             self._compact_after = int(before * 1.25)
             self.ui.warn(f"Couldn't summarize, so the full context was kept: {reason}")
             return False
-        self._restart(self._carry_over(summary, working))
+        self.tools.forget()
+        self.restart([message("user", self._carry_over(summary, working))])
         after = self.context.tokens(TOOLS)
         self._compact_after = max(self.config.compact_at, int(after * 1.5))
         self.ui.warn(f"Context summarized: about {before:,} to {after:,} tokens. The full log is kept.")

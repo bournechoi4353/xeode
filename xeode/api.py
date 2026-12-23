@@ -86,13 +86,12 @@ class Client:
 
         Requests with the same `session` share a cache.
         """
-        body = body | {"store": False, "stream": True}
         refused = set(load_state().get("refused", []))
         rejected_token, attempt = None, 0
         while True:
             token = self.auth.access_token(rejected=rejected_token)
             try:
-                return self._once(self._without(body, refused), token, on_text, session)
+                return self._once(self.payload(body, refused), token, on_text, session)
             except ApiError as e:
                 if e.status == 401 and rejected_token is None:
                     rejected_token = token
@@ -100,8 +99,7 @@ class Client:
                 option = self._refused_option(e)
                 if option and option not in refused:
                     refused.add(option)
-                    save_state(refused=sorted(refused))
-                    on_retry(f"{option} isn't supported here; continuing without it")
+                    save_state(refused=sorted(refused))  # left out from now on; all of them are optional
                     continue
                 # A dropped stream may already have used tokens, so retry it only once.
                 limit = 1 if isinstance(e, Interrupted) else 3
@@ -120,7 +118,9 @@ class Client:
         return next((o for o in ("prompt_cache", "verbosity") if o in where), None)
 
     @staticmethod
-    def _without(body: dict, refused: set[str]) -> dict:
+    def payload(body: dict, refused: set[str]) -> dict:
+        """Exactly what is sent, which leaves out options that OpenAI refused before."""
+        body = body | {"store": False, "stream": True}
         if "verbosity" in refused:
             body = {k: v for k, v in body.items() if k != "text"}
         if "prompt_cache" in refused:

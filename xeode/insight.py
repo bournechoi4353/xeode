@@ -20,6 +20,16 @@ def saved_line(agent: Agent) -> str:
     return f"kept out of context this session, estimated: {parts}"
 
 
+def receipt(agent: Agent, before: usage.Usage, kept: int) -> str:
+    """One line on what was used since then. `new` is what the cache didn't have. What was kept out is an estimate of what xeode cut
+    from long output or didn't send a second time, not a comparison with another tool."""
+    now, kept = agent.spent, saved(agent) - kept
+    fresh, requests = now.fresh - before.fresh, now.requests - before.requests
+    share = kept * 100 // (kept + fresh) if kept > 0 and fresh > 0 else 0
+    more = f" (about {kept:,} more kept out, {share}%)" if share else ""
+    return f"Tokens used: {fresh:,} new, {now.cached - before.cached:,} cached{more}, {requests} request{'s' * (requests != 1)}"
+
+
 def why(agent: Agent) -> str:
     """What the last turn used, what added the most, and what would cut it."""
     turn = agent.session.turn
@@ -53,7 +63,7 @@ def why(agent: Agent) -> str:
     results = [e for e in added if e.section in ("tool results", "attached") and e.tokens > 3_000]
     if results:
         tips.append(f"If #{results[0].id} is no longer needed and the session will be long, /context drop {results[0].id}.")
-    if agent.context.entries and u.requests and u.cached / u.requests > agent.config.compact_at * 0.5:
+    if agent.context.entries and u.requests and u.cached / u.requests > agent.compact_at * 0.5:
         tips.append("The history is large. /new for an unrelated task, or /compact to keep going with less.")
     if len(agent.context.prefix) > 1 and estimate(text_of(agent.context.prefix[1])) > 2_000:
         tips.append("Project notes (AGENTS.md, PLAN.md, code map) are over 2k tokens and go with every request.")

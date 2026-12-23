@@ -1,6 +1,8 @@
+import re
+
 import pytest
 
-from xeode.output import clean, estimate, preview, safe
+from xeode.output import clean, estimate, preview, safe, shows_files, shows_failures
 from xeode.patch import PatchError, apply_hunks, parse
 
 
@@ -17,13 +19,46 @@ def test_preview_keeps_both_ends():
     text = "\n".join(f"line {i}" for i in range(5000))
     short, cut = preview(text, 500)
     assert cut and short.startswith("line 0") and short.endswith("line 4999") and estimate(short) < 600
+    left, right = map(int, re.search(r"\[\.\.\. lines (\d+)-(\d+) left out \.\.\.\]", short).groups())
+    assert f"line {left - 2}\n[..." in short and f"...]\nline {right}\n" in short  # numbered from 1, as read counts them
     assert preview("short", 500) == ("short", False)
     assert preview("x" * 9000, 500)[1]
+
+
+@pytest.mark.parametrize("command", [
+    "cat a.py; cat b.py", "sed -n '1,260p' a.py", "git status --short; ls src; cat a.py | head -80", "cat a 2>/dev/null || true", "cat a 2>&1 | tail -5",
+    "for f in a b; do echo \"== $f\"; cat $f; done", "cd src && nl -ba x.py", "git show HEAD:a.py", "git diff; grep -n 'def > x' a.py", "cat a.py\ncat b.py",
+    "cat src/{a,b}.py", "ls tests/{x,y}; head -95 docs/{a,b/{c,d}}.txt", "{ cat a; cat b; } | head -50", "cat ${F}", "cat a.py; .venv/bin/python -V", "node --version && cat a.js"])
+def test_commands_that_show_files(command):
+    assert shows_files(command)
+
+
+@pytest.mark.parametrize("command", [
+    "pytest -q", "cat a.py && python -m pytest", "cat a > b", "cat a >> b", "ls -R", "grep -rn x .", "git log", "git commit -m x; git show", "npm test | tail -5",
+    "find . -name '*.py'", "echo $(cat a; make)", "", "cat <<E > a\nx\nE", "{ make; cat a; }", "cat a; python setup.py --version", "python -V"])
+def test_other_commands_stay_short(command):
+    assert not shows_files(command)
 
 
 def edit(original, body):
     [change] = parse(f"*** Begin Patch\n*** Update File: f\n{body}\n*** End Patch")
     return apply_hunks("f", original, change.hunks)
+
+
+@pytest.mark.parametrize("text", [
+    "======= 3 failed, 236 passed in 0.51s =======", "1 failed in 75.32s (0:01:15)", "2 passed, 1 error in 0.10s", "= 1 failed, 2 passed, 3 warnings, 2 errors in 3s =",
+    "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", "FAILED (errors=2, skipped=1)", "test result: FAILED. 3 passed; 1 failed; 0 ignored",
+    "--- FAIL: TestAdd (0.00s)\nFAIL\nexit status 1", "FAIL\texample.com/add\t0.2s", " FAIL  src/add.test.ts > adds", "Tests:       1 failed, 2 passed, 3 total",
+    "      Tests  2 failed | 5 passed (7)", "  3 passing (5ms)\n  1 failing", "# pass 3\n# fail 1", "not ok 2 - adds"])
+def test_failed_tests_are_seen(text):
+    assert shows_failures(f"collecting\n\x1b[31m{text}\x1b[0m\n")
+
+
+@pytest.mark.parametrize("text", [
+    "", "===== 239 passed in 0.51s =====", "2451 passed, 25 skipped, 31000 deselected, 1 xfailed in 4.00s", "OK", "test result: ok. 3 passed; 0 failed; 0 ignored", "ok  \texample.com/add\t0.2s",
+    "Tests:       3 passed, 3 total", "0 failed, 3 passed in 0.1s", "# fail 0", "not ok 4 - adds # TODO later", "3 failed logins were found in the log", "FAILURE_MODES = 3", "read 10 errors in the list", "All 12 tests passed"])
+def test_other_output_is_no_failed_test(text):
+    assert not shows_failures(text)
 
 
 def test_updates():
@@ -36,6 +71,22 @@ def test_updates():
     assert edit("a\n", "+b") == "a\nb\n"
 
 
+def test_lines_that_stay_keep_every_byte():
+    mixed = "a\r\nb  \nc\r\nd"
+    assert edit(mixed, " a\n b\n-c\n+x\n+y") == "a\r\nb  \nx\r\ny\r\nd"
+    assert edit(mixed, " b\n+x\n c") == "a\r\nb  \nx\nc\r\nd"
+    assert edit(mixed, "@@ c\n+x") == "a\r\nb  \nc\r\nx\r\nd"
+    assert edit(mixed, " d\n+x") == "a\r\nb  \nc\r\nd\nx"
+    assert edit(mixed, "-d") == "a\r\nb  \nc"
+    assert edit("a  \nb\n", " a\n-b\n+x") == "a  \nx\n"
+
+
+def test_another_indentation_is_refused():
+    with pytest.raises(PatchError, match="aren't in the file"):  # the new line would end up outside the function
+        edit("def f():\n        x = 1\n        y = 2\n", "     x = 1\n+    z = 3\n     y = 2")
+    assert edit("class A:\n    def f():\n        x\n", "@@ def f():\n-        x\n+        y") == "class A:\n    def f():\n        y\n"
+
+
 def test_failures_are_explicit():
     with pytest.raises(PatchError, match="2 places"):
         edit("a\na\n", "-a\n+b")
@@ -44,6 +95,30 @@ def test_failures_are_explicit():
     for bad in ("nope", "*** Begin Patch\n*** End Patch", "*** Begin Patch\n*** Add File: x\nraw\n*** End Patch"):
         with pytest.raises(PatchError):
             parse(bad)
+
+
+def test_the_order_of_the_changes_can_tell_the_place():
+    twice = "def f():\n    x\n    y\ndef g():\n    x\n    y\n"
+    assert edit(twice, "-    x\n+    z\n@@\n-def g():\n+def h():") == twice.replace("x", "z", 1).replace("g", "h")
+    assert edit(twice, "@@\n".join(["-    x\n+    a\n", "-    y\n+    b\n"] * 2)) == twice.replace("x", "a").replace("y", "b")
+    for unclear in ("-    x\n+    a\n@@ def g():\n-    y\n+    b",  # the first one can be in g, too
+                    "-    x\n+    z\n@@\n-def f():\n+def h():", "-def f():\n+def h():\n@@\n-    x\n+    z",
+                    "-    x\n+    a\n@@\n-    x\n+    a\n@@\n-    y\n+    b\n@@\n-nowhere\n+b"):
+        with pytest.raises(PatchError, match="2 places|aren't in the file"):
+            edit(twice, unclear)
+
+
+def test_changes_in_another_order():
+    text = "def f():\n    x\n    y\ndef g():\n    x\n"
+    assert edit(text, "-def g():\n+def h():\n@@\n-    y\n+    z") == text.replace("g", "h").replace("y", "z")
+    # A second change in the same function, named again.
+    assert edit(text, "@@ def f():\n-    x\n+    a\n@@ def f():\n-    y\n+    b") == text.replace("x", "a", 1).replace("y", "b")
+    for unclear in ("-def g():\n+def h():\n@@ def f():\n-    x\n+    a", "-    y\n+    b\n@@ def f():\n+    a",
+                    "-    x\n     y\n def g():\n     x\n+    z\n@@\n-def f():\n+def h():\n@@\n-    y\n+    q\n@@ def g():\n-    y\n+    r"):
+        with pytest.raises(PatchError, match="from top to bottom|aren't in the file"):
+            edit(text, unclear)
+    with pytest.raises(PatchError, match="aren't in the file"):  # only there since the first change
+        edit(text, "-def g():\n+def g():\n+    new\n@@\n-    new\n+    other")
 
 
 def test_multi_file_parse():

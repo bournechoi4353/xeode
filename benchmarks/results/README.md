@@ -1,7 +1,8 @@
 # Every run
 
 Each line of these files is one run: the job, the tool, the tokens, the time, and which checks failed. [benchmark.md](../../benchmark.md) is made
-from them. To print the tables:
+from them. One check was wrong and was [corrected after the runs](../../benchmark.md#the-check-we-corrected). Where that changed a score, the old one is still in the line, as
+`before_correction`. To print the tables:
 
 ```sh
 python3 benchmarks/run.py --report benchmarks/results/*.jsonl
@@ -27,7 +28,7 @@ released. Their runs are in [more](more), and none is left out:
 
 | File in `more/` | Runs | What was wrong |
 |---|---|---|
-| `2026-12-23-0101-gpt-6.1-terra-low.jsonl` | the trial: both tools, once each job, with the checks as they were before we corrected them | xeode left out most of the work |
+| `2026-12-23-0101-gpt-6.1-terra-low.jsonl` | the trial: both tools, once each job, with the checks as they were then | xeode left out most of the work |
 | `2026-12-23-0150-gpt-6.3-astra-medium.jsonl` | xeode, three times each job | three flaws: see [the first set of runs](../../benchmark.md#the-first-set-of-runs) |
 | `2026-12-23-0248-gpt-6.1-terra-low.jsonl` | xeode with the small model | it gave up on big jobs, and took a refusal of the sandbox for the user's no |
 | `2026-12-23-0313-gpt-6.1-terra-low.jsonl`, `...-medium.jsonl` | the same with those refusals explained to the model | it still gave up on big jobs |

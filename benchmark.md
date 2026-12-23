@@ -3,7 +3,7 @@
 Does xeode really use less of your ChatGPT plan than OpenAI's own Codex, and is its code as good? Here is everything we measured,
 including what went wrong. To check it yourself, run [one command](benchmarks/README.md).
 
-**In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Codex passed every hidden check in 15 of 15 runs, xeode in 13 of 15.
+**In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Both tools passed every hidden check in all of their 15 runs. That is after we had corrected [one check that was wrong](#the-check-we-corrected): before, xeode had 13 of 15.
 
 The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it passed 98% of the checks
 and Codex 95%, but it used 51% more credits: see [cheaper models](#cheaper-models).
@@ -30,7 +30,7 @@ By credits, it is 49%.
 
 Every job is about writing new code: three programs from nothing, and a big feature for each of two open-source libraries.
 We wrote the jobs on 22 December 2026, when xeode's token saving was finished, and their checks before the first run that counts.
-Neither was changed afterwards. (xeode was: see [the first set of runs](#the-first-set-of-runs).) Both tools got the same text, model (`gpt-6.3-astra`), thinking level (medium) and Python, with
+The jobs weren't changed afterwards, and of the checks only [one that was wrong](#the-check-we-corrected). (xeode itself did change: see [the first set of runs](#the-first-set-of-runs).) Both tools got the same text, model (`gpt-6.3-astra`), thinking level (medium) and Python, with
 their default settings, and had to finish without help. The texts, the checks and the script are in [benchmarks](benchmarks), every run is in
 [benchmarks/results](benchmarks/results).
 
@@ -41,38 +41,50 @@ their default settings, and had to finish without help. The texts, the checks an
 | SQL database | Codex | 601,648 | 571,961 | 18,923 | **30.6** (27.8, 29.0, 34.9) | 7.3 | 80, 80, 80 of 80 |
 |  | xeode | 27,316 | 12,369 | 16,496 | **19.6** (19.2, 21.1, 18.4) | 5.7 | 80, 80, 80 of 80 |
 | Regular expression engine | Codex | 1,035,073 | 1,001,146 | 18,524 | **35.3** (28.6, 38.6, 38.8) | 7.9 | 189, 189, 189 of 189 |
-|  | xeode | 41,464 | 24,192 | 13,289 | **17.0** (15.3, 19.1, 16.5) | 4.9 | 188, 188, 189 of 189 |
+|  | xeode | 41,464 | 24,192 | 13,289 | **17.0** (15.3, 19.1, 16.5) | 4.9 | 189, 189, 189 of 189 |
 | Indexes for TinyDB | Codex | 680,767 | 642,529 | 10,659 | **24.7** (26.0, 25.2, 23.1) | 4.5 | 77, 77, 77 of 77 |
 |  | xeode | 33,725 | 13,144 | 5,467 | **9.7** (9.2, 10.9, 9.1) | 2.0 | 77, 77, 77 of 77 |
 | Config files for Click | Codex | 726,769 | 687,690 | 11,140 | **25.8** (28.1, 24.4, 25.1) | 4.7 | 32, 32, 32 of 32 |
 |  | xeode | 55,528 | 30,186 | 5,330 | **10.7** (10.0, 11.9, 10.3) | 2.0 | 32, 32, 32 of 32 |
 | **All five** | Codex | 3,229,325 | 3,073,902 | 67,580 | **129.4** | 27.5 | 15 of 15 runs passed every check |
-|  | xeode | 170,853 | 85,575 | 47,715 | **65.6** | 17.0 | 13 of 15 runs passed every check |
+|  | xeode | 170,853 | 85,575 | 47,715 | **65.6** | 17.0 | 15 of 15 runs passed every check |
 
 - xeode used 49% fewer credits: 33% on the chess engine, 36% on the database, 52% on the regular expressions, 61% on TinyDB and 59% on Click.
   It saves more on work in an existing project, where an agent looks around a lot, than on programs from nothing, which are mostly code that has to be written either way.
 - The main reason is the number of steps, because every step sends the whole conversation again. By the logs, Codex took about 21 steps for a job, xeode 3.5 on average.
 - xeode was also faster: 17 minutes for one round of all five, Codex 27.
 
-### What failed
+### The check we corrected
 
-Two of xeode's runs missed a check, and it is the same one in both: the replacement `\g<b>` when the pattern has no group `b`. The job says that every replacement that `re` refuses raises `rex.error`.
-But here Python's own `re` raises an `IndexError`. xeode's engine raised an error that is both, and the check takes only a plain `IndexError`, which is what Codex's engine raised. Our text
-could have been clearer, but it and the check were fixed before the runs, so this counts as failed.
+One of the 189 checks for the regular expressions was wrong, and we saw it only after the runs. It tries the replacement `\g<b>` when the pattern has no group `b`. The job says that every
+replacement that `re` refuses raises `rex.error`. But here Python's own `re` raises an `IndexError`, and the check took nothing else. So a program that did what the job says failed it.
+
+Now the check takes both errors. The text of the job is still the same. We ran all 189 checks again on the saved programs of both tools, from every run after [the trial](#the-trial), and no other
+result changed. This is how many runs passed everything before and now:
+
+| | Codex | xeode |
+|---|---:|---:|
+| `gpt-6.3-astra`, the table above | 15 → 15 of 15 | 13 → 15 of 15 |
+| `gpt-6.3-astra`, [the first set of runs](#the-first-set-of-runs) | the same runs | 12 → 14 of 15 |
+| `gpt-6.3-astra`, two later rounds and one with [less thinking](#cheaper-models) | no runs | 12 → 15 of 15 |
+| `gpt-6.2-sol`, under [cheaper models](#cheaper-models) | 13 → 15 of 15 | 12 → 15 of 15 |
+
+In the main table the correction helps only xeode. With `gpt-6.1-terra` some runs of both tools have one more check, but none passes everything because of it.
+The old scores are still in the [saved runs](benchmarks/results), as `before_correction`.
 
 ### The first set of runs
 
-On 23 December 2026 both tools did the five jobs three times each. xeode needed 47% fewer credits than Codex, and 12 of its 15 runs
+On 23 December 2026 both tools did the five jobs three times each. xeode needed 47% fewer credits than Codex, and 14 of its 15 runs
 passed every check:
 
 | Job | | Input | of it cached | Output | Credits, average and each run | Minutes | Checks passed in each run |
 |---|---|---:|---:|---:|---|---:|---|
 | Chess rules engine | xeode | 12,961 | 3,009 | 7,790 | **9.8** (9.5, 9.5, 10.4) | 2.7 | 84, 84, 84 of 84 |
 | SQL database | xeode | 29,840 | 19,527 | 15,372 | **17.6** (17.8, 20.6, 14.5) | 5.4 | 80, 80, 80 of 80 |
-| Regular expression engine | xeode | 34,320 | 17,542 | 13,626 | **17.2** (17.9, 16.3, 17.3) | 4.9 | 188, 189, 188 of 189 |
+| Regular expression engine | xeode | 34,320 | 17,542 | 13,626 | **17.2** (17.9, 16.3, 17.3) | 4.9 | 189, 189, 189 of 189 |
 | Indexes for TinyDB | xeode | 73,424 | 48,771 | 7,926 | **13.3** (13.0, 9.2, 17.8) | 2.9 | 77, 76, 77 of 77 |
 | Config files for Click | xeode | 55,762 | 32,649 | 5,235 | **10.2** (9.0, 11.5, 10.1) | 2.0 | 32, 32, 32 of 32 |
-| **All five** | xeode | 206,307 | 121,499 | 49,949 | **68.1** | 18.0 | 12 of 15 runs passed every check |
+| **All five** | xeode | 206,307 | 121,499 | 49,949 | **68.1** | 18.0 | 14 of 15 runs passed every check |
 
 Then we read xeode's 15 runs step by step and found three flaws. None is specific to these jobs:
 
@@ -85,8 +97,8 @@ Then we read xeode's 15 runs step by step and found three flaws. None is specifi
 We fixed them and gave xeode the jobs again. Those are its runs in the table above. Codex's runs are the same in both comparisons. A repeat that we had started before the last fixes was stopped before any of its runs had finished.
 
 After the runs in the main table, xeode changed again: first for [small models](#cheaper-models), then in small things such as `/undo`, keys and line endings. To see whether that
-changed anything here, two later versions did the five jobs once more each. The first took 62 credits, the second 66. In both rounds 4 of the 5 runs
-passed every check, and the fifth missed the same check of the regular expressions as before. The second is the version we published, except for two messages at the very first start,
+changed anything here, two later versions did the five jobs once more each. The first took 62 credits, the second 66, and all ten runs
+passed every check. The second is the version we published, except for two messages at the very first start,
 and for log files with names like `/tmp/test-$$.log`: the sandbox refused one in the Click job, which cost a step, and now they work.
 
 ### The trial
@@ -105,7 +117,7 @@ xeode had left out most of the work and said so, or not even that. That led to t
 They have nothing to do with these five jobs in particular, and they make xeode more expensive, not cheaper. But it means that xeode wasn't
 completely new to the jobs. How the small model does now is under [cheaper models](#cheaper-models).
 
-The trial also showed mistakes of ours. A few checks asked for more than the text did, and we corrected them. And Codex passed 30 checks of the
+The trial also showed mistakes of ours. A few checks asked for more than the text did, and we corrected them, except for [one that we saw only later](#the-check-we-corrected). And Codex passed 30 checks of the
 Click job with a library that it had copied from a folder of pip, so the texts now say "write it yourself".
 
 ## 2. The jobs xeode was developed with
@@ -171,16 +183,15 @@ The tables show the passed checks of each run and the average credits.
 |---|---|---|---:|---:|
 | Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 5.5 | 3.7 |
 | SQL database | 80, 80, 80 of 80 | 80, 80, 80 of 80 | 10.8 | 10.3 |
-| Regular expression engine | 188, 189, 188 of 189 | 188, 188, 188 of 189 | 13.5 | 12.9 |
+| Regular expression engine | 189, 189, 189 of 189 | 189, 189, 189 of 189 | 13.5 | 12.9 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 12.9 | 8.3 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 13.4 | 6.9 |
-| **All five** | **99.9%**, 13 of 15 runs passed all | **99.9%**, 12 of 15 runs passed all | **56.1** | **42.2** |
+| **All five** | **100%**, 15 of 15 runs passed all | **100%**, 15 of 15 runs passed all | **56.1** | **42.2** |
 
 xeode used 25% fewer credits: 33% on the chess engine, 36% on TinyDB and 48% on Click, but only 4% on the database and on the regular
-expressions. With this model xeode wrote as much as Codex did, about 118,000 tokens in one round, and writing is most of the price. The only check that failed is
-[the one with `\g<b>`](#what-failed) again, in two runs of Codex and in all three of xeode.
+expressions. With this model xeode wrote as much as Codex did, about 118,000 tokens in one round, and writing is most of the price.
 
-In xeode, one round of the five jobs took 42 credits with `gpt-6.2-sol` and 66 with `gpt-6.3-astra`, and the programs passed as many checks. So this is the model to try first.
+In xeode, one round of the five jobs took 42 credits with `gpt-6.2-sol` and 66 with `gpt-6.3-astra`, and with both, every program passed all checks. So this is the model to try first.
 
 **`gpt-6.1-terra`**, the smallest of the three, medium thinking:
 
@@ -188,7 +199,7 @@ In xeode, one round of the five jobs took 42 credits with `gpt-6.2-sol` and 66 w
 |---|---|---|---:|---:|
 | Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.5 | 1.1 |
 | SQL database | 74, 75, 59 of 80 | 75, 71, 78 of 80 | 2.0 | 4.6 |
-| Regular expression engine | 132, 182, 177 of 189 | 185, 189, 188 of 189 | 2.8 | 6.7 |
+| Regular expression engine | 133, 182, 178 of 189 | 185, 189, 188 of 189 | 2.8 | 6.7 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 76, 77 of 77 | 2.1 | 1.2 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.6 | 1.4 |
 | **All five** | **95%**, 9 of 15 runs passed all | **98%**, 9 of 15 runs passed all | **9.9** | **15.0** |
@@ -199,7 +210,7 @@ The same at low thinking:
 |---|---|---|---:|---:|
 | Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.5 | 0.9 |
 | SQL database | 49, 16, 68 of 80 | 54, 11, 77 of 80 | 1.3 | 3.4 |
-| Regular expression engine | 135, 179, 185 of 189 | 181, 189, 186 of 189 | 2.2 | 5.2 |
+| Regular expression engine | 136, 179, 185 of 189 | 182, 189, 186 of 189 | 2.2 | 5.2 |
 | Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 1.6 | 1.1 |
 | Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.5 | 2.4 |
 | **All five** | **89%**, 9 of 15 runs passed all | **91%**, 10 of 15 runs passed all | **8.1** | **13.0** |
@@ -218,8 +229,8 @@ With the two bigger models xeode never had to ask for the rest.
 We worked out the wording with two other jobs, but it was these five that showed us the problem, and we ran them again after each change. So this comparison is weaker
 than the main one. The runs of all versions are in [more](benchmarks/results/more).
 
-**Less thinking** saves little with the big model. One round of the five jobs with `gpt-6.3-astra` at low thinking took 57 credits in xeode instead of 66. Four jobs passed
-everything, and the regular expressions missed the same check as above.
+**Less thinking** saves little with the big model. One round of the five jobs with `gpt-6.3-astra` at low thinking took 57 credits in xeode instead of 66, and all five
+passed every check.
 
 ## 3. What saves tokens, and what doesn't
 

@@ -65,6 +65,21 @@ def refused(lib, call):
     return "accepted"
 
 
+def refused_template(template):
+    call = lambda lib: lib.sub("(a)", template, "a")
+    try:
+        call(re)
+    except IndexError:  # for a name that no group has. The job's text says rex.error, so both are right: see "The check we corrected" in benchmark.md
+        try:
+            call(rex)
+        except (rex.error, IndexError):
+            return
+        raise AssertionError("accepted")
+    except re.error:
+        pass
+    equal(refused(rex, call), refused(re, call))
+
+
 def functions():
     wanted, got = ([lib.search("b+", "abbc").span(), lib.match("b", "ab"), lib.fullmatch("a.", "ab").group(), lib.findall("(a)(b)", "abab"), [m.start() for m in lib.finditer("a", "aba")],
                     lib.split("-", "a-b-c", maxsplit=1), lib.sub("a", "b", "aaa", count=2), lib.subn("a", "b", "aaa"), lib.search("A", "xa", lib.IGNORECASE).span(), lib.sub("^a", "b", "a\na", flags=lib.M),
@@ -135,7 +150,7 @@ for pattern, text, n in SPLITS:
 for pattern in WRONG:
     check(f"refuses {pattern!r}", lambda: equal(refused(rex, lambda lib: lib.compile(pattern)), refused(re, lambda lib: lib.compile(pattern))))
 for template in TEMPLATES:
-    check(f"refuses the template {template!r}", lambda: equal(refused(rex, lambda lib: lib.sub("(a)", template, "a")), refused(re, lambda lib: lib.sub("(a)", template, "a"))))
+    check(f"refuses the template {template!r}", lambda: refused_template(template))
 for test in (functions, objects, limits, escape):
     check(test.__name__, test)
 for pattern, text in ((r"(a*)*b", "a" * 3000), (r"(a|aa)+$", "a" * 3000 + "b"), (r"(x+x+)+y", "x" * 3000)):

@@ -20,7 +20,7 @@ from . import git, images, sandbox, viewer
 from . import patch as patches
 from .config import Config, home, log_error, write_atomic
 from .context import text_of, typed
-from .journal import GIT, Journal, State, git_root
+from .journal import GIT, Journal, State, UndoConflict, git_root
 from .output import MAX_LINE, clean, clip_line, estimate, preview, shows_files, shows_failures
 from .session import Failures, Session
 
@@ -580,7 +580,7 @@ class Toolbox:
             missed, after = set(self.journal.unsaved), self.journal.snapshot()
             try:
                 self.journal.record_trees(before, after)
-            except subprocess.SubprocessError:
+            except (subprocess.SubprocessError, UndoConflict):
                 after = None
             if tracked and not (before and after):
                 self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")

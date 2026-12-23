@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -25,6 +26,16 @@ class State:
 
     def same(self, other: "State") -> bool:
         return self.blob == other.blob and (self.mode == LINK) == (other.mode == LINK)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The files of a project at one time, as a git tree. ignored: files and folders that were there too, but that git takes no notice of."""
+    tree: str
+    ignored: frozenset[str]
+
+    def hides(self, path: str) -> bool:
+        return path in self.ignored or any(f"{above.as_posix()}/" in self.ignored for above in Path(path).parents)
 
 
 class UndoConflict(Exception):
@@ -104,7 +115,7 @@ class Journal:
         out.check_returncode()
         return out.stdout
 
-    def snapshot(self) -> str | None:
+    def snapshot(self) -> Snapshot | None:
         """Write the working tree as a git tree, using a private copy of the index. None if git can't."""
         if not self.is_git:
             return None
@@ -113,18 +124,19 @@ class Journal:
         os.close(fd)
         try:
             if real.exists():
-                Path(index).write_bytes(real.read_bytes())
+                shutil.copy2(real, index)  # with its time, by which git knows what may have changed right after it was written
             else:
                 os.unlink(index)
             # Repositories inside this one stay as they are: git would look into them with their own settings, which can name programs.
             inner = [row.split(b"\t", 1)[1] for row in self._git("ls-files", "-s", "-z", index=index).split(b"\0") if row.startswith(b"160000 ")]
+            ignored = self._git("ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory", index=index)
             added = self._call("add", "-A", "--ignore-errors", "--", ".", *(b":(exclude,literal)" + name for name in inner), index=index)
             if added.returncode == 1:  # all but some, such as a new repository that has no commit yet
                 left = self._git("ls-files", "-z", "-m", "-o", "--exclude-standard", index=index).split(b"\0")
                 self.unsaved |= {os.fsdecode(name) for name in left if name and name not in inner}
             else:
                 added.check_returncode()
-            return self._git("write-tree", index=index).decode().strip()
+            return Snapshot(self._git("write-tree", index=index).decode().strip(), frozenset(map(os.fsdecode, ignored.split(b"\0"))))
         except subprocess.CalledProcessError:
             return None
         finally:
@@ -132,25 +144,27 @@ class Journal:
 
     def checkpoint(self, label: str) -> str | None:
         """Keep a snapshot under refs/xeode/. Branches, index and stash are untouched."""
-        tree = self.snapshot()
-        if not tree:
+        made = self.snapshot()
+        if not made:
             return None
         identity = ["-c", "user.name=xeode", "-c", "user.email=xeode@localhost", "-c", "commit.gpgsign=false"]
-        commit = self._git(*identity, "commit-tree", tree, "-m", f"xeode checkpoint: {label}").decode().strip()
+        commit = self._git(*identity, "commit-tree", made.tree, "-m", f"xeode checkpoint: {label}").decode().strip()
         self._git("update-ref", f"refs/xeode/{self.session}/{self.turn}-{label}", commit)
         return commit
 
-    def record_trees(self, before: str | None, after: str | None) -> list[str]:
+    def record_trees(self, before: Snapshot | None, after: Snapshot | None) -> list[str]:
         """Journal what a command changed, by comparing snapshots."""
-        if not before or not after or before == after:
+        if not before or not after or before.tree == after.tree:
             return []
         prefix = self._git("rev-parse", "--show-prefix").decode().strip()
-        raw = self._git("diff-tree", "-r", "-z", "--no-renames", before, after).decode("utf-8", "surrogateescape")
+        raw = self._git("diff-tree", "-r", "-z", "--no-renames", before.tree, after.tree).decode("utf-8", "surrogateescape")
         parts, changed = raw.split("\0"), []
         for meta, path in zip(parts[::2], parts[1::2]):
             old_mode, new_mode, old, new, _ = meta.lstrip(":").split()
             relative = path.removeprefix(prefix)
             if not path.startswith(prefix) or relative in self.unsaved:
+                continue
+            if old_mode == "000000" and before.hides(relative):  # the command changed what git ignores, and may not have made this file
                 continue
 
             def load(mode, blob):
@@ -161,6 +175,8 @@ class Journal:
                 data = self._git("cat-file", "--filters", f"--path={path}", blob)
                 return State(self.put(data), 0o755 if mode == "100755" else 0o644)
             was, now = load(old_mode, old), load(new_mode, new)
+            if new_mode == "000000" and (there := self._there(relative)).blob != ABSENT:  # it isn't gone, only ignored now
+                now = was if there.same(was) else there
             if was != now:
                 self.record(relative, was, now)
                 changed.append(relative)

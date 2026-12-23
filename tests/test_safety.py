@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -21,7 +22,7 @@ def repo(tmp_path):
 
 
 def git(root, *args):
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, capture_output=True, text=True, check=True).stdout
 
 
 def change(journal, root, path, text):
@@ -98,6 +99,38 @@ def test_links_and_folders_come_back(repo, tmp_path, script):
     assert journal.record_trees(before, journal.snapshot()) and now != was
     assert journal.undo() and look() == was
     assert journal.redo() and look() == now
+
+
+@pytest.mark.parametrize("script, changed", [
+    ("rm .gitignore", [".gitignore"]), ("git add -f .env build/x", []), ("git checkout -q HEAD~1 && echo n > new", [".gitignore", "new"]), ("echo a.txt >> .gitignore && git rm -q --cached a.txt", [".gitignore"])])
+def test_an_undo_keeps_what_git_ignored(repo, tmp_path, script, changed):
+    """A command that changes what git ignores doesn't make those files, nor does it delete those that are ignored from then on."""
+    (repo / ".gitignore").write_text(".env\nbuild/\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "rules")
+    (repo / "build").mkdir()
+    (repo / "build/x").write_text("built")
+    (repo / ".env").write_text("KEY=1")
+    journal = Journal(repo, tmp_path / "j", "s")
+    journal.begin_turn()
+    before = journal.snapshot()
+    subprocess.run(script, shell=True, cwd=repo, check=True, capture_output=True)
+    assert sorted(journal.record_trees(before, journal.snapshot())) == changed
+    (repo / "a.txt").write_text("mine")  # an undo has nothing to do with it
+    assert journal.undo() == changed and (repo / ".gitignore").read_text() == ".env\nbuild/\n"
+    assert [(repo / name).read_text() for name in (".env", "build/x", "a.txt")] == ["KEY=1", "built", "mine"]
+
+
+def test_a_change_in_the_same_second(repo, tmp_path):
+    """Git tells by the time of its index that such a file could have changed after it had looked."""
+    journal, began = Journal(repo, tmp_path / "j", "s"), 0
+    while int(time.time()) != began:
+        began = int(time.time())
+        (repo / "a.txt").write_text(f"limit = {began % 5}\n")
+        git(repo, "commit", "-qam", "limit")
+        (repo / "a.txt").write_text("limit = 9\n")
+    time.sleep(1.05 - time.time() % 1)
+    assert git(repo, "show", f"{journal.snapshot().tree}:a.txt") == "limit = 9\n"
 
 
 def commanded(repo, tmp_path, script):

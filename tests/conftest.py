@@ -1,15 +1,20 @@
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import time
+from pathlib import Path
 
 import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from xeode import sandbox
+from xeode import sandbox, windows
 from xeode.api import Client
 from xeode.auth import ISSUER, SCOPES, Auth
+from xeode.config import WINDOWS
 from xeode.credentials import MemoryStore
 from xeode.tools import Toolbox
 
@@ -27,6 +32,56 @@ def xeode_home(tmp_path, monkeypatch):
 def ready_3d(monkeypatch):
     """Each test has a home of its own, where a real xeode3d on the PATH would be made ready again. test_viewer.py tests that step."""
     monkeypatch.setattr(Toolbox, "prepare_design", lambda self: None)
+
+
+# -- both systems ------------------------------------------------------------------
+
+PYTHON = "python" if WINDOWS else "python3"
+contained = pytest.mark.skipif(sys.platform != "darwin" and (not WINDOWS or bool(windows.trouble())), reason="commands can't be contained here")
+mac = pytest.mark.skipif(sys.platform != "darwin", reason="only for macOS")
+pc = pytest.mark.skipif(not WINDOWS or bool(windows.trouble()), reason="only for a Windows that can contain commands")
+
+
+def shell(script):
+    """How to start a script outside the sandbox, as the user would, and with which variables."""
+    if not WINDOWS:
+        return ["/bin/sh", "-c", script], dict(os.environ)
+    env = os.environ | windows.environment(Path(tempfile.gettempdir()), os.environ["PATH"]) | {"XEODE_TEST": script}
+    return [str(windows.git_programs().parent / "usr/bin/bash.exe"), "-c", 'eval "$XEODE_TEST"'], env
+
+
+def sh(script, cwd, check=True):
+    args, env = shell(script)
+    return subprocess.run(args, cwd=cwd, env=env, check=check, capture_output=True, encoding="utf-8").stdout
+
+
+def link(path, to):
+    """Make a link. Windows lets everyone do that only for folders."""
+    if not WINDOWS:
+        path.symlink_to(to)
+    elif Path(to).is_dir():
+        import _winapi
+        _winapi.CreateJunction(str(to), str(path))
+    else:
+        pytest.skip("on Windows only some users can make links to files")
+
+
+def unlink(path):
+    os.rmdir(path) if WINDOWS else path.unlink()
+
+
+def program(path, script):
+    """Make a program from a script that begins with #!. Returns the file that starts it. On Windows that is another one: only Git's bash starts the script."""
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(script, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+    if not WINDOWS:
+        return path
+    tools = windows.git_programs().parent / "usr/bin"
+    runs = sys.executable if "python" in script.partition("\n")[0] else tools / "bash.exe"
+    start = path.with_name(f"{path.name}.cmd")
+    start.write_text(f'@set PATH={tools};%PATH%\n@"{runs}" "%~dp0{path.name}" %*\n')
+    return start
 
 
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)

@@ -52,7 +52,7 @@ def read(file: Path, out: Path, job: dict) -> dict:
     made = faces(found, 1, shift)
     mesh = Shape(solid(made, max(float((high - low).max()) / 200, .01))).drawn()
     (out / "mesh.bin").write_bytes(mesh.data())
-    (out / "flat.json").write_text(json.dumps(flat))
+    (out / "flat.json").write_text(json.dumps(flat), encoding="utf-8")
     pieces, layers = [], list(dict.fromkeys(name for area in flat["areas"] for name in area["names"]))
     for name in [n for n in layers if n and len(layers) > 1]:
         if some := regions(flat, {name})[0]:

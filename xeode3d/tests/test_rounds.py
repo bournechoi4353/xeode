@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import shlex
 import shutil
 
 import pytest
@@ -180,7 +181,7 @@ def test_a_fault_anywhere_keeps_a_piece_open_until_someone_says_why_it_is_right(
 def test_what_a_piece_is_told_names_the_folder_and_shows_pictures(geared, run):
     from PIL import Image
     code, said = run("pieces", "next")
-    assert code == 0 and f"xeode3d -C {geared.root} pieces done loads" in said
+    assert code == 0 and f"xeode3d -C {shlex.quote(str(geared.root))} pieces done loads" in said
     Rounds(geared).done("loads", "worst: 2 N m on axle_0 when the motor stalls", because="this is a test")
     code, said = run("pieces", "next")
     files = re.findall(r"^picture: (.+)$", said, re.M)

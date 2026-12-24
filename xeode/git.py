@@ -6,9 +6,11 @@ after each command: what can't run anything may change, the rest is put back."""
 from __future__ import annotations
 
 import base64
+import hmac
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -20,18 +22,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import write_atomic
+from . import windows
+from .config import APART, WINDOWS, is_link, remove, write_atomic
 from .journal import GIT
 
 GITHUB = "github.com"
 NAMES = {GITHUB: "GitHub", "gitlab.com": "GitLab", "bitbucket.org": "Bitbucket"}
-START = r"(?:^|[\s;&|(`{!])(?:/\S*/)?"
-CALL = re.compile(START + r"(git|gh)(?=\s)([^;&|\n]*)")
+START = r"""(?:^|[\s;&|(`{!])(?:(?:[a-zA-Z]:)?/\S*/|["'](?:[a-zA-Z]:)?/[^"'\n]*/)?"""  # where a command can begin, with the folder it is in
+CALL = re.compile(START + r"""(git|gh)(?:\.exe)?["']?(?=\s)([^;&|\n]*)""")
 REACHES = re.compile(r"\b(?:push|pull|fetch|clone|ls-remote|submodule|lfs|remote\s+(?:update|show|prune|set-head|add\s+-f))\b")
 MESSAGE = re.compile(r"""\s(?:-[a-zA-Z]*m|--message)(?:\s*|=)(?:'[^']*'|"(?:\\.|[^"\\])*")""")
 # These make repositories, whose settings and hooks have to be written for that.
 MAKES = re.compile(
-    START + r"(?:git\s[^;&|\n]*\b(?:init|clone|submodule|worktree|subtree)\b|gh\s+repo\s+(?:create|clone|fork)\b"
+    START + r"""(?:git(?:\.exe)?["']?\s[^;&|\n]*\b(?:init|clone|submodule|worktree|subtree)\b|gh(?:\.exe)?["']?\s+repo\s+(?:create|clone|fork)\b"""
     r"|(?:cargo|uv|poetry|hatch|pdm|rails|ng|flutter|mix|bundle|composer|swift|dotnet|npm|pnpm|yarn|bun)\s[^;&|\n]*\b(?:new|init|create|create-project|gem|generate)\b"
     r"|(?:npx|bunx|pnpx|uvx|pnpm\s+dlx|yarn\s+dlx)\s[^;&|\n]*\b(?:create|init|new|degit|cookiecutter|copier)|(?:cookiecutter|copier|degit)\s)")
 SCHEMES = ("https", "http", "ssh", "git", "file")  # what git reaches without a helper program
@@ -65,7 +68,7 @@ def _outside(args: list[str], data: str = "") -> str:
     drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT")
     env = {k: v for k, v in os.environ.items() if k not in drop} | {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GH_PROMPT_DISABLED": "1"}
     try:
-        out = subprocess.run(args, input=data, env=env, cwd="/", capture_output=True, text=True, errors="replace", timeout=30)
+        out = subprocess.run(args, input=data, env=env, cwd="/", capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return out.stdout if out.returncode == 0 else ""
@@ -116,12 +119,14 @@ class Wish:
 
 class Lender:
     """Lends logins to one approved command, through a socket that ends with it. They are never written down, and what the
-    command prints is cleared of them."""
+    command prints is cleared of them. On Windows the socket is a port of this computer, so whoever asks there has to know a key."""
 
     def __init__(self, command: str, root: Path):
-        self.command = command
+        self.command, self.key = command, secrets.token_hex(16) if WINDOWS else ""
         self.named, self.ssh = hosts(command, root)
-        self.logins = {host: found for host in self.named - self.ssh if (found := login(host))}
+        self.shut = self.ssh if WINDOWS else set()  # there, a command reaches neither the user's keys nor what holds them
+        self.ssh = self.ssh - self.shut
+        self.logins = {host: found for host in self.named - self.ssh - self.shut if (found := login(host))}
         self.token = ""
         if any(tool == "gh" for tool, _ in CALL.findall(command)):
             self.token = token() or self.logins.get(GITHUB, ("", ""))[1]
@@ -137,9 +142,14 @@ class Lender:
         return (f" to {' and '.join(bare)}" if bare else "") + (f" and your {' and '.join(names)} login{'s' * (len(names) > 1)}" if names else "")
 
     def __enter__(self) -> "Lender":
-        self.folder = Path(tempfile.mkdtemp(prefix="xeode-", dir="/tmp"))  # a socket's path has to be short
-        self.server = socket.socket(socket.AF_UNIX)
-        self.server.bind(str(self.folder / "s"))
+        self.folder = Path(tempfile.mkdtemp(prefix="xeode-", dir=None if WINDOWS else "/tmp"))  # a socket's path has to be short
+        if WINDOWS:
+            self.server = socket.socket()
+            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            self.server.bind(("127.0.0.1", 0))
+        else:
+            self.server = socket.socket(socket.AF_UNIX)
+            self.server.bind(str(self.folder / "s"))
         self.server.listen(8)
         self.server.settimeout(0.2)
         threading.Thread(target=self._serve, daemon=True).start()
@@ -155,20 +165,24 @@ class Lender:
     def environment(self, env: dict[str, str], tmp: Path) -> dict[str, str]:
         """What the command needs to ask here. An empty helper first, which takes the user's own out of the list: they can't work
         in the sandbox."""
-        n = int(env.get("GIT_CONFIG_COUNT") or 0)
+        n, folder = int(env.get("GIT_CONFIG_COUNT") or 0), self.folder
+        ask = f"/usr/bin/nc -U '{folder}/s'"
+        if WINDOWS:  # a command can read only its own temporary folder
+            folder = Path(tempfile.mkdtemp(dir=tmp))
+            ask = f"{{ exec 3<>/dev/tcp/127.0.0.1/{self.server.getsockname()[1]} && {{ echo {self.key}; cat; echo; }} >&3 && cat <&3; }}"
         env = env | {"GIT_CONFIG_COUNT": str(n + 2), "GIT_ASKPASS": "", "SSH_ASKPASS": "",
                      f"GIT_CONFIG_KEY_{n}": "credential.helper", f"GIT_CONFIG_VALUE_{n}": "",
                      f"GIT_CONFIG_KEY_{n + 1}": "credential.helper",
-                     f"GIT_CONFIG_VALUE_{n + 1}": f"!f() {{ test \"$1\" = get && /usr/bin/nc -U '{self.folder}/s'; }}; f"}
+                     f"GIT_CONFIG_VALUE_{n + 1}": f"!f() {{ test \"$1\" = get && {ask}; }}; f"}
         if self.token:
             env |= {"GH_CONFIG_DIR": f"{tmp}/gh", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
-            if re.search(r"/gh\s", self.command) or not (tool := shutil.which("gh")):
+            if re.search(r"""/gh(?:\.exe)?["']?\s""", self.command) or not (tool := shutil.which("gh")):
                 env["GH_TOKEN"] = self.token
             else:  # for gh alone, so that a command which saves its environment to a file doesn't give it away
-                own = self.folder / "gh"
-                own.write_text(f"#!/bin/sh\nGH_TOKEN=$(echo protocol=gh | /usr/bin/nc -U '{self.folder}/s') exec {shlex.quote(tool)} \"$@\"\n")
+                own = folder / "gh"
+                own.write_text(f"#!/bin/bash\nGH_TOKEN=$(echo protocol=gh | {ask}) exec {shlex.quote(Path(tool).as_posix())} \"$@\"\n", encoding="utf-8", newline="\n")
                 own.chmod(0o700)
-                env["PATH"] = f"{self.folder}:{env.get('PATH', '')}"
+                env["PATH"] = f"{folder}{os.pathsep}{env.get('PATH', '')}"
         if self.ssh and "SSH_AUTH_SOCK" in os.environ:
             env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
         return env
@@ -188,8 +202,10 @@ class Lender:
             try:
                 line.settimeout(10)
                 asked = b""
-                while len(asked) < 10_000 and (some := line.recv(4096)):
+                while len(asked) < 10_000 and not asked.endswith(b"\n\n") and (some := line.recv(4096)):
                     asked += some
+                if self.key and not hmac.compare_digest(asked.split(b"\n")[0].strip(), self.key.encode()):
+                    return
                 want = dict(row.split("=", 1) for row in asked.decode("utf-8", "replace").splitlines() if "=" in row)
                 host = want.get("host", "")
                 if want.get("protocol") == "gh":
@@ -232,11 +248,13 @@ class Lender:
         """What the model should tell the user when a login was the trouble."""
         told = []
         for host in sorted(self.missing):
-            told.append(f"no login for {called(host)} is saved on this Mac. " + ("Tell the user to type /github, which connects it."
+            told.append(f"no login for {called(host)} is saved on this computer. " + ("Tell the user to type /github, which connects it."
                         if host == GITHUB else f"The user can sign in once by using git with {host} in a terminal."))
         if self.logins and re.search(r"Authentication failed|Invalid username or|Bad credentials|HTTP 401", text):
             told.append("the saved login was refused; it may have expired. " + ("Tell the user to type /github login, which renews it."
                         if GITHUB in self.logins else "The user has to sign in again with git in a terminal."))
+        if self.shut:
+            told.append("commands can't use SSH on Windows. The user can run this one with a ! in front, such as !git push, or give the remote an https address.")
         if self.ssh and "Permission denied (publickey" in text:
             told.append("commands can only use SSH keys that are loaded. Tell the user to run `ssh-add` in a terminal once.")
         elif self.ssh and "Host key verification failed" in text:
@@ -270,31 +288,53 @@ class File:
     @classmethod
     def of(cls, path: Path) -> "File":
         try:
-            link = os.readlink(path) if path.is_symlink() else ""
+            link = os.readlink(path) if is_link(path) else ""
             return cls(path.read_bytes() if path.is_file() else None, path.lstat().st_mode & 0o777, link)
         except OSError:
             return cls()
 
     def put(self, path: Path) -> None:
         """Make the path what this says."""
-        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
+        remove(path)
         if self.link:
-            os.symlink(self.link, path)
+            self._lead(path)
         elif self.content is not None:
             path.parent.mkdir(exist_ok=True)
             write_atomic(path, self.content, self.mode)
 
+    def _lead(self, path: Path) -> None:
+        to = path.parent / self.link
+        try:
+            os.symlink(self.link, path, target_is_directory=to.is_dir())
+        except OSError:  # Windows lets everyone make only the other kind, for folders
+            if not WINDOWS or not to.is_dir():
+                raise
+            import _winapi
+            _winapi.CreateJunction(str(to).removeprefix("\\\\?\\"), str(path))
+
 
 class Settings:
     """The git settings and hooks of a project before a command, to check them afterwards. own: the folder with its git data.
-    making: whether the command makes repositories. If not, the sandbox lets it change the project's own settings only."""
+    deep: whether to look at those of every repository in it, because the command makes some, or because the sandbox can't keep it from
+    changing them. Otherwise it can change the project's own settings only."""
     FILES = ("config", "config.worktree")
 
-    def __init__(self, root: Path, own: Path | None, making: bool):
-        self.root, self.own, self.making = root, own or root / ".git", making
+    def __init__(self, root: Path, own: Path | None, deep: bool):
+        self.root, self.own, self.deep = root, own or root / ".git", deep
         places, links = self._look()
         self.before = {place: self._state(place) for place in places}
         self.links = {path: File.of(path) for path in links}
+
+    def closed(self, changing: bool, making: bool) -> tuple[list[Path], list[Path]]:
+        """For the sandbox of Windows, whose rules have no patterns: what a command can't write to, and the folders that nobody may rename.
+        changing: it uses git, which may change the project's own settings. making: it makes repositories."""
+        top, closed = self.root / ".git", []
+        for place in [self.own] if making else [*self.before][:50]:  # check() sees to the rest
+            closed += [place / name for name in ("hooks", "commondir", *(() if changing and place == self.own else self.FILES))] if place in self.before else []
+        closed += [] if making else [*self.links][:50]
+        if not top.is_dir() and (top.exists() or not making):
+            closed.append(top)
+        return closed, [place for place in {top, self.own} if place.is_dir()]
 
     def check(self) -> list[str]:
         """Put back what a command may not change. Returns what to say about it. Call this before anything uses git."""
@@ -304,11 +344,11 @@ class Settings:
             old, new = self.before.get(place, {}), self._state(place)
             for name in self.FILES:
                 told += self._setting(place, name, old.get(name, File()), new[name])
-            told += self._others(place, old, new, checked) if self.making else []
+            told += self._others(place, old, new, checked) if self.deep else []
         for link in links:
             old, new = self.links.get(link, File()), File.of(link)
             to = re.fullmatch(rb"gitdir: (.+?)\s*", new.content or b"")
-            if new != old and not (to and not new.link and (link.parent / os.fsdecode(to[1])).resolve() in checked):
+            if new != old and not (to and not new.link and self._leads(link.parent, os.fsdecode(to[1])) in checked):
                 old.put(link)
                 told.append(f"{self._name(link)} was put back or removed: it led git to settings that weren't checked")
         return told
@@ -316,13 +356,12 @@ class Settings:
     # -- finding them --
 
     def _look(self) -> tuple[list[Path], list[Path]]:
-        """Folders with git data, and files that say where such a folder is: the project's own, and for a command that makes
-        repositories all of them."""
+        """Folders with git data, and files that say where such a folder is: the project's own, or all of them."""
         places = [p for p in [self.own] if p.is_dir()]
-        if not self.making:
+        if not self.deep:
             return places, []
         found = self._having(".git", self.root, "-iname", ".git", "-prune", "-o")
-        links = [p for p in found if p.is_symlink() or not p.is_dir()]
+        links = [p for p in found if is_link(p) or not p.is_dir()]
         places += [p for p in found if p not in links and p not in places]
         inner = [p / name for p in places for name in ("modules", "worktrees")]
         return places + [head.parent for top in inner if top.is_dir() for head in self._having("HEAD", top)], links
@@ -330,6 +369,8 @@ class Settings:
     @staticmethod
     def _having(name: str, top: Path, *but: str) -> list[Path]:
         """Where git would find this name in a folder and those below it. The file system is asked, because most take .GIT for it too."""
+        if WINDOWS:
+            return windows.look_for(name.lower(), top)
         find = lambda place: [Path(os.fsdecode(p)) for p in subprocess.run(["/usr/bin/find", place, "-mindepth", "1", *but, "-type", "d", "-print0"],
                                                                          capture_output=True).stdout.split(b"\0") if p]
         folders = [top, *find(top)]
@@ -344,8 +385,8 @@ class Settings:
 
     def _state(self, place: Path) -> dict[str, File]:
         paths = [place / name for name in self.FILES]
-        if self.making:
-            paths += [place / "commondir", place / "hooks"] + [p for p in (place / "hooks").rglob("*") if p.is_symlink() or not p.is_dir()]
+        if self.deep:
+            paths += [place / "commondir", place / "hooks"] + [p for p in (place / "hooks").rglob("*") if is_link(p) or not p.is_dir()]
         return {p.relative_to(place).as_posix(): File.of(p) for p in paths}
 
     def _name(self, path: Path) -> str:
@@ -353,12 +394,17 @@ class Settings:
 
     # -- checking them --
 
+    @staticmethod
+    def _leads(place: Path, to: str) -> Path | None:
+        """Where a path in git's data leads. Windows would send the user's login to another computer just to look."""
+        return None if WINDOWS and re.match(r"[\\/]{2}", to) else (place / to).resolve()
+
     def _fine(self, key: str, value: str, place: Path) -> bool:
         if URLS.fullmatch(key):
             scheme = re.match(r"([\w+.-]+):(:|//)", value)  # another one makes git run a program with that name
-            return not value.startswith("-") and (not scheme or scheme[2] == "//" and scheme[1].lower() in SCHEMES)
+            return not value.startswith(("-", "//", "\\\\")) and (not scheme or scheme[2] == "//" and scheme[1].lower() in SCHEMES)
         if key == "core.worktree":  # of a submodule
-            return (place / value).resolve().is_relative_to(self.root.resolve())
+            return bool(to := self._leads(place, value)) and to.is_relative_to(self.root.resolve())
         return bool(HARMLESS.fullmatch(key))
 
     @staticmethod
@@ -392,7 +438,7 @@ class Settings:
         """Hooks, and the file that says which repository a worktree belongs to."""
         told, wrong = [], []
         was, now = old.get("commondir", File()), new["commondir"]
-        home = (place / os.fsdecode((now.content or b"").strip())).resolve()
+        home = self._leads(place, os.fsdecode((now.content or b"").strip()))
         if now != was and (now.link or now.content is not None) and not (home in checked and home == place.parent.parent.resolve()):
             was.put(place / "commondir")
             told.append(f"{self._name(place / 'commondir')} was put back or removed: it led git to settings that weren't checked")
@@ -414,7 +460,7 @@ class Settings:
 # -- connecting to GitHub --------------------------------------------------------------
 
 def account() -> str:
-    """Who is signed in to GitHub on this Mac, if anyone."""
+    """Who is signed in to GitHub on this computer, if anyone."""
     said = _outside(["gh", "auth", "status", "--hostname", GITHUB])
     if found := re.search(r"Logged in to \S+ (?:account|as) (\S+)", said):
         return found[1]
@@ -427,7 +473,7 @@ def sign_in(tell: Callable[[str, str], None]) -> str:
     Returns what went wrong."""
     env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
     process = subprocess.Popen(["gh", "auth", "login", "--hostname", GITHUB, "--git-protocol", "https", "--web", "--skip-ssh-key"], env=env, cwd="/",
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **APART)
     code, last = "", ""
     try:
         for line in process.stdout:
@@ -456,7 +502,7 @@ def about(root: Path) -> str:
         return f"This project goes to {place}. It has no commit to push yet."
     env = os.environ | {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
     try:
-        out = subprocess.run([*GIT, "-C", str(root), "push", "--dry-run", "--no-verify", "--recurse-submodules=no", remote, "HEAD"], env=env, capture_output=True, text=True, timeout=30)
+        out = subprocess.run([*GIT, "-C", str(root), "push", "--dry-run", "--no-verify", "--recurse-submodules=no", remote, "HEAD"], env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     except subprocess.TimeoutExpired:
         return f"This project goes to {place}, which didn't answer."
     said = out.stderr + out.stdout

@@ -47,7 +47,7 @@ _TURNS = [(math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(
 
 @cache
 def known() -> dict:
-    return json.loads((Path(__file__).parent / "printers.json").read_text())
+    return json.loads((Path(__file__).parent / "printers.json").read_text(encoding="utf-8"))
 
 
 def printer(name="") -> Printer:

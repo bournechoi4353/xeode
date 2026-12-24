@@ -206,6 +206,6 @@ def _size(file: Path) -> tuple[float, float]:
         box = bbox.extents((e for e in drawing.modelspace() if e.dxf.layer == "CUT"), fast=False)
         return box.size.x, box.size.y
     import re
-    head = file.read_text()[:2000]
+    head = file.read_text(encoding="utf-8")[:2000]
     wide, high = (float(re.search(rf'{word}="([\d.]+)mm"', head)[1]) for word in ("width", "height"))
     return wide - 4 - .1, high - 4 - .1

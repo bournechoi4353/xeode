@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -17,7 +16,8 @@ from pathlib import Path
 import psutil
 
 from . import sandbox
-from .files import drop_links
+from .files import clear, drop_links
+from .start import PYTHON
 
 TIMEOUT = 120  # seconds
 MEMORY = 4_000_000_000  # bytes; macOS doesn't enforce limits on a process, so it is watched from here
@@ -36,9 +36,11 @@ class JobError(Exception):
 
 def _environment(scratch: Path) -> dict[str, str]:
     """Nothing from the user's own environment, which can hold keys."""
-    keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "SYSTEMROOT") if k in os.environ}
-    return keep | {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch), "XDG_CACHE_HOME": str(scratch),
-                   "PYTHONDONTWRITEBYTECODE": "1"}
+    keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "SYSTEMROOT", "PROCESSOR_ARCHITECTURE") if k in os.environ}
+    path, own = "/usr/bin:/bin", ["HOME", "TMPDIR", "XDG_CACHE_HOME"]
+    if os.name == "nt":
+        path, own = rf"{os.environ['SYSTEMROOT']}\System32", [*own, "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+    return keep | {"PATH": path, "PYTHONDONTWRITEBYTECODE": "1"} | dict.fromkeys(own, str(scratch))
 
 
 class Worker:
@@ -54,19 +56,21 @@ class Worker:
             self.out.mkdir()
             # A library scans every font on the system unless it finds its list. We draw no text with it.
             (self.scratch / "ezdxf").mkdir()
-            (self.scratch / "ezdxf" / "font_manager_cache.json").write_text('{"version": 2, "font-faces": []}')
-            command = [sys.executable, "-I", "-m", "xeode3d.worker", *(["--warm"] if warm else [])]
-            command, self.isolation = sandbox.wrap(command, self.scratch, self.readable)
+            (self.scratch / "ezdxf" / "font_manager_cache.json").write_text('{"version": 2, "font-faces": []}', encoding="utf-8")
+            command = [*PYTHON, "-m", "xeode3d.worker", *(["--warm"] if warm else [])]
             with open(self.prints, "wb") as prints:
-                self.process = subprocess.Popen(command, cwd=self.scratch, env=_environment(self.scratch), stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE, stderr=prints, start_new_session=True)
+                self.process, self.isolation = sandbox.start(command, self.scratch, self.readable, _environment(self.scratch), prints)
         except BaseException:
-            shutil.rmtree(self.scratch, ignore_errors=True)
+            clear(self.scratch)
             raise
 
     def job(self, job: dict) -> bytes:
         """A job as one line, with the places this worker may use."""
         return json.dumps(job | {"out": str(self.out), "scratch": str(self.scratch), "readable": self.readable}).encode() + b"\n"
+
+    @property
+    def not_begun(self) -> bool:
+        return self.process.returncode == sandbox.NOT_BEGUN
 
     def close(self) -> None:
         if self.process.poll() is None:
@@ -75,7 +79,20 @@ class Worker:
         for pipe in (self.process.stdin, self.process.stdout):
             with suppress(OSError):
                 pipe.close()
-        shutil.rmtree(self.scratch, ignore_errors=True)
+        if not isinstance(self.process, subprocess.Popen):  # Windows keeps its sandbox until this
+            self.process.close()
+        clear(self.scratch)
+
+
+def _work(worker: Worker, job: dict, timeout: float, memory: int, progress) -> list[str]:
+    """Let it do the job. Returns why it was stopped, if it was."""
+    stopped: list[str] = []
+    threading.Thread(target=_watch, args=(worker, timeout, memory, stopped, progress), daemon=True).start()
+    talk = threading.Thread(target=worker.process.communicate, args=(worker.job(job),), daemon=True)
+    talk.start()
+    while talk.is_alive():  # in short steps, since Windows doesn't stop a longer wait for Ctrl-C
+        talk.join(.1)
+    return stopped
 
 
 @contextmanager
@@ -85,15 +102,18 @@ def run(job: dict, *, readable=(), timeout: float = TIMEOUT, memory: int = MEMOR
     progress: called with that folder about ten times a second while the job runs."""
     worker = worker or Worker(readable)
     try:
-        stopped = []
-        threading.Thread(target=_watch, args=(worker, timeout, memory, stopped, progress), daemon=True).start()
-        worker.process.communicate(worker.job(job))
+        stopped = _work(worker, job, timeout, memory, progress)
+        for _ in range(2):
+            if worker.not_begun:
+                worker.close()
+                worker = Worker(readable)
+                stopped = _work(worker, job, timeout, memory, progress)
         drop_links(worker.out)  # what a design's code leaves must not lead whoever takes it over to another file
         try:
-            result = json.loads((worker.out / "result.json").read_text())
+            result = json.loads((worker.out / "result.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             reading = job["do"] == "convert"  # then what was printed could repeat what the file says
-            printed = "" if reading else worker.prints.read_text(errors="replace").strip()
+            printed = "" if reading else worker.prints.read_text(encoding="utf-8", errors="replace").strip()
             result = {"error": {"cause": stopped[0] if stopped else "the geometry kernel crashed", "fix": (ADVICE_READING if reading else ADVICE)[not stopped], "detail": printed[-MAX_PRINT:]}}
             if not stopped and worker.process.returncode == 1 and "Traceback (most recent call last)" in printed:
                 result["error"] |= {"cause": f"xeode3d has a fault of its own here: {printed.rsplit(chr(10), 1)[-1]}", "fix": "the design may be right; do the same in another way, and tell the user about this fault"}
@@ -142,7 +162,8 @@ def footprint(process: psutil.Process) -> int:
         usage = (ctypes.c_uint64 * 64)()  # rusage_info_v4 in <sys/resource.h>: a 16-byte id, then counters
         if ctypes.CDLL(None).proc_pid_rusage(process.pid, 4, ctypes.byref(usage)) == 0:
             return usage[2 + 28]  # ri_lifetime_max_phys_footprint
-    return process.memory_info().rss
+    memory = process.memory_info()
+    return memory.peak_pagefile if os.name == "nt" else memory.rss
 
 
 def end(process: subprocess.Popen) -> None:
@@ -160,7 +181,7 @@ def _watch(worker: Worker, timeout: float, memory: int, stopped: list, progress,
         watched = psutil.Process(process.pid)
         while process.poll() is None:
             used = footprint(watched)
-            for child in watched.children():
+            for child in watched.children(recursive=True):
                 with suppress(psutil.Error):  # it may have ended just now
                     used += footprint(child)
             worker.peak = max(worker.peak, used)

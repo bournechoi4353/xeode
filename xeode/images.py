@@ -7,6 +7,7 @@ import re
 import struct
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 KINDS = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp", ".gif": "gif"}
@@ -28,21 +29,36 @@ def load(path: Path, limit: int, tmp: Path) -> dict:
         kind = "jpeg" if kind == "jpeg" else "png"
         tmp.mkdir(exist_ok=True, mode=0o700)
         small = tmp / f"image.{kind}"
-        done = subprocess.run(["/usr/bin/sips", "-s", "format", kind, "-Z", str(limit), str(path), "--out", str(small)],
-                              capture_output=True)
-        if done.returncode == 0 and small.exists():
+        if _shrink(path, kind, limit, small):
             path = small
     data = base64.b64encode(path.read_bytes()).decode()
     return {"type": "input_image", "image_url": f"data:image/{kind};base64,{data}", "detail": "auto"}
 
 
+def _shrink(path: Path, kind: str, limit: int, small: Path) -> bool:
+    """Save a picture with at most `limit` pixels a side. Returns whether it worked."""
+    if sys.platform == "darwin":
+        done = subprocess.run(["/usr/bin/sips", "-s", "format", kind, "-Z", str(limit), str(path), "--out", str(small)], capture_output=True)
+        return done.returncode == 0 and small.exists()
+    from PIL import Image, ImageOps  # macOS brings its own tool, which is quicker to start
+    with suppress(OSError, ValueError, Image.DecompressionBombError), Image.open(path) as picture:
+        turned = ImageOps.exif_transpose(picture)  # as a phone was held
+        turned.thumbnail((limit, limit))
+        turned.convert("RGB" if kind == "jpeg" else "RGBA").save(small, kind)
+        return True
+    return False
+
+
 def size(path: Path) -> int:
-    """The longer side in pixels, or 0 where there is nothing to measure it with."""
-    if sys.platform != "darwin":
-        return 0
-    out = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
-                         capture_output=True, text=True).stdout
-    return max((int(n) for n in re.findall(r"pixel(?:Width|Height): (\d+)", out)), default=0)
+    """The longer side in pixels, or 0 if that can't be told."""
+    if sys.platform == "darwin":
+        out = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+                             capture_output=True, encoding="utf-8", errors="replace").stdout
+        return max((int(n) for n in re.findall(r"pixel(?:Width|Height): (\d+)", out)), default=0)
+    from PIL import Image
+    with suppress(OSError, ValueError, Image.DecompressionBombError), Image.open(path) as picture:
+        return max(picture.size)
+    return 0
 
 
 def tokens(part: dict) -> int:

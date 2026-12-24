@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from conftest import completed, message
+from conftest import completed, contained, message
 from prompt_toolkit.document import Document
 from test_agent import BIG, FakeUI, call, make, outputs, patch, root  # noqa: F401
 
@@ -18,7 +18,7 @@ from xeode import cli, codemap, commands, insight, sandbox, themes
 from xeode.agent import Stopped
 from xeode.api import ApiError
 from xeode.cli import App
-from xeode.config import Config, home
+from xeode.config import WINDOWS, Config, home
 from xeode.context import text_of
 from xeode.credentials import MemoryStore
 from xeode.journal import UndoConflict
@@ -26,8 +26,6 @@ from xeode.output import estimate
 from xeode.prompt import Complete, match_files
 from xeode.session import Session
 from xeode.ui import Terminal
-
-mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs the macOS sandbox")
 
 
 def edit(old, new, n=1):
@@ -146,7 +144,7 @@ def test_rewind_restores_settings_the_model_was_told(root):
 # -- plan mode, checks and side questions -------------------------------------
 
 
-@mac
+@contained
 def test_plan_mode_is_read_only(root):
     agent, api = make(root, completed(patch("*** Update File: a.py\n-x1 = 1\n+x1 = 2"),
                                       call("run", 2, command="echo hi > new.txt; head -1 a.py")),
@@ -171,7 +169,7 @@ def test_plan_mode_survives_a_summary(root):
     assert "Plan mode is on" in json.dumps(api.bodies[2]["input"])
 
 
-@mac
+@contained
 def test_check_reports_only_failures(root):
     agent, api = make(root, completed(message("no edit")), edit(1, 2), completed(message("done?")), edit(2, 3, 2),
                       completed(message("fixed")))
@@ -184,7 +182,7 @@ def test_check_reports_only_failures(root):
     assert "automatic check" not in text_of(api.bodies[4]["input"][-1])
 
 
-@mac
+@contained
 @pytest.mark.parametrize("check, good", [
     ("cat a.py | grep -q nothing | tail -3", False), ("echo '1 failed, 2 passed in 0.01s'; true", False),
     ("yes 'all is well' | head -3", True), ("echo '2 passed, 1 xfailed in 0.01s' | tail -1", True)])
@@ -194,7 +192,7 @@ def test_check_sees_through_pipes(root, check, good):
     assert agent.turn("edit") == ("a" if good else "b") and len(api.bodies) == (2 if good else 3)
 
 
-@mac
+@contained
 def test_check_stops_after_its_retries(root):
     agent, api = make(root, edit(1, 2), completed(message("a")), edit(2, 3, 2), completed(message("b")), check_retries=1)
     agent.check_path.write_text("false")
@@ -229,7 +227,7 @@ def test_mentions_attach_files_and_ranges(root):
 
 
 def test_a_3d_model_is_not_sent_as_pages_of_numbers(root, monkeypatch):
-    (root / "my motor.STEP").write_text("ISO-10303-21;\n" + "#1 = CARTESIAN_POINT('',(0.,0.,0.));\n" * 5_000)
+    (root / "my motor.STEP").write_bytes(b"ISO-10303-21;\n" + b"#1 = CARTESIAN_POINT('',(0.,0.,0.));\n" * 5_000)
     monkeypatch.setattr("shutil.which", lambda name, **_: f"/bin/{name}")
     agent, api = make(root, completed(message("ok")))
     agent.turn('make a bracket for @"my motor.STEP"')
@@ -248,7 +246,6 @@ def test_mentioned_secrets_and_outside_files_still_ask(root, tmp_path):
     assert len(agent.ui.asked) == 2 and "hunter2" not in json.dumps(api.bodies) and len(api.bodies[0]["input"]) == 3
 
 
-@mac
 def test_large_images_are_shrunk(root):
     png(root / "big.png", 1500), png(root / "small.png", 40)
     agent, api = make(root, completed(message("ok")))
@@ -326,7 +323,8 @@ def test_custom_commands(root, tmp_path):
     (folder / "review.md").write_text("Review it.")
     (folder / "undo.md").write_text("not the built-in")
     (tmp_path / "secret.md").write_text("private")
-    (folder / "leak.md").symlink_to(tmp_path / "secret.md")
+    if not WINDOWS:
+        (folder / "leak.md").symlink_to(tmp_path / "secret.md")
     found = commands.load(root)
     assert set(found) == {"fix-it", "review", "undo"} and found["fix-it"].about == "Fix an issue (project)"
     assert found["fix-it"].fill('12 "a b"') == 'Fix 12 in a b. All: 12 "a b". Costs $10.'
@@ -341,9 +339,10 @@ def test_custom_commands(root, tmp_path):
 def test_shell_output_is_shared_only_when_asked(root, capfd):
     agent, api = make(root, completed(message("ok")))
     app = app_for(agent)
-    app.shell("!echo unshared; touch made")
+    app.shell("!mkdir made")
+    app.shell("!echo unshared")
     assert (root / "made").exists() and not agent.context.entries
-    app.shell("!!echo shared; exit 3")
+    app.shell("!!echo shared&& exit 3" if WINDOWS else "!!echo shared; exit 3")
     assert "unshared" in (out := capfd.readouterr().out) and "shared" in out
     agent.turn("why?")
     assert "exit 3\nshared" in json.dumps(api.bodies[0]["input"]).replace("\\n", "\n")
@@ -395,11 +394,11 @@ SQLITE = ("import os, sqlite3, tempfile; os.chdir(tempfile.mkdtemp()); "
           "sqlite3.connect('x.db').execute('create table t (a)'); print('made')")
 
 
-@mac
+@contained
 @pytest.mark.parametrize("command, wanted", [
     ("cat a.py", "x1 = 1"),
-    (f"{sys.executable} -m pytest -q -p no:cacheprovider test_one.py", "1 passed"),
-    (f'{sys.executable} -c "{SQLITE}"', "made"),
+    (f"{sys.executable.replace(os.sep, '/')} -m pytest -q -p no:cacheprovider test_one.py", "1 passed"),
+    (f'{sys.executable.replace(os.sep, "/")} -c "{SQLITE}"', "made"),
     ('cd "$(mktemp -d)" && echo hi > f && cat f && pwd -P', "xeode-"),
     ('f=$(mktemp) && echo hi > "$f" && cat "$f"', "hi"),
     ("sh -c 'echo out; echo err >&2'", "out\nerr"),
@@ -412,7 +411,7 @@ def test_ordinary_commands_work(root, command, wanted):
     assert status == "exit 0" and wanted in text, text
 
 
-@mac
+@contained
 def test_long_and_endless_output_and_leftover_processes(root):
     agent, _ = make(root)
     status, text = agent.tools.execute("seq 1 60000", 30)
@@ -503,7 +502,6 @@ def test_even_a_design_cannot_fill_the_context_by_mistake(toolbox):
     assert "left out" in said and "full output" in said and 50_000 < estimate(said) < 62_000
 
 
-@mac
 def test_pictures_for_a_design_are_larger(toolbox):
     from xeode import context, images
     drawing(toolbox.root / "sketch.png", 3000, 1500)
@@ -596,7 +594,7 @@ def test_the_receipt_leaves_out_what_is_next_to_nothing(root):  # noqa: F811
 
 def test_piped_text_is_read(root, monkeypatch, tmp_path):  # noqa: F811
     ui, read = Terminal(interactive=False), lambda file: (monkeypatch.setattr(sys, "stdin", file), cli.piped(ui))[1]
-    (tmp_path / "log").write_text("first\nlast\n")
+    (tmp_path / "log").write_bytes(b"first\nlast\n")
     assert read(open(tmp_path / "log")) == "first\nlast" and read(open(os.devnull)) == ""
     there, here = os.pipe()
     os.write(here, b"from a pipe")
@@ -616,7 +614,7 @@ def test_a_run_without_a_user_says_what_it_may_not_do(root):  # noqa: F811
 def test_inspect_shows_what_would_be_sent(root, monkeypatch, capsys):  # noqa: F811
     with monkeypatch.context() as patched:
         patched.chdir(root)
-        patched.setattr(cli, "KeychainStore", MemoryStore)  # signed out, and with nothing to send with
+        patched.setattr(cli, "system_store", MemoryStore)  # signed out, and with nothing to send with
         patched.setattr(cli.httpx, "Client", lambda **_: None)
         assert cli.main(["--inspect-prompt", "explain @a.py", "--model", "gpt-6.2-test"]) == 0
     out, err = capsys.readouterr()

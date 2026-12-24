@@ -1,6 +1,7 @@
 """The tools the model can call. Each returns a short string; errors are strings too."""
 from __future__ import annotations
 
+import contextlib
 import difflib
 import fnmatch
 import hashlib
@@ -8,18 +9,18 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ContextManager, Protocol
 
-from . import git, images, sandbox, viewer
+from . import git, images, sandbox, viewer, windows
 from . import patch as patches
-from .config import Config, home, log_error, write_atomic
+from .config import WINDOWS, Config, home, is_link, log_error, write_atomic
 from .context import arguments, text_of, typed
-from .journal import GIT, Journal, State, UndoConflict, git_root
+from .journal import GIT, Journal, Snapshot, State, git_root
 from .output import MAX_LINE, clean, clip_line, estimate, preview, shows_files, shows_failures
 from .session import Failures, Session
 
@@ -37,6 +38,7 @@ VIEWER = re.compile(r"^viewer wanted: (.+)$", re.M)  # and that the user should 
 # A write that the sandbox refused. Models are used to /tmp from other tools, and a small one took this for the user's no.
 TMP_REFUSED = re.compile(r"^(?=.*operation not permitted).*(?<![\w./-])/(?:private/)?tmp/", re.I | re.M)
 MAX_MATCHES, MAX_PER_FILE, MAX_FILES = 60, 12, 150
+BOM = "\ufeff"  # an invisible mark that some programs on Windows put at the start of a text
 
 # Work on a 3D design isn't held back to save tokens. These sizes only keep a slip, such as printing a whole mesh, from filling the context.
 DESIGN = re.compile(r"\bxeode3d\b")
@@ -85,6 +87,7 @@ class Toolbox:
         self.shown: list[dict] = []  # pictures that go with the latest result
         self.refused = False  # whether something wasn't allowed in this turn
         self.shrunk: list[str] = []  # pictures the user sent that the model hasn't seen at full size
+        self._said = False  # whether the user knows that commands can't be contained here
 
     @property
     def planning(self) -> bool:
@@ -139,12 +142,17 @@ class Toolbox:
         # Without the second sentence, a small model wouldn't do it either when the user asked for it again.
         return self._refused(f"the user declined {what}{why}" + (". If they ask for it again later, do it" if why != ABSENT else ""))
 
+    def _path(self, name: str) -> Path:
+        """What a name in the project or a full path stands for."""
+        name = os.path.expanduser(name)
+        return self.root / (windows.path_of(name) if WINDOWS else name)
+
     def _readable(self, name: str) -> Path:
         if saved := self.session.resolve(name):
             if not saved.exists():
                 raise ToolError(f"{name} doesn't exist")
             return saved
-        path = Path(os.path.realpath(self.root / os.path.expanduser(name)))
+        path = Path(os.path.realpath(self._path(name)))
         if home().resolve() in path.parents:
             raise ToolError("xeode's own files are off limits")
         reason = None if self._inside(path) else "outside the project"
@@ -157,26 +165,30 @@ class Toolbox:
         return path
 
     def _writable(self, name: str) -> Path:
-        path = self.root / name
+        path = self._path(name)
         real = Path(os.path.realpath(path.parent)) / path.name
+        if WINDOWS and real.exists() and not is_link(real):
+            real = Path(os.path.realpath(real))  # a name can also be written in short, as in GIT~1
         if not self._inside(real) or real == self.root:
             raise ToolError(f"{name} is outside the project")
         if any(part.lower() == ".git" for part in real.relative_to(self.root).parts):
             raise ToolError(f"{name}: git's own files can't be edited")
-        if real.is_symlink():
+        if is_link(real):
             raise ToolError(f"{name} is a symlink; edit its target instead")
         if real.is_dir():
             raise ToolError(f"{name} is a directory")
         return real
 
     def _name(self, path: Path) -> str:
-        return str(path.relative_to(self.root)) if self._inside(path) else str(path)
+        return (path.relative_to(self.root) if self._inside(path) else path).as_posix()
 
     @staticmethod
     def _text(path: Path, *, exact: bool = False) -> str:
         if path.stat().st_size > MAX_FILE:
             raise ToolError("file is too large to read; use run with a filter")
         data = path.read_bytes()
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff") and not exact:  # as PowerShell writes it
+            return data.decode("utf-16", "replace")
         if b"\0" in data[:8000]:
             raise ToolError("binary file")
         try:
@@ -185,6 +197,11 @@ class Toolbox:
             if exact:  # writing back a lossy copy would corrupt it
                 raise ToolError(f"{path.name} isn't UTF-8 text, so it can't be patched") from None
             return data.decode("utf-8", "replace")
+
+    @staticmethod
+    def _lines(text: str) -> list[str]:
+        """The lines of a text without what the model doesn't need to see: how they end, and a mark at the start."""
+        return [line.removesuffix("\r") for line in text.removeprefix(BOM).split("\n")]
 
     # -- read -------------------------------------------------------------
 
@@ -201,7 +218,7 @@ class Toolbox:
             how = f"`xeode3d -C DIR import {shlex.quote(path)}` brings it into the design in DIR and tells what is in it" if sandbox.which("xeode3d") else "give line numbers to see its text"
             return f"{path} is a 3D model or a drawing, {target.stat().st_size / 1000:,.0f} kB; {how}"
         text = self._text(target)
-        lines = text.split("\n")
+        lines = self._lines(text)
         if lines[-1] == "":
             lines.pop()
         total = len(lines)
@@ -254,10 +271,10 @@ class Toolbox:
             return output
 
         def attach(match: re.Match) -> str:
-            path = Path(os.path.realpath(self.root / match[1]))
-            if not self._inside(path) or not path.is_file():
-                return match[0]
             try:
+                path = Path(os.path.realpath(self._path(match[1])))
+                if not self._inside(path) or not path.is_file():
+                    return match[0]
                 return self._look(self._name(path), path)
             except (ToolError, OSError, ValueError):
                 return match[0]
@@ -283,7 +300,7 @@ class Toolbox:
             return
         began = time.monotonic()
         with self.ui.busy("Getting 3D ready, about a minute, just once"):
-            text, status = self._watch([program, "setup"], SETUP_TIMEOUT, viewer.environment(), None, "", home())
+            text, status = self._watch(sandbox.Command([program, "setup"]), SETUP_TIMEOUT, viewer.environment(), None, home())
         if status == "exit 0":
             self.ui.activity(f"the 3D mode is ready, {time.monotonic() - began:.0f}s")
         else:
@@ -292,7 +309,10 @@ class Toolbox:
 
     def _design(self, name: str) -> str:
         """Show the user a design. Returns what to tell the model."""
-        path = Path(os.path.realpath(self.root / name))
+        try:
+            path = Path(os.path.realpath(self._path(name)))
+        except ValueError:
+            path = Path(name)
         if not self._inside(path) or not path.is_dir():
             return "the viewer only shows designs inside the project"
         if self.planning:
@@ -353,7 +373,7 @@ class Toolbox:
             if base != file and is_sensitive(file):
                 continue
             try:
-                lines = self._text(file).split("\n")
+                lines = self._lines(self._text(file))
             except (ToolError, OSError):
                 continue
             hits = [i for i, line in enumerate(lines) if regex.search(line)]
@@ -377,10 +397,10 @@ class Toolbox:
 
     # -- patch ------------------------------------------------------------
 
-    def _checkpoint(self) -> None:
-        """One git checkpoint per turn, before the first change."""
+    def _checkpoint(self, made: Snapshot | None = None) -> None:
+        """One git checkpoint per turn, before the first change. made: a snapshot from just now."""
         if self._checkpointed != self.journal.turn:
-            self.journal.checkpoint("start")
+            self.journal.checkpoint("start", made)
             self._checkpointed = self.journal.turn
 
     def _patch_and_check(self, text: str) -> str:
@@ -416,7 +436,7 @@ class Toolbox:
         """Files a Replace In section covers: the project's own text files, never secrets or links. `new` ones aren't on disk yet."""
         fits = lambda name: any(fnmatch.fnmatch(name, g) or fnmatch.fnmatch(name, g.replace("**/", ""))
                                 for g in glob.replace(" ", "").split(","))
-        return [f for f in [*self.files(self.root), *new] if fits(self._name(f)) and not is_sensitive(f) and not f.is_symlink()]
+        return [f for f in [*self.files(self.root), *new] if fits(self._name(f)) and not is_sensitive(f) and not is_link(f)]
 
     def patch(self, text: str) -> str:
         if self.planning:
@@ -457,7 +477,7 @@ class Toolbox:
             if change.kind == "add":
                 if old is not None:
                     raise ToolError(f"{change.path} already exists; use Update File")
-                put(path, change.content)
+                put(path, change.content.replace("\n", "\r\n") if path.suffix.lower() in (".bat", ".cmd") else change.content)  # Windows misreads others
                 continue
             if old is None:
                 raise ToolError(f"{change.path} doesn't exist")
@@ -520,28 +540,40 @@ class Toolbox:
         usual = DESIGN_TIMEOUT if DESIGN.search(command) else self.config.command_timeout
         timeout = max(1, min(int(timeout) or usual, 1800))
         asked, command = command, self._scratch(command)
-        lender = git.Lender(command, self.root) if network else None
-        question = f"Run{f' WITH NETWORK ACCESS{lender.said}' if lender else ''}: {command}"
+        loose = self.loose()
+        lender = git.Lender(command, self.root) if network and not loose else None
+        question = f"Run{f' WITH NETWORK ACCESS{lender.said}' if lender else ' WITHOUT A SANDBOX' if loose else ''}: {command}"
         if self.planning:
             question += "\n(plan mode: it can't change project files)"
         elif not self.journal.is_git:
             question += "\n(not a git repo, so /undo can't reverse what commands change)"
         # In auto mode the user can allow the network as a whole, but not for a command that gets a login.
         key = "network" if lender and not lender.said and self.ui.auto else f"run:{network}:{self.planning}:{command}"
-        ok, why = self.ui.confirm(question, key=key, auto=not network)
+        ok, why = self.ui.confirm(question, key=key, auto=not network and not loose)
         if not ok and why == ABSENT:  # nobody said no, so this shouldn't end the work
             raise self._refused("not run: nobody is here to allow " + (
-                "the network. Do the work without network=true, and say at the end what that left unchecked" if self.ui.auto
+                "the network. Do the work without network=true, and say at the end what that left unchecked" if self.ui.auto and not loose
                 else "commands. Use read and search to look at files"))
         if not ok:
             raise self._declined("this command", why)
         status, text = self.execute(command, timeout, bool(network), lender, whole)
         return status, text if command == asked else _told(text, ["/tmp is closed, so $TMPDIR was used in its place"])
 
+    def loose(self) -> bool:
+        """Whether commands can't be contained on this computer. Each one needs the user's yes then, also in auto mode."""
+        if not (why := sandbox.missing()):
+            return False
+        if self.planning:
+            raise ToolError("plan mode is on, and on this computer nothing could keep a command from changing files; use read and search")
+        if not self._said:
+            self._said = True
+            self.ui.warn(f"Commands can't run in a sandbox here, so xeode asks before each one: {why}.")
+        return True
+
     def _scratch(self, command: str) -> str:
         """Small models write a script to /tmp to run it, and took the sandbox's no for the end of the work. So it goes to the chat's own folder,
-        unless the user asked for something in /tmp: then they would look for it there."""
-        if any(typed(e.item) and sandbox.wants_tmp(text_of(e.item)) for e in self.session.context.entries):
+        unless the user asked for something in /tmp: then they would look for it there. On Windows nothing is left of /tmp after a command."""
+        if not WINDOWS and any(typed(e.item) and sandbox.wants_tmp(text_of(e.item)) for e in self.session.context.entries):
             return command
         return sandbox.scratch(command, self.session.tmp, self.config.writable_paths)
 
@@ -550,36 +582,40 @@ class Toolbox:
 
         whole: this is a check, so all of a pipe has to end well. A shell only tells about its last command, and that of `pytest | tail` never fails."""
         # Only a command that uses git may change its settings, and only where all that it starts can be ended before they are checked.
+        # On Windows they are checked after every command, because the rules there can't name folders that don't exist yet.
         making, tracked = bool(git.MAKES.search(command)), self.journal.is_git
-        mark = sandbox.new_mark() if (making or git.CALL.search(command)) and not self.planning else ""
-        own = git.data_of(self.root)
-        settings = git.Settings(self.root, own, making) if mark else None
-        try:
-            args = sandbox.command("set -o pipefail\n" * whole + command, self.root, self.session.tmp, private=home(), network=network, writable=self.config.writable_paths,
-                                   readonly=self.planning, data=own, making=making and bool(mark), ssh=bool(lender and lender.ssh), mark=mark)
-        except sandbox.SandboxUnavailable as e:
-            raise ToolError(str(e))
+        changing = making or bool(git.CALL.search(command))
+        mark = sandbox.new_mark() if (changing or WINDOWS) and not self.planning and not sandbox.missing() else ""
+        self.session.tmp.mkdir(exist_ok=True, mode=0o700)  # the system may tidy it away
+        with ThreadPoolExecutor(1) as beside:  # on Windows, each of the two takes about 80 ms
+            before = beside.submit(self.journal.snapshot)
+            own = git.data_of(self.root)
+            settings = git.Settings(self.root, own, making or WINDOWS) if mark else None
+            closed, held = settings.closed(changing, making) if settings else ([], [])
+            try:
+                contained = sandbox.command("set -o pipefail\n" * whole + command, self.root, self.session.tmp, private=home(), network=network, writable=self.config.writable_paths, readable=self.config.readable_paths,
+                                            readonly=self.planning, data=own, making=making and bool(mark), ssh=bool(lender and lender.ssh), mark=mark, closed=closed, held=held)
+            except sandbox.SandboxUnavailable as e:
+                raise ToolError(str(e))
+        before = before.result()
+        self._checkpoint(before)
         if DESIGN.search(command):
             self.prepare_design()
             if self.session.settings.get("designed") != self.journal.turn:
                 self.session.set(designed=self.journal.turn, design_began=self.session.settings.get("design_began") or self.journal.turn)
-        self.session.tmp.mkdir(exist_ok=True, mode=0o700)  # the system may tidy it away
-        self._checkpoint()
-        before, began, notes = self.journal.snapshot(), time.monotonic(), []
+        began, notes = time.monotonic(), []
         try:
             with self.ui.busy(f"Running {clip_line(command, 60)}"):
-                text, status = self._execute(args, timeout, lender, mark)
+                text, status = self._execute(contained, timeout, network, lender)
         finally:
             if settings:
                 notes = settings.check()  # before the journal, which uses git too
             if making:
                 self.journal.look()
-            missed, after = set(self.journal.unsaved), self.journal.snapshot()
-            try:
-                self.journal.record_trees(before, after)
-            except (subprocess.SubprocessError, UndoConflict):
-                after = None
-            if tracked and not (before and after):
+            missed, recorded = set(self.journal.unsaved), None
+            with contextlib.suppress(subprocess.SubprocessError):
+                recorded = self.journal.record_since(before)
+            if tracked and recorded is None:
                 self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")
             elif left := sorted(self.journal.unsaved - missed):
                 self.ui.warn(f"/undo won't cover {', '.join(left[:5])}{' and more' * (len(left) > 5)}, because git can't save {'it' if len(left) == 1 else 'them'}.")
@@ -588,7 +624,7 @@ class Toolbox:
             for line in clean(text).split("\n")[-5:]:
                 self.ui.activity(f"  {line}")
             notes += lender.advice(text) if lender else []
-        if TMP_REFUSED.search(text.replace(str(self.root), "")):
+        if not WINDOWS and TMP_REFUSED.search(text.replace(str(self.root), "")):
             notes.append("that was the sandbox, not the user. Write to $TMPDIR or the project in place of /tmp")
         for note in notes:
             self.ui.activity(f"  {note}")
@@ -618,19 +654,17 @@ class Toolbox:
             found = None
         lender.grant(wish, found)
 
-    def _execute(self, args: list[str], timeout: int, lender: git.Lender | None, mark: str) -> tuple[str, str]:
-        env = sandbox.environment(self.session.tmp)
+    def _execute(self, command: sandbox.Command, timeout: int, network: bool, lender: git.Lender | None) -> tuple[str, str]:
+        env = sandbox.environment(self.session.tmp, network)
         if not lender:
-            return self._watch(args, timeout, env, None, mark)
+            return self._watch(command, timeout, env, None)
         with lender:
-            text, status = self._watch(args, timeout, lender.environment(env, self.session.tmp), lender, mark)
+            text, status = self._watch(command, timeout, lender.environment(env, self.session.tmp), lender)
         return lender.hide(text), status
 
-    def _watch(self, args: list[str], timeout: int, env: dict[str, str], lender: git.Lender | None, mark: str, where: Path | None = None) -> tuple[str, str]:
+    def _watch(self, command: sandbox.Command, timeout: int, env: dict[str, str], lender: git.Lender | None, where: Path | None = None, tries: int = 3) -> tuple[str, str]:
         # A pipe, not a file: the sandbox can't touch ~/.xeode, which broke cat and pytest when output went there.
-        process = subprocess.Popen(args, cwd=where or self.root, env=env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+        process = command.start(where or self.root, env)
         output, status = bytearray(), ""
 
         def collect():
@@ -653,18 +687,16 @@ class Toolbox:
                 if len(output) > MAX_OUTPUT:
                     status = "stopped: too much output"
                     break
-                time.sleep(0.02)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(0.05)
         finally:
-            # Also ends anything the command left running in the background.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            process.wait()
-            if mark and not sandbox.end_all(mark):
+            if not process.end():  # with anything the command left running in the background
                 self.ui.warn("Something that command started is still running and couldn't be stopped. Look at .git/config before you use git.")
-        reader.join(2)  # a process that left the group can hold the pipe open
-        return bytes(output).decode("utf-8", "replace"), status or f"exit {process.returncode}"
+            reader.join(2)  # a process that left the group can hold the pipe open
+            process.close()
+        if process.returncode == windows.NOT_BEGUN and tries > 1:
+            return self._watch(command, timeout, env, lender, where, tries - 1)
+        return sandbox.text(bytes(output)), status or f"exit {process.returncode}"
 
     # -- memory -----------------------------------------------------------
 

@@ -1,11 +1,17 @@
 import os
+import socket
 import subprocess
-import sys
+import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from conftest import PYTHON, contained, link, mac, pc, program, sh, unlink
 
-from xeode import sandbox
+from xeode import sandbox, windows
+from xeode import git as settings
+from xeode.config import WINDOWS
 from xeode.journal import Journal, UndoConflict, git_root
 
 
@@ -74,7 +80,7 @@ def test_command_changes_are_undone(repo, tmp_path):
     before = journal.snapshot()
     (repo / "a.txt").unlink()
     (repo / "made.txt").write_text("x")
-    assert sorted(journal.record_trees(before, journal.snapshot())) == ["a.txt", "made.txt"]
+    assert sorted(journal.record_since(before)) == ["a.txt", "made.txt"]
     Journal(repo, tmp_path / "j", "s").undo()  # survives a restart
     assert (repo / "a.txt").exists() and not (repo / "made.txt").exists()
 
@@ -86,7 +92,10 @@ def test_links_and_folders_come_back(repo, tmp_path, script):
     (repo / "work").write_text("mine\n")
     (repo / "d").mkdir()
     (repo / "d/x").write_text("x\n")
-    (repo / "link").symlink_to("a.txt")
+    if not WINDOWS:
+        (repo / "link").symlink_to("a.txt")
+    elif "ln" in script or "link" in script or "chmod" in script:
+        pytest.skip("on Windows, commands make no links, and files have no such rights")
 
     def look():
         kind = lambda p: os.readlink(p) if p.is_symlink() else (p.read_text(), os.access(p, os.X_OK)) if p.is_file() else "folder"
@@ -94,9 +103,9 @@ def test_links_and_folders_come_back(repo, tmp_path, script):
     journal, was = Journal(repo, tmp_path / "j", "s"), look()
     journal.begin_turn()
     before = journal.snapshot()
-    subprocess.run(script, shell=True, cwd=repo, check=True)
+    sh(script, repo)
     now = look()
-    assert journal.record_trees(before, journal.snapshot()) and now != was
+    assert journal.record_since(before) and now != was
     assert journal.undo() and look() == was
     assert journal.redo() and look() == now
 
@@ -114,8 +123,8 @@ def test_an_undo_keeps_what_git_ignored(repo, tmp_path, script, changed):
     journal = Journal(repo, tmp_path / "j", "s")
     journal.begin_turn()
     before = journal.snapshot()
-    subprocess.run(script, shell=True, cwd=repo, check=True, capture_output=True)
-    assert sorted(journal.record_trees(before, journal.snapshot())) == changed
+    sh(script, repo)
+    assert sorted(journal.record_since(before)) == changed
     (repo / "a.txt").write_text("mine")  # an undo has nothing to do with it
     assert journal.undo() == changed and (repo / ".gitignore").read_text() == ".env\nbuild/\n"
     assert [(repo / name).read_text() for name in (".env", "build/x", "a.txt")] == ["KEY=1", "built", "mine"]
@@ -126,11 +135,59 @@ def test_a_change_in_the_same_second(repo, tmp_path):
     journal, began = Journal(repo, tmp_path / "j", "s"), 0
     while int(time.time()) != began:
         began = int(time.time())
-        (repo / "a.txt").write_text(f"limit = {began % 5}\n")
+        (repo / "a.txt").write_text(f"limit = {began % 5}\n", newline="\n")
         git(repo, "commit", "-qam", "limit")
-        (repo / "a.txt").write_text("limit = 9\n")
+        (repo / "a.txt").write_text("limit = 8\n", newline="\n")
+        first = journal.snapshot()  # git writes that one's index now, and
+        (repo / "a.txt").write_text("limit = 9\n", newline="\n")
     time.sleep(1.05 - time.time() % 1)
-    assert git(repo, "show", f"{journal.snapshot().tree}:a.txt") == "limit = 9\n"
+    second = journal.snapshot(first)
+    assert [git(repo, "show", f"{journal.tree(one)}:a.txt") for one in (first, second, journal.snapshot())] == ["limit = 8\n", "limit = 9\n", "limit = 9\n"]
+
+
+def test_few_programs_start_around_a_command(repo, tmp_path, monkeypatch):
+    """On Windows each one takes about 40 ms."""
+    journal, began = Journal(repo, tmp_path / "j", "s"), []
+
+    class Counted(subprocess.Popen):
+        def __init__(self, args, **more):
+            began.append(args)
+            super().__init__(args, **more)
+    os.utime(repo / "a.txt", (10**9, 10**9))  # git looks twice at a file that is as new as its index
+    git(repo, "add", "-A")
+    monkeypatch.setattr(subprocess, "Popen", Counted)
+    assert journal.record_since(journal.snapshot()) == [] and len(began) == 3
+    began.clear()
+    before = journal.snapshot()
+    for i in range(70):
+        (repo / f"{i}.txt").write_text(f"{i}")
+    (repo / "a.txt").unlink()
+    assert len(journal.record_since(before)) == 71 and len(began) == 7
+
+
+def test_files_come_back_as_they_were(repo, tmp_path):
+    """Whatever they are called and hold, and also where git keeps them with other line endings."""
+    (repo / ".gitattributes").write_text("*.txt text=auto\n*.odd filter=turn\n")
+    for way in ("clean", "smudge"):
+        git(repo, "config", f"filter.turn.{way}", "tr a-z n-za-m")
+    held = {"windows.txt": b"1\r\n2\r\n", "plain.txt": b"1\n2\n", "empty.txt": b"", "x.odd": b"abc\n", "bytes": bytes(range(256)) * 3,
+            "a b/-n [1] ä.txt": b"\n\nxeode-\n", "last.md": b"no end", **({} if WINDOWS else {"two\nlines.txt": b"1\r\n"})}
+    for name, data in held.items():
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_bytes(data)
+    journal = Journal(repo, tmp_path / "j", "s")
+    for change in (lambda path: path.unlink(), lambda path: path.write_bytes(path.read_bytes() + b"more\r\n")):
+        journal.begin_turn()
+        before = journal.snapshot()
+        for name in held:
+            change(repo / name)
+        now = {name: (repo / name).read_bytes() if (repo / name).exists() else None for name in held}
+        assert sorted(journal.record_since(before)) == sorted(held)
+        journal.undo()
+        assert {name: (repo / name).read_bytes() for name in held} == held
+        journal.redo()
+        assert {name: (repo / name).read_bytes() if (repo / name).exists() else None for name in held} == now
+        journal.undo()
 
 
 def commanded(repo, tmp_path, script):
@@ -138,8 +195,8 @@ def commanded(repo, tmp_path, script):
     journal = Journal(repo, tmp_path / "j", "s")
     journal.begin_turn()
     before = journal.snapshot()
-    subprocess.run(script, shell=True, cwd=repo, check=True, capture_output=True)
-    journal.record_trees(before, journal.snapshot())
+    sh(script, repo)
+    journal.record_since(before)
     return journal
 
 
@@ -150,11 +207,11 @@ def test_undo_never_leaves_the_project(repo, tmp_path):
     other.mkdir()
     journal = commanded(repo, tmp_path, "rm d/x")
     (repo / "d").rmdir()
-    (repo / "d").symlink_to(other)
+    link(repo / "d", other)
     with pytest.raises(UndoConflict, match="d is a link now"):
         journal.undo()
     assert not (other / "x").exists()
-    (repo / "d").unlink()
+    unlink(repo / "d")
     assert journal.undo() == ["d/x"] and (repo / "d/x").read_text() == "x\n"
 
 
@@ -166,6 +223,7 @@ def test_undo_does_not_remove_what_it_does_not_know(repo, tmp_path):
     assert (repo / "a.txt/later").read_text() == "the user's\n"
 
 
+@mac
 def test_an_undo_that_fails_changes_nothing(repo, tmp_path):
     (repo / "shut").mkdir()
     (repo / "shut/b").write_text("b\n")
@@ -178,6 +236,7 @@ def test_an_undo_that_fails_changes_nothing(repo, tmp_path):
     assert len(journal.undo()) == 3 and (repo / "shut/b").read_text() == "b\n" and not (repo / "new").is_symlink()
 
 
+@mac
 def test_undo_leaves_alone_who_may_read_a_file(repo, tmp_path):
     (repo / "a.txt").chmod(0o600)
     journal = commanded(repo, tmp_path, "echo x > a.txt")
@@ -185,6 +244,7 @@ def test_undo_leaves_alone_who_may_read_a_file(repo, tmp_path):
     assert (repo / "a.txt").stat().st_mode & 0o777 == 0o600 and (repo / "a.txt").read_text().startswith("1\n2")
 
 
+@mac
 def test_what_git_cannot_save_keeps_nothing_else_from_undo(repo, tmp_path):
     """A repository without a commit, and a file that can't be read at first and must not be taken for a new one afterwards."""
     (repo / "a.txt").write_text("mine\n")
@@ -212,76 +272,184 @@ def test_a_planted_program_is_not_run(repo, tmp_path, monkeypatch):
     opened = tmp_path / "opened"
     for folder in (repo / ".venv/bin", opened / "bin"):
         folder.mkdir(parents=True)
-        (folder / "git").write_text(f"#!/bin/sh\ntouch '{tmp_path}/ran'\n")
-        (folder / "git").chmod(0o755)
-    (tmp_path / "link").symlink_to(repo / ".venv")
+        planted = program(folder / "git", f"#!/bin/sh\ntouch '{tmp_path.as_posix()}/ran'\n")
+    link(tmp_path / "link", repo / ".venv")
     (repo / "sub/.git").mkdir(parents=True)  # git doesn't take this for a repository, so the project is the folder above
     path = os.pathsep.join([str(repo / ".venv/bin"), str(tmp_path / "link/bin"), str(opened / "bin"), ".venv/bin", "", os.environ["PATH"]])
     monkeypatch.setenv("PATH", path)
     sandbox.keep_out(repo / "sub", [str(opened)])
     assert git_root(repo) == repo and not (tmp_path / "ran").exists()
-    assert sandbox.which("git") == str(repo / ".venv/bin/git") and sandbox.environment(tmp_path)["PATH"] == path
+    assert Path(sandbox.which("git")).with_suffix("") == repo / ".venv/bin/git" and sandbox.environment(tmp_path)["PATH"].endswith(path)
+    if WINDOWS:  # which would look in the current folder before the PATH
+        import shutil
+        shutil.copy(windows.git_programs() / "bin/git.exe", repo / "planted.exe")
+        monkeypatch.chdir(repo)
+        with pytest.raises(FileNotFoundError):
+            subprocess.run(["planted", "--version"])
+        assert not shutil.which("planted") and "xeode" not in sandbox.environment(tmp_path).get("NODEFAULTCURRENTDIRECTORYINEXEPATH", "")
 
 
 def test_tools_of_the_user_stay_on_the_path(repo, tmp_path, monkeypatch):
     """Also where the home folder is a repository, as it is for people who keep their settings in git."""
     (tmp_path / ".git").mkdir()
     (tmp_path / ".local/bin").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("PATH", f"{tmp_path}/.local/bin")
+    monkeypatch.setenv("USERPROFILE" if WINDOWS else "HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path / ".local/bin"))
     sandbox.keep_out(repo)
-    assert os.environ["PATH"] == f"{tmp_path}/.local/bin"
+    assert os.environ["PATH"].split(os.pathsep)[-1] == str(tmp_path / ".local/bin")
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+@pytest.fixture
+def run(repo, tmp_path, xeode_home):
+    """Run a script in the sandbox, with the repository as the project."""
+    tmp = xeode_home / "session" / "tmp"
+    tmp.mkdir(parents=True)
+    (xeode_home / "secret").write_text("confidential")
+
+    def go(script, network=False, **rules):
+        if WINDOWS:
+            rules["closed"], rules["held"] = settings.Settings(repo, repo / ".git", True).closed(False, False)
+        command, code = sandbox.command(script, repo, tmp, private=xeode_home, network=network, **rules), windows.NOT_BEGUN
+        while code == windows.NOT_BEGUN:
+            process = command.start(repo, sandbox.environment(tmp))
+            last = threading.Timer(30, process.end)
+            last.start()
+            said = sandbox.text(process.stdout.read())
+            last.cancel()
+            code = process.wait(10)
+            process.end()
+            process.close()
+        return SimpleNamespace(returncode=code, stdout=said)
+    return go
+
+
+@pytest.fixture
+def port():
+    """A program of the user's that listens on this computer. Returns its port, and who came."""
+    came = []
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def listen():
+            try:
+                while True:
+                    came.append(server.accept()[1])
+            except OSError:
+                pass
+        threading.Thread(target=listen, daemon=True).start()
+        yield server.getsockname()[1], came
+
+
+CONNECT = f"{PYTHON} -c 'import socket; socket.create_connection((\"127.0.0.1\", PORT), 3)' 2>&1"
+
+
+@contained
 class TestSandbox:
-    @pytest.fixture
-    def run(self, repo, tmp_path, xeode_home):
-        tmp = xeode_home / "session" / "tmp"
-        tmp.mkdir(parents=True)
-        (xeode_home / "secret").write_text("private")
-
-        def go(script, network=False):
-            args = sandbox.command(script, repo, tmp, private=xeode_home, network=network)
-            return subprocess.run(args, cwd=repo, env=sandbox.environment(tmp), capture_output=True, text=True, timeout=30)
-        return go
-
-    def test_allowed(self, run, repo):
+    def test_allowed(self, run):
         assert run("echo hi > made && cat made").stdout == "hi\n"
         assert run('echo t > "$TMPDIR/x" && cat "$TMPDIR/x"').stdout == "t\n"
         assert run("git add -A && git -c user.name=t -c user.email=t@t commit -qm y && git log --oneline | wc -l").stdout.strip() == "2"
-        assert run("python3 -c 'print(1)' 2>/dev/null").stdout == "1\n"
+        assert run(f"{PYTHON} -c 'print(1)' 2>/dev/null").stdout.strip() == "1"
         assert run("echo x > /dev/null").returncode == 0
 
     def test_outside_writes_fail(self, run, tmp_path):
         assert run(f"echo x > '{tmp_path}/escape'").returncode != 0
-        assert run("echo x > /tmp/xeode-escape").returncode != 0
         assert run(f"ln -s '{tmp_path}' link && echo x > link/escape").returncode != 0
         assert not (tmp_path / "escape").exists()
 
-    def test_git_hooks_and_config_protected(self, run, repo):
-        assert run("echo x > .git/hooks/pre-commit").returncode != 0
-        assert run("git config core.pager evil").returncode != 0
-        assert run("mv .git/hooks .git/h2").returncode != 0
-        assert run("mv .git .git2").returncode != 0
-        assert (repo / ".git").exists()
+    @mac  # on Windows, /tmp is a folder that goes away with the command
+    def test_tmp_is_closed(self, run):
+        assert run("echo x > /tmp/xeode-escape").returncode != 0
 
-    def test_network_blocked(self, run):
+    def test_git_hooks_and_config_protected(self, run, repo):
+        (repo / ".git/hooks").mkdir(exist_ok=True)
+        before = (repo / ".git/config").read_bytes()
+        for script in ("echo x > .git/hooks/pre-commit", "git config core.pager evil", "mv .git/hooks .git/h2", "mv .git .git2", "rm .git/config"):
+            assert run(script).returncode != 0, script
+        assert (repo / ".git/config").read_bytes() == before and not (repo / ".git/hooks/pre-commit").exists()
+
+    def test_network_blocked(self, run, port):
         assert run("curl -sS -m 5 https://example.com").returncode != 0
-        assert run("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 9))' 2>&1 | grep -i 'not permitted'").returncode == 0
+        assert run(CONNECT.replace("PORT", str(port[0]))).returncode != 0 and not port[1]
+        assert run(CONNECT.replace("PORT", str(port[0])), network=True).returncode == 0 and len(port[1]) == 1
 
     def test_private_data_blocked(self, run, xeode_home):
-        assert "private" not in run(f"cat '{xeode_home}/secret'").stdout
-        assert run("ls ~/Library/Keychains").returncode != 0
-        # With no Keychain service the search itself is invalid, rather than just finding nothing.
-        assert "not valid" in run("security find-generic-password -s xeode-none").stderr
-
-    def test_helpers_blocked(self, run):
-        assert run("open -a Calculator").returncode != 0
-        assert run("launchctl list").returncode != 0
-        assert run("osascript -e 'tell application \"Finder\" to get name of startup disk'").returncode != 0
+        assert "confidential" not in run(f"cat '{xeode_home}/secret'").stdout
 
     def test_secret_environment_removed(self, run, monkeypatch):
         monkeypatch.setenv("MY_API_KEY", "leak")
         monkeypatch.setenv("GITHUB_TOKEN", "leak")
         assert "leak" not in run("env").stdout
+
+    @mac
+    def test_keychain_blocked(self, run):
+        assert run("ls ~/Library/Keychains").returncode != 0
+        # With no Keychain service the search itself is invalid, rather than just finding nothing.
+        assert "not valid" in run("security find-generic-password -s xeode-none").stdout
+
+    @mac
+    def test_helpers_blocked(self, run):
+        assert run("open -a Calculator").returncode != 0
+        assert run("launchctl list").returncode != 0
+        assert run("osascript -e 'tell application \"Finder\" to get name of startup disk'").returncode != 0
+
+
+@pc
+class TestWindowsSandbox:
+    def test_only_the_project_can_be_read(self, run, repo, tmp_path):
+        (tmp_path / "of the user.txt").write_text("confidential")
+        for name in (tmp_path / "of the user.txt", f"\\\\?\\{tmp_path}\\of the user.txt", f"\\\\localhost\\{str(tmp_path).replace(':', '$', 1)}\\of the user.txt"):
+            said = run(f"cat '{name}'")
+            assert said.returncode != 0 and "confidential" not in said.stdout
+        assert "confidential" not in run(f"cmd //c type '{tmp_path}\\of the user.txt'").stdout
+        assert "confidential" in run(f"cat '{tmp_path}/of the user.txt'", readable=[str(tmp_path / "of the user.txt")]).stdout  # the user opened it
+        assert run("cat a.txt").stdout.startswith("1") and run("ls /c/Windows/System32/cmd.exe").returncode == 0
+
+    def test_a_project_cannot_open_folders_for_itself(self, run, repo, tmp_path):
+        """A virtual environment names the Python it is based on, and a command can write that down as it likes."""
+        (tmp_path / "of the user.txt").write_text("confidential")
+        run(f"mkdir .venv && echo 'home = {tmp_path}' > .venv/pyvenv.cfg")
+        assert "confidential" not in run(f"cat '{tmp_path}/of the user.txt'").stdout
+        assert windows._python_of(repo / ".venv") == []
+
+    def test_a_project_in_a_folder_with_tools(self, run, tmp_path, monkeypatch):
+        """That folder may be read. When it was also on the list of those above the project, which only show names, it was closed."""
+        program(tmp_path / "bin/mytool", "#!/bin/bash\necho works\n")
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'};{os.environ['PATH']}")
+        assert "works" in run("mytool && cat a.txt").stdout and "works" in run("mytool && cat a.txt", readonly=True).stdout
+
+    def test_nothing_that_runs_later_can_be_set_up(self, run):
+        name, starts = "xeode-test-that-must-not-be-there", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        folder = Path(os.environ["APPDATA"], "Microsoft/Windows/Start Menu/Programs/Startup", f"{name}.cmd")
+        there = lambda: [subprocess.run(args, capture_output=True).returncode for args in (
+            ["schtasks", "/query", "/tn", name], ["reg", "query", starts, "/v", name], ["reg", "query", r"HKCU\Environment", "/v", name])] + [1 - folder.exists()]
+        try:
+            for script in (f"schtasks //create //tn {name} //tr 'cmd /c exit' //sc once //st 23:59 //f", f"reg add '{starts}' //v {name} //d nothing //f",
+                           f"reg add 'HKCU\\Environment' //v {name} //d nothing //f", f"echo exit > '{folder}'"):
+                assert run(script).returncode != 0, script
+            assert there() == [1, 1, 1, 1]
+        finally:
+            for args in (["schtasks", "/delete", "/tn", name, "/f"], ["reg", "delete", starts, "/v", name, "/f"], ["reg", "delete", r"HKCU\Environment", "/v", name, "/f"]):
+                subprocess.run(args, capture_output=True)
+            folder.unlink(missing_ok=True)
+
+    def test_other_programs_are_out_of_reach(self, run):
+        other = subprocess.Popen(["ping", "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        try:
+            assert run(f"taskkill //f //pid {other.pid}").returncode != 0
+            assert "Error" in run(f"python -c 'import os; os.kill({other.pid}, 9)'").stdout and other.poll() is None
+        finally:
+            other.kill()
+
+    def test_all_that_it_started_ends_with_it(self, run, repo):
+        late = "import time; time.sleep(1.5); open('late', 'w')"
+        flags = "DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP"
+        said = run(f"""python - <<'PY'
+import subprocess, sys
+for flags in ({flags.replace('DETACHED', 'subprocess.DETACHED')}, subprocess.CREATE_BREAKAWAY_FROM_JOB):
+    try:
+        subprocess.Popen([sys.executable, "-c", {late!r}], creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        print("refused")
+print("left")
+PY""")
+        time.sleep(2)
+        assert "left" in said.stdout and not (repo / "late").exists()

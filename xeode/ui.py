@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 
 from . import geode, themes
+from .config import APART
 from .markdown import Markdown
 from .output import safe
 from .tools import ABSENT
@@ -73,7 +74,7 @@ class Terminal:
             script = 'on run a\ndisplay notification (item 1 of a) with title "xeode"\nend run'
             try:
                 subprocess.Popen(["/usr/bin/osascript", "-e", script, text], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **APART)
             except OSError:
                 pass
 

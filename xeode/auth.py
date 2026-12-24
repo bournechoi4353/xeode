@@ -19,9 +19,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
-import jwt
 
-from .config import home, load_state, save_state
+from .config import WINDOWS, home, load_state, lock, save_state
 from .credentials import CredentialStore
 
 ISSUER = "https://auth.openai.com"
@@ -57,13 +56,8 @@ def host_id() -> str:
 @contextlib.contextmanager
 def _refresh_lock():
     """Refresh tokens rotate, so only one process may refresh at a time."""
-    with open(home() / "refresh.lock", "w") as f:
-        try:
-            import fcntl
-        except ImportError:  # Windows: added with the Windows milestone
-            yield
-            return
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with open(home() / "refresh.lock", "a") as f:
+        lock(f, wait=True)
         yield
 
 
@@ -184,6 +178,7 @@ class Auth:
         }
 
     def _verify_id_token(self, token: str, client_id: str, nonce: str) -> dict:
+        import jwt  # a quarter of the time that xeode needs to start, and only for this
         try:
             if self._jwks is None:
                 self._jwks = jwt.PyJWKSet.from_dict(
@@ -311,10 +306,13 @@ class _Callback:
             def log_message(self, *args):  # the request line contains the code
                 pass
 
+        class Server(HTTPServer):
+            allow_reuse_address = not WINDOWS  # there it would let another program listen on the same port
+
         try:
-            self._server = HTTPServer(("127.0.0.1", PREFERRED_PORT), Handler)
+            self._server = Server(("127.0.0.1", PREFERRED_PORT), Handler)
         except OSError:
-            self._server = HTTPServer(("127.0.0.1", 0), Handler)
+            self._server = Server(("127.0.0.1", 0), Handler)
         self.uri = f"http://127.0.0.1:{self._server.server_port}{CALLBACK_PATH}"
 
     def __enter__(self):
@@ -326,6 +324,8 @@ class _Callback:
         self._server.server_close()
 
     def wait(self, timeout: float) -> dict:
-        if not self._done.wait(timeout):
-            raise AuthError("Sign-in timed out. Run `xeode login` to try again.")
+        until = time.monotonic() + timeout
+        while not self._done.wait(0.1):  # in short steps, or Ctrl-C would have to wait for it on Windows
+            if time.monotonic() > until:
+                raise AuthError("Sign-in timed out. Run `xeode login` to try again.")
         return self.params

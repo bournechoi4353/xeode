@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 
 import httpx
 
 from .auth import Auth
-from .config import load_state, save_state
+from .config import WINDOWS, load_state, save_state
 from .usage import USAGE_URL, Usage
+from .windows import waiting
 
 BASE_URL = "https://api.openai.com/v1"
 TRANSIENT_CODES = {"subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
@@ -62,8 +64,15 @@ def _sse(lines) -> Iterator[dict]:
                 yield json.loads(payload)
 
 
+def _sleep(seconds: float) -> None:
+    """In short steps, because on Windows the main thread can't be stopped in one."""
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        time.sleep(min(left, 0.05))
+
+
 class Client:
-    def __init__(self, auth: Auth, http: httpx.Client, sleep: Callable[[float], None] = time.sleep):
+    def __init__(self, auth: Auth, http: httpx.Client, sleep: Callable[[float], None] = _sleep):
         self.auth, self.http, self.sleep = auth, http, sleep
 
     def _headers(self, token: str, session: str = "") -> dict:
@@ -132,16 +141,23 @@ class Client:
             body = strip(body)
         return body
 
+    def _events(self, body: dict, token: str, session: str, opened: list[httpx.Response]) -> Iterator[tuple[str, dict]]:
+        """What OpenAI sends, each with the id of the request. opened: gets the response, to close it from outside."""
+        with self.http.stream("POST", f"{BASE_URL}/responses", json=body, headers=self._headers(token, session)) as response:
+            opened.append(response)
+            if response.status_code != 200:
+                response.read()
+                raise self._http_error(response)
+            for event in _sse(response.iter_lines()):
+                yield response.headers.get("x-request-id", ""), event
+
     def _once(self, body: dict, token: str, on_text, session: str = "") -> Reply:
         items: dict[int, dict] = {}
+        opened: list[httpx.Response] = []
+        events, request_id = self._events(body, token, session, opened), ""
         try:
-            with self.http.stream("POST", f"{BASE_URL}/responses", json=body,
-                                  headers=self._headers(token, session)) as response:
-                request_id = response.headers.get("x-request-id", "")
-                if response.status_code != 200:
-                    response.read()
-                    raise self._http_error(response)
-                for event in _sse(response.iter_lines()):
+            with closing(waiting(events, lambda: [response.close() for response in opened]) if WINDOWS else events) as events:
+                for request_id, event in events:
                     kind = event.get("type")
                     if kind == "response.output_text.delta":
                         on_text(event["delta"])

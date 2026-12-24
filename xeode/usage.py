@@ -47,13 +47,13 @@ def log(usage: Usage, *, session: str, project: str, model: str, kind: str, turn
     entry = {"ts": round(time.time()), "session": session, "project": project,
              "model": model, "kind": kind, "turn": turn} | asdict(usage)
     fd = os.open(home() / "usage.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a") as f:
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(entry) + "\n")
 
 
 def read(**match) -> list[dict]:
     try:
-        lines = (home() / "usage.jsonl").read_text().splitlines()
+        lines = (home() / "usage.jsonl").read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
     entries = []

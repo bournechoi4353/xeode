@@ -1,8 +1,10 @@
 """Pictures for the model to check its own work. Drawn without a window, in the same isolated process."""
 from __future__ import annotations
 
+import functools
 import itertools
 import math
+import sysconfig
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -27,6 +29,30 @@ VIEWS = {  # where the camera stands, and which way is up
 AXES = (("X", (1, 0, 0), "#d33"), ("Y", (0, 1, 0), "#292"), ("Z", (0, 0, 1), "#25d"))
 HEAT = ((0, "#dbe4ee"), (.25, "#f6e08b"), (.5, "#f3a043"), (.75, "#d9552b"), (1, "#8f1a1c"))  # from no stress to the most there is
 CUTS = {"x": (-1, 0, 0), "y": (0, 1, 0), "z": (0, 0, -1)}  # which half stays: the one farther from the iso camera
+
+
+@functools.cache
+def forgive() -> None:
+    """In its containment, Windows ends a program that uses a handle which isn't open any more. NVIDIA's OpenGL driver does that, in a thread of
+    its own. So let the program go on, as Windows does elsewhere. This is machine code, since Python itself may be waiting for that thread."""
+    if sysconfig.get_platform() != "win-amd64":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+    kernel, code = ctypes.WinDLL("kernel32", use_last_error=True), bytes.fromhex(
+        "488b01"        # rax = the exception
+        "8138080000c0"  # is it 0xC0000008, a handle that isn't valid?
+        "b800000000"    # if not, answer 0: look for somebody else to handle it
+        "7505"
+        "b8ffffffff"    # if so, answer -1: go on
+        "c3")
+    kernel.VirtualAlloc.argtypes, kernel.VirtualAlloc.restype = [ctypes.c_void_p, ctypes.c_size_t, w.DWORD, w.DWORD], ctypes.c_void_p
+    kernel.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, w.DWORD, ctypes.POINTER(w.DWORD)]
+    kernel.AddVectoredExceptionHandler.argtypes = [w.ULONG, ctypes.c_void_p]
+    if place := kernel.VirtualAlloc(None, len(code), 0x3000, 0x04):  # to write to, and then to run
+        ctypes.memmove(place, code, len(code))
+        if kernel.VirtualProtect(place, len(code), 0x20, w.DWORD()):
+            kernel.AddVectoredExceptionHandler(1, place)
 
 
 def _rgb(color: str) -> tuple:
@@ -148,6 +174,7 @@ def draw(parts: list[dict], path: Path, *, views=("iso",), size: int = 512, expl
         at = float(at) if at else (middle["xyz".index(axis)] if axis else 0)
     except ValueError:
         raise DesignError(f"{section!r} isn't a place to cut", "use for example y=12") from None
+    forgive()
     renderer, window = vtkRenderer(), vtkRenderWindow()
     renderer.SetBackground(.97, .97, .98)
     window.SetOffScreenRendering(1)

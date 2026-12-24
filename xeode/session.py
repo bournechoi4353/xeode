@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import home, write_atomic
+from .config import home, read, write_atomic
 from .context import CALLS, Context, Entry, result, text_of, typed
 from .output import safe
 
@@ -21,7 +21,7 @@ INTERRUPTED = "Interrupted before a result was recorded. Check the current state
 
 def _append(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", errors="backslashreplace") as f:
+    with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
@@ -31,7 +31,7 @@ def _jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
     rows = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             rows.append(json.loads(line))
         except json.JSONDecodeError:
@@ -169,7 +169,7 @@ class Session:
 
     def save_output(self, text: str) -> str:
         number = len(list(self.outputs.iterdir())) + 1
-        (self.outputs / str(number)).write_text(text, errors="backslashreplace")
+        (self.outputs / str(number)).write_text(text, encoding="utf-8", errors="backslashreplace", newline="\n")
         return f"@out/{number}"
 
     def resolve(self, path: str) -> Path | None:
@@ -185,11 +185,11 @@ class Session:
     def title(folder: Path) -> str:
         """The name the user gave a session, or its first message. Empty if there's neither."""
         try:
-            return (folder / "title").read_text(errors="replace").strip()
+            return read(folder / "title").decode("utf-8", "replace").strip()
         except OSError:
             pass
         try:
-            with open(folder / "events.jsonl", errors="replace") as events:
+            with open(folder / "events.jsonl", encoding="utf-8", errors="replace") as events:
                 for line in events:  # the first message is near the start, so this rarely reads far
                     if '"user"' not in line:
                         continue

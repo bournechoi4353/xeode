@@ -6,7 +6,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import home
+from .config import WINDOWS, home
 
 MAX_SIZE = 50_000
 
@@ -19,7 +19,7 @@ class Command:
     def fill(self, arguments: str) -> str:
         """Put arguments in place of $ARGUMENTS and $1 to $9, or at the end if there are no placeholders."""
         try:
-            words = shlex.split(arguments)
+            words = shlex.split(arguments.replace("\\", "\\\\") if WINDOWS else arguments)  # there it is part of a path
         except ValueError:
             words = arguments.split()
 
@@ -42,7 +42,7 @@ def load(root: Path) -> dict[str, Command]:
             try:
                 if path.stat().st_size > MAX_SIZE:
                     continue
-                text = path.read_text(errors="replace")
+                text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             about = ""

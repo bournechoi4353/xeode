@@ -62,7 +62,7 @@ class Kept:
         return Shape(as_part(unpack(data[end:])), {name: tuple(at) for name, at in anchors.items()}, meta)
 
     def close(self) -> None:
-        (self.new / "kept.json").write_text(json.dumps({"mark": self.mark, "values": self.now}))
+        (self.new / "kept.json").write_text(json.dumps({"mark": self.mark, "values": self.now}), encoding="utf-8")
 
 
 def lasting(make):

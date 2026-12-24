@@ -37,8 +37,8 @@ class Complete(Completer):
         self.app, self.files = app, None
 
     def options(self, command: str) -> list[str]:
-        from .cli import EFFORTS, MODES
-        return {"effort": list(EFFORTS), "mode": list(MODES), "theme": themes.names(), "alerts": ["off", "bell", "desktop"], "github": ["login"],
+        from .cli import ALERTS, EFFORTS, MODES
+        return {"effort": list(EFFORTS), "mode": list(MODES), "theme": themes.names(), "alerts": list(ALERTS), "github": ["login"],
                 "map": ["on", "off"], "check": ["off"], "budget": ["off"]}.get(command, [])
 
     def get_completions(self, document, event):

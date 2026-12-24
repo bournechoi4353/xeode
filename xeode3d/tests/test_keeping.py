@@ -1,9 +1,15 @@
 """What is kept from one build to the next, and that nothing old is taken for what has changed."""
 import json
+import threading
+import time
 
 import pytest
+from conftest import WINDOWS
 
 from xeode3d import box, cylinder, design, gear, ring, sphere
+from xeode3d.cli import main
+from xeode3d.errors import InUse
+from xeode3d.files import clear, move, read_json, remove, write_json
 from xeode3d.keeping import Kept
 from xeode3d.shapes import Shape, as_part
 
@@ -34,6 +40,53 @@ def test_a_value_is_worked_out_once_and_forgotten_when_nobody_asks(tmp_path):
     assert ask(third, "y", 2) and len(asked) == 3  # the second build didn't ask for it
     changed = Kept(builds[0], builds[3], "b")
     assert ask(changed, "x", 1) and len(asked) == 4  # xeode3d itself has changed
+
+
+def test_a_file_that_is_replaced_again_and_again_can_be_read(tmp_path):
+    """Windows lets nobody read it in the moment when that happens, and then it would seem to be missing."""
+    path, found, end = tmp_path / "a.json", set(), time.monotonic() + 1
+    write_json(path, list(range(900)))
+
+    def look():
+        while time.monotonic() < end:
+            found.add(len(read_json(path, [])))
+    readers = [threading.Thread(target=look) for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    while time.monotonic() < end:
+        write_json(path, list(range(900)))
+    for reader in readers:
+        reader.join()
+    assert found == {900} and [p.name for p in tmp_path.iterdir()] == ["a.json"]
+
+
+@pytest.mark.skipif(not WINDOWS, reason="only Windows keeps a file that a program has open")
+def test_what_is_open_elsewhere_is_waited_for(tmp_path, project, capsys):
+    old, new, folder = tmp_path / "old", tmp_path / "new.stl", tmp_path / "folder"
+    for path in (old, new, folder / "a", folder / "b"):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(path.name)
+    held = open(new)
+    threading.Timer(.4, held.close).start()
+    move(old, new)
+    assert new.read_text() == "old" and not old.exists()
+    with open(new), pytest.raises(InUse, match="new.stl can't be changed now: another program has it open"):
+        remove(new)
+    for _ in range(2):  # that it is gone already is no mistake
+        remove(new)
+    with open(folder / "a"):
+        clear(folder)
+        assert [path.name for path in folder.iterdir()] == ["a"]
+    clear(folder)
+    assert not new.exists() and not folder.exists()
+
+    project.write("from xeode3d import *\npart('a', box(10, 10, 10))\n")
+    export = ["-C", str(project.root), "export", "stl"]
+    assert main(export) == 0
+    with open(project.root / "exports/a.stl"):  # as in a slicer
+        assert main(export) == 1
+    assert "a.stl can't be changed now: another program has it open" in capsys.readouterr().out
+    assert main(export) == 0
 
 
 def test_a_damaged_file_is_not_used(tmp_path):

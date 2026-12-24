@@ -12,6 +12,7 @@ import numpy as np
 
 from .errors import DesignError
 from .mesh import meeting
+from .start import PYTHON
 
 MOST = 45_000  # tetrahedra; more would take over 3 GB to calculate with
 SHARP = np.cos(np.radians(40))  # an inner corner that bends more than this, without a fillet
@@ -112,18 +113,18 @@ def _fill(folder: Path, size: float, around: int, spots=()) -> Grid | None:
         balls.append(f"Field[{last}] = Min; Field[{last}].FieldsList = {{{', '.join(map(str, range(1, last)))}}}; Background Field = {last};")
     (folder / "part.geo").write_text("\n".join([
         'SetFactory("OpenCASCADE");', 'Geometry.OCCTargetUnit = "MM";', 'Merge "part.step";', f"Mesh.MeshSizeMax = {size:.6g};",
-        f"Mesh.MeshSizeFromCurvature = {around};", "Mesh.MeshSizeExtendFromBoundary = 0;", *balls]) + "\n")
+        f"Mesh.MeshSizeFromCurvature = {around};", "Mesh.MeshSizeExtendFromBoundary = 0;", *balls]) + "\n", encoding="utf-8")
     file = folder / "part.msh"
     file.unlink(missing_ok=True)
     try:
         # With one thread it makes the same mesh every time, so that the same question gets the same answer.
-        done = subprocess.run([sys.executable, "-I", str(program()), "part.geo", "-3", "-format", "msh2", "-nt", "1", "-v", "1", "-o", file.name],
-                              cwd=folder, capture_output=True, timeout=40)
+        done = subprocess.run([*PYTHON, str(program()), "part.geo", "-3", "-format", "msh2", "-nt", "1", "-v", "1", "-o", file.name],
+                              cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
     except subprocess.TimeoutExpired:
         return None
     if done.returncode or not file.exists():
         raise DesignError("this part can't be filled with a mesh", FAILED)
-    text = file.read_text()
+    text = file.read_text(encoding="utf-8")
     if text.count("\n") > 3 * MOST:  # a line for each point, triangle and tetrahedron
         return None
     grid = Grid.read(text)

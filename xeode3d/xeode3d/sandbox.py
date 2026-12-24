@@ -1,9 +1,10 @@
 """Isolation for code the model wrote.
 
 macOS: sandbox-exec blocks the network, other programs, writing anywhere but a scratch folder, reading the user's
-files, and leaving links, which could lead the program that takes over the results to such a file. A sandbox can't start inside another one, so when a CLI such as xeode already runs commands in a
-sandbox, that outer one applies instead. Everywhere, guard() adds checks inside Python; those stop mistakes, not
-an attacker."""
+files, and leaving links, which could lead the program that takes over the results to such a file. Windows 11: its process
+security environments do the same, except that Windows' own programs can run, with the same limits; see windows.py in xeode.
+A sandbox can't start inside another one, so when a CLI such as xeode already runs commands in a sandbox, that outer one
+applies instead. Everywhere, guard() adds checks inside Python; those stop mistakes, not an attacker."""
 from __future__ import annotations
 
 import json
@@ -11,12 +12,19 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import IO
+
+from .start import PYTHON
 
 TOOL = "/usr/bin/sandbox-exec"
+NOT_BEGUN = 0xC0000142  # how a sandboxed program on a busy Windows PC may end before it has done anything; start it again
 
 
 def kind() -> str:
     """own: we can start one. outer: we are already in one. none: this system has none we support."""
+    if sys.platform == "win32":
+        from xeode import windows
+        return "outer" if windows.contained() else "own" if windows.supported() and windows.desktop() else "none"
     if sys.platform != "darwin" or not os.path.exists(TOOL):
         return "none"
     probe = subprocess.run([TOOL, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True)
@@ -52,31 +60,60 @@ def profile(scratch: Path, readable) -> str:
     ])
 
 
-def wrap(command: list[str], scratch: Path, readable) -> tuple[list[str], str]:
-    which = kind()
-    return ([TOOL, "-p", profile(scratch, readable), *command] if which == "own" else command), which
+def start(command: list[str], scratch: Path, readable, env: dict[str, str], errors: IO):
+    """Start a program in our sandbox, if we can have one. errors: an open file for what it says there. Returns the process, and kind()."""
+    which, apart = kind(), {"start_new_session": True}
+    if sys.platform == "win32":
+        if command[0] == sys.executable:  # it only starts the real one, which takes this from it; multiprocessing does the same
+            command, env = [sys._base_executable, *command[1:]], env | {"__PYVENV_LAUNCHER__": sys.executable}
+        if which == "own":
+            from xeode import windows
+            # Unlike macOS, Windows would open the folder that a link among these leads to.
+            own = [str(p) for p in readable if os.path.normcase(os.path.realpath(p)) == os.path.normcase(p)]
+            place = windows.Containment(windows.spec(writable=[str(scratch)], readable=[*_real(*python_dirs()), *own]))
+            return windows.Process(command, scratch, env, place, talks=True, errors=errors), which
+        apart = {"creationflags": subprocess.CREATE_NO_WINDOW}
+    elif which == "own":
+        command = [TOOL, "-p", profile(scratch, readable), *command]
+    return subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, **apart), which
+
+
+def _runs(command, program: str) -> bool:
+    """Whether a command runs a script with our Python. Windows has commands as one text."""
+    begins = [*PYTHON, program]
+    return f"{command} ".startswith(subprocess.list2cmdline(begins) + " ") if isinstance(command, str) else list(command[:len(begins)]) == begins
 
 
 def guard(scratch: str, readable: list[str], program: str = "") -> None:
     """Refuse files, network and programs from inside Python. Can't be undone in this process.
 
     program: a script that this Python may still run, in a process of its own, and stop."""
-    allowed = [p + os.sep for p in (*_real(scratch, *python_dirs()), *readable, "/System", "/Library/Fonts", "/usr/share")]
-    writable = os.path.realpath(scratch) + os.sep
+    system = [os.environ.get("SYSTEMROOT", r"C:\Windows")] if os.name == "nt" else ["/System", "/Library/Fonts", "/usr/share"]
+    allowed = [os.path.normcase(p) + os.sep for p in (*_real(scratch, *python_dirs()), *readable, *system)]
+    writable, devices = allowed[0], "\\\\.\\nul" if os.name == "nt" else "/dev/"
+    begun = []  # Windows asks a second time for each program, and then without a command that can be read
+
+    def real(path) -> str:
+        return os.path.normcase(os.path.realpath(os.fsdecode(path)))  # on Windows, letter case doesn't count
 
     def hook(event: str, args: tuple) -> None:
         if event == "open" and isinstance(args[0], (str, bytes)):
-            path = os.path.realpath(os.fsdecode(args[0]))
+            path = real(args[0])
             writing = bool((args[2] or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)) if len(args) > 2 else False
-            if path.startswith("/dev/"):
+            if path.startswith(devices):
                 return
             if (writing and not path.startswith(writable)) or not any((path + os.sep).startswith(a) for a in allowed):
                 raise PermissionError(f"model.py can't open {path}")
-        elif program and (event == "os.kill" or event == "subprocess.Popen" and list(args[1][:3]) == [sys.executable, "-I", program]):
+        elif program and event == "subprocess.Popen" and _runs(args[1], program):
+            begun.append(program)
+        elif event == "_winapi.CreateProcess" and begun:
+            begun.clear()
+        elif program and event == "os.kill":
             return
-        elif event.split(".")[0] in ("socket", "subprocess", "webbrowser") or event in (
-                "os.system", "os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn", "os.remove", "os.rename", "os.rmdir", "os.kill", "os.symlink", "os.link"):
-            if event in ("os.remove", "os.rename", "os.rmdir") and os.path.realpath(os.fsdecode(args[0])).startswith(writable):
+        elif event.split(".")[0] in ("socket", "subprocess", "webbrowser", "winreg") or event in (
+                "os.system", "os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn", "os.remove", "os.rename", "os.rmdir", "os.kill", "os.symlink", "os.link",
+                "os.startfile", "_winapi.CreateProcess", "_winapi.CreateJunction"):
+            if event in ("os.remove", "os.rename", "os.rmdir") and real(args[0]).startswith(writable):
                 return
             raise PermissionError(f"model.py can't use {event}")
     sys.addaudithook(hook)

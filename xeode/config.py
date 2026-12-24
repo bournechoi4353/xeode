@@ -4,12 +4,19 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 import traceback
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+
+WINDOWS = sys.platform == "win32"
+APART = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True}  # for a program that Ctrl-C here mustn't end
 
 
 def home() -> Path:
@@ -22,9 +29,20 @@ def log_error(error: BaseException) -> str:
     """Keep what a report about a bug in xeode needs. Returns what to tell the user."""
     said = re.sub(r"[\w.~+/=-]{40,}", "[hidden]", f"{type(error).__name__}: {error}")[:500]  # it could be a login
     path = home() / "errors.log"
-    with open(path, "a", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+    with open(path, "a", encoding="utf-8", errors="backslashreplace", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {said}\n{''.join(traceback.format_tb(error.__traceback__))}\n")
     return f"That was a bug in xeode, not in your project ({said}). Details for a report are in {path}."
+
+
+def read(path: Path) -> bytes:
+    """Read a file that another window of xeode may just be replacing. For that moment, Windows lets nobody read it."""
+    for wait in (*[0.02] * 50, 0):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if not WINDOWS or not wait or path.is_dir():
+                raise
+            time.sleep(wait)
 
 
 def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -35,10 +53,66 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        remove(Path(tmp))
         raise
+
+
+def _replace(new: str, path: Path) -> None:
+    """os.replace, which Windows refuses for a file that is read-only, and while another program has it open, such as a virus scanner."""
+    for wait in (*[0.05] * 40, 0):
+        try:
+            return os.replace(new, path)
+        except PermissionError:
+            if not WINDOWS or not wait or path.is_dir():
+                raise
+            if path.exists():
+                path.chmod(stat.S_IWRITE)
+            time.sleep(wait)
+
+
+def remove(path: Path) -> None:
+    """Delete a file, a link, or a folder with all that is in it, if it is there. Windows doesn't delete what is read-only, as most of git's files are."""
+    def again(function, name, error):
+        if not WINDOWS:
+            raise error
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+
+    if is_link(path) or not path.is_dir():
+        if WINDOWS and path.is_file() and not is_link(path):
+            path.chmod(stat.S_IWRITE)
+        os.rmdir(path) if path.is_junction() else path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path, onexc=again)
+
+
+def is_link(path: Path) -> bool:
+    """Whether a path leads to another place. On Windows, folders have a second kind of link."""
+    return path.is_symlink() or path.is_junction()
+
+
+def lock(file, wait: bool = False) -> bool:
+    """Lock an open file until it is closed. Returns whether this program has it now. If not, another one does."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        import msvcrt
+        while True:
+            try:
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                if not wait:
+                    return False
+                time.sleep(0.05)
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return True
+    except BlockingIOError:
+        return False
 
 
 @dataclass
@@ -71,6 +145,7 @@ class Config:
     alerts: str = "bell"  # or "desktop" or "off"
     alert_after: int = 15  # seconds of work before an alert is worth it
     writable_paths: list[str] = field(default_factory=list)  # extra, for commands
+    readable_paths: list[str] = field(default_factory=list)  # the same on Windows, where they can read only the project and installed programs
 
     @staticmethod
     def path() -> Path:
@@ -79,7 +154,7 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         try:
-            raw = tomllib.loads(cls.path().read_text())
+            raw = tomllib.loads(read(cls.path()).decode("utf-8-sig"))
         except FileNotFoundError:
             return cls()
         except tomllib.TOMLDecodeError as e:
@@ -97,7 +172,7 @@ class Config:
         """Write one setting, leaving the rest of the file (and comments) alone."""
         line = f"{key} = {json.dumps(getattr(self, key))}"
         path = self.path()
-        text = path.read_text() if path.exists() else ""
+        text = read(path).decode("utf-8-sig").replace("\r\n", "\n") if path.exists() else ""
         pattern = re.compile(rf"^{re.escape(key)}\s*=.*$", re.M)
         if pattern.search(text):
             text = pattern.sub(lambda _: line, text, count=1)
@@ -109,7 +184,7 @@ class Config:
 def load_state() -> dict:
     """Small non-secret facts: the host ID and which options the API refused."""
     try:
-        return json.loads((home() / "state.json").read_text())
+        return json.loads(read(home() / "state.json"))
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 

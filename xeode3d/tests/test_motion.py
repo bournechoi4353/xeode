@@ -3,6 +3,7 @@ import time
 
 import numpy as np
 import pytest
+from conftest import WINDOWS
 
 from xeode3d import bevel, box, cylinder, design, fasten, gear, gears, hinge, imported, part, pivot, ring_gear, screws, slider, slot, snap, tube
 from xeode3d.errors import DesignError
@@ -437,7 +438,7 @@ def test_many_turns_of_a_fast_shaft_take_no_time(built):
     gears("g2", second, fast)
     began = time.monotonic()
     test = one(built())
-    assert test["joint"] == "p1" and {(h["a"], h["b"]) for h in test["hits"]} == {("lever", "pin")} and time.monotonic() - began < 8
+    assert test["joint"] == "p1" and {(h["a"], h["b"]) for h in test["hits"]} == {("lever", "pin")} and time.monotonic() - began < (30 if WINDOWS else 8)
     assert test["with"]["p3"] == [0, 12960]
 
 def test_what_contradicts_itself_is_a_fault(built):

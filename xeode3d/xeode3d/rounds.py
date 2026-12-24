@@ -275,9 +275,9 @@ class Rounds:
             rows += ["Settled before this one:", *notes, ""]
         rows.append("Work on this piece alone, as long and as carefully as if it were the whole job. Change the rest only where this piece needs it."
                     if piece.kind not in ("whole", "only") else "Take as long and as much care over this as over any other piece." if piece.kind == "whole" else "Take as long over it as it needs.")
-        text = (BRIEFS / ("only.md" if piece.kind == "only" else f"{piece.kind}.md")).read_text()
+        text = (BRIEFS / ("only.md" if piece.kind == "only" else f"{piece.kind}.md")).read_text(encoding="utf-8")
         if piece.kind == "only":
-            text += (BRIEFS / "part.md").read_text()
+            text += (BRIEFS / "part.md").read_text(encoding="utf-8")
         for word, value in {"run": self.run, "id": piece.joint or piece.id, "part": piece.parts[0] if piece.parts else "PART"}.items():
             text = text.replace(f"{{{word}}}", value)
         rows += [text.strip(), "", "What is known about it:", *getattr(self, f"_{piece.kind}")(piece, report, tests)]

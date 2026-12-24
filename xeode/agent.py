@@ -6,9 +6,9 @@ import platform
 import re
 import time
 
-from . import codemap, mentions, record, sandbox, usage
+from . import codemap, mentions, record, sandbox, usage, windows
 from .api import ApiError, Client
-from .config import Config
+from .config import WINDOWS, Config
 from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result, text_of, typed
 from .journal import Journal, git_root
 from .output import clip_line, estimate, preview, shows_failures
@@ -73,7 +73,7 @@ class Agent:
 
     def _agents_text(self) -> str:
         try:
-            return (self.session.root / "AGENTS.md").read_text(errors="replace").strip()
+            return (self.session.root / "AGENTS.md").read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             return ""
 
@@ -92,11 +92,13 @@ class Agent:
         root = self.session.root
         # Without this line the model searches for them, on most messages.
         files = self.tools.files(root) if git_root(root) else root.glob("*/AGENTS.md")  # a plain folder can be huge
-        others = [clip_line(" ".join(str(p.relative_to(root)).split()), 100) for p in files if p.name == "AGENTS.md" and p.parent != root]
+        others = [clip_line(" ".join(p.relative_to(root).as_posix().split()), 100) for p in files if p.name == "AGENTS.md" and p.parent != root]
         agents = self._agents_text()
         where = [*(["below"] if agents else []), *others[:20]]
-        python = "" if sandbox.which("python") or not sandbox.which("python3") else ", python3 but no python"  # as on every new Mac
-        parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}{python}\n"
+        there = [name for name in ("python", "python3") if (found := sandbox.which(name)) and not windows.is_offer(found)]
+        python = ", python3 but no python" if there == ["python3"] else ", python but no python3" if WINDOWS and there == ["python"] else ""  # as on every new Mac, and PC
+        shell = "; commands run in Git Bash and can read only this project and installed programs" if WINDOWS else ""
+        parts = [f"Project: {root.as_posix()}\nSystem: {platform.system()} {platform.machine()}{python}{shell}\n"
                  f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
         if self.small and all(p.name in (".git", ".DS_Store") for p in root.iterdir()):  # it would spend a step on finding that out
             parts[0] += "\nThe project is empty: there are no files yet."
@@ -105,7 +107,7 @@ class Agent:
         if agents:
             parts.append("AGENTS.md:\n" + self._limited("AGENTS.md", agents, self.config.agents_tokens))
         try:
-            plan = (root / "PLAN.md").read_text(errors="replace").strip()
+            plan = (root / "PLAN.md").read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             plan = ""
         if plan:
@@ -141,7 +143,7 @@ class Agent:
     def check_command(self) -> str:
         """Kept outside the project, so a cloned repo can't choose what runs."""
         try:
-            return self.check_path.read_text().strip()
+            return self.check_path.read_text(encoding="utf-8").strip()
         except OSError:
             return ""
 
@@ -351,6 +353,8 @@ class Agent:
         if not command or self.tools.planning or changes == self._checked:
             return ""
         self.ui.activity(f"check: {command}")
+        if self.tools.loose() and not self.ui.confirm(f"Run WITHOUT A SANDBOX: {command}", key=f"check:{command}", auto=False)[0]:
+            return ""
         try:
             status, output = self.tools.execute(command, self.config.command_timeout, whole=True)
         except ToolError as e:

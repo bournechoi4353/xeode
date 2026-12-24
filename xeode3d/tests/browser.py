@@ -11,7 +11,9 @@ from pathlib import Path
 from websockets.sync.client import connect
 
 PLACES = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium",
-          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")
+          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+          *(os.path.join(os.environ.get(top, ""), name) for name in (r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe")
+            for top in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")))
 CHROME = os.environ.get("XEODE3D_CHROME") or next((p for p in PLACES if Path(p).exists()), "") or shutil.which("google-chrome") or shutil.which("chromium") or ""
 
 
@@ -22,9 +24,7 @@ class Browser:
             [CHROME, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.home}", "--no-first-run", "--no-default-browser-check",
              "--disable-extensions", "--disable-sync", "--disable-background-networking", "--mute-audio", "--enable-unsafe-swiftshader", f"--window-size={width},{height}", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        note = self.home / "DevToolsActivePort"
-        self.until(lambda: note.exists() and len(note.read_text().splitlines()) == 2, "Chrome to start")
-        port, path = note.read_text().splitlines()
+        port, path = self.until(lambda: self._door(self.home / "DevToolsActivePort"), "Chrome to start")
         self.line = connect(f"ws://127.0.0.1:{port}{path}", max_size=50_000_000)
         self.link = self.line.__enter__()
         self.count, self.session, self.errors = 0, None, []
@@ -34,6 +34,15 @@ class Browser:
             self.call(f"{domain}.enable")
         self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
         self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark" if dark else "light"}])
+
+    @staticmethod
+    def _door(note):
+        """The port and the address that Chrome writes down, once they are there. Until then, Windows may keep others from reading them."""
+        try:
+            lines = note.read_text().splitlines()
+        except OSError:
+            return None
+        return lines if len(lines) == 2 else None
 
     def call(self, method, **params):
         self.count += 1

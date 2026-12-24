@@ -6,6 +6,7 @@ import time
 import numpy as np
 import psutil
 import pytest
+from conftest import WINDOWS
 
 from xeode3d import box, cylinder, stress, tetra
 from xeode3d.cli import main
@@ -439,7 +440,7 @@ def fillers(folder):
 
 def test_gmsh_is_stopped_with_its_worker(project):
     project.write('from xeode3d import *\npart("sieve", box(80, 80, 6) - cylinder(d=5, h=6).at_each(grid(6, 6, 12, 12)))\n')
-    trials, report = Trials(project), project.current()
+    trials, report, seconds = Trials(project), project.current(), 40 if WINDOWS else 6  # there it takes longer until gmsh runs
     job, _, _ = trials._stress(trials.settled({"part": "sieve", "fix": ["left"], "push": {"right": 5}}), report)
     seen = []
 
@@ -447,8 +448,8 @@ def test_gmsh_is_stopped_with_its_worker(project):
         for pid in fillers(out.parent):
             psutil.Process(pid).suspend()  # so that it never gets done
             seen.append(pid)
-    with pytest.raises(JobError, match="stopped after 6 seconds"):
-        with project.run(job, freeze, timeout=6):
+    with pytest.raises(JobError, match=f"stopped after {seconds} seconds"):
+        with project.run(job, freeze, timeout=seconds):
             pass
     assert seen
     time.sleep(.3)

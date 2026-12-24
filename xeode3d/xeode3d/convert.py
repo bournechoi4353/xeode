@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import DesignError
+from .files import move
 from .mesh import Mesh, collect, exact, matrix_of, tessellate
 from .sandbox import guard
 
@@ -54,7 +55,7 @@ def convert(job: dict, out: Path) -> dict:
     else:
         from .outlines import read
         about = read(file, out, job)
-    (out / "about.json").write_text(json.dumps(about))
+    (out / "about.json").write_text(json.dumps(about), encoding="utf-8")
     return {"about": about}
 
 
@@ -75,7 +76,7 @@ class Progress:
     def _put(self, name: str, data: bytes) -> None:
         half = self.folder / "half"
         half.write_bytes(data)
-        half.rename(self.folder / name)
+        move(half, self.folder / name)
 
 
 class Step:

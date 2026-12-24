@@ -6,12 +6,12 @@ import codecs
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from collections import defaultdict
@@ -19,13 +19,13 @@ from pathlib import Path
 
 import httpx
 
-from . import __version__, commands, git, insight, sandbox, themes, usage
+from . import __version__, commands, git, insight, sandbox, themes, usage, windows
 from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
-from .config import Config, home, load_state, log_error, save_state, write_atomic
+from .config import WINDOWS, Config, home, load_state, lock, log_error, save_state, write_atomic
 from .context import AUTO, message, text_of
-from .credentials import KeychainStore
+from .credentials import system_store
 from .journal import UndoConflict, git_root
 from .output import estimate
 from .prompts import TOOLS
@@ -42,6 +42,7 @@ MODES = {  # in the order that Shift-Tab goes through them
     "auto": ("Auto", "edits and runs sandboxed commands; asks only about the network"),
     "plan": ("Plan", "looks and plans, but changes no files"),
 }
+ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
 COMMANDS = {  # name: (arguments, description)
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
     "compact": ("", "summarize the conversation now"),
@@ -68,7 +69,7 @@ COMMANDS = {  # name: (arguments, description)
     "effort": ("[LEVEL]", ", ".join(EFFORTS)),
     "theme": ("[NAME]", "list or change colours"),
     "vim": ("", "vim keys on or off"),
-    "alerts": ("[off|bell|desktop]", "how to tell you when long work finishes"),
+    "alerts": (f"[{'|'.join(ALERTS)}]", "how to tell you when long work finishes"),
     "help": ("", "list commands"),
     "quit": ("", "leave (sessions save themselves)"),
 }
@@ -103,22 +104,17 @@ class App:
 
     def open(self, session_id: str | None = None) -> None:
         session = Session(self.root, session_id)
-        lock = self._claim(session.dir)
-        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), lock
+        claim = self._claim(session.dir)
+        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), claim
 
     @staticmethod
     def _claim(folder: Path):
         """Make sure only one window uses a session."""
-        lock = open(folder / "lock", "w")
-        try:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:  # Windows: added with the Windows milestone
-            pass
-        except BlockingIOError:
-            lock.close()
-            raise ValueError("That chat is open in another window.") from None
-        return lock
+        claim = open(folder / "lock", "a")
+        if not lock(claim):
+            claim.close()
+            raise ValueError("That chat is open in another window.")
+        return claim
 
     def switch(self, session_id: str | None = None) -> None:
         """Leave this session for another, or for a new one."""
@@ -140,6 +136,7 @@ class App:
     def close(self) -> None:
         self.ui.viewers.close()
         self.agent.tools.cleanup()
+        self._lock.close()  # Windows deletes no file that is open
         if not self.agent.context.entries:
             shutil.rmtree(self.agent.session.dir, ignore_errors=True)
 
@@ -323,6 +320,8 @@ class App:
                 self.config.save("mode")
             self.set_mode(mode)
         name, about = MODES[self.mode]
+        if self.mode == "auto" and sandbox.missing():
+            about = "edits files; there is no sandbox here, so it asks before each command"
         self.ui.info(f"{name}: {about}.")
 
     def do_plan(self, rest):
@@ -352,8 +351,8 @@ class App:
         elif rest:
             write_atomic(path, rest.encode())
         check = self.agent.check_command
-        self.ui.info(f"After edits: {check}\nIt runs in the sandbox without asking, and without network access."
-                     if check else "No automatic check. Set one with, for example, /check pytest -q")
+        how = "There is no sandbox here, so xeode asks each time." if sandbox.missing() else "It runs in the sandbox without asking, and without network access."
+        self.ui.info(f"After edits: {check}\n{how}" if check else "No automatic check. Set one with, for example, /check pytest -q")
 
     def do_map(self, rest):
         if rest in ("on", "off"):
@@ -418,13 +417,12 @@ class App:
         self.ui.info("Vim keys " + ("on." if self.config.vim else "off."))
 
     def do_alerts(self, rest):
-        rest = rest or self.ui.pick("When long work finishes", [("off", "do nothing"), ("bell", "ring the terminal's bell"),
-                                    ("desktop", "show a notification")], self.config.alerts)
+        rest = rest or self.ui.pick("When long work finishes", list(ALERTS.items()), self.config.alerts)
         if rest == "":
             return
         if rest:
-            if rest not in ("off", "bell", "desktop"):
-                raise ValueError("Choose off, bell or desktop.")
+            if rest not in ALERTS:
+                raise ValueError(f"Choose from {', '.join(ALERTS)}.")
             self.config.alerts = self.ui.alerts = rest
             self.config.save("alerts")
         self.ui.info(f"Alerts: {self.config.alerts}, after {self.config.alert_after}s of work")
@@ -437,10 +435,20 @@ class App:
         if not command:
             self.ui.warn("Use !COMMAND, or !!COMMAND to show the output to the model.")
             return
+        output = bytearray()
+        code = (self._windows_shell if WINDOWS else self._shell)(command, output, share)
+        if code:
+            self.ui.activity(f"exit {code}" if code > 0 else "stopped")
+        if share:
+            shared = self.agent.tools.trim(f"exit {code}", sandbox.text(bytes(output)), command)
+            self.agent.session.add([message("user", f"{AUTO} The user ran `{command}`:\n{shared}")])
+            self.ui.activity(f"added about {short(estimate(shared))} tokens to the conversation")
+
+    def _shell(self, command: str, output: bytearray, share: bool) -> int:
         args = [os.environ.get("SHELL") or "/bin/sh", "-c", command]
         full = self.ui.fullscreen  # the terminal is taken, so the command can't use it
-        output, decoder = bytearray(), codecs.getincrementaldecoder("utf-8")("replace")
-        process = subprocess.Popen(args, cwd=self.root, env=os.environ | {"PATH": sandbox.user_path()}, stdin=subprocess.DEVNULL if full else None,
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        process = subprocess.Popen(args, cwd=self.root, env=sandbox.user_environment(), stdin=subprocess.DEVNULL if full else None,
                                    stdout=subprocess.PIPE if share or full else None,
                                    stderr=subprocess.STDOUT if share or full else None, start_new_session=full)
         try:
@@ -456,12 +464,24 @@ class App:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL) if full else process.kill()
                 process.wait()
-        if process.returncode:
-            self.ui.activity(f"exit {process.returncode}" if process.returncode > 0 else "stopped")
-        if share:
-            shared = self.agent.tools.trim(f"exit {process.returncode}", output.decode("utf-8", "replace"), command)
-            self.agent.session.add([message("user", f"{AUTO} The user ran `{command}`:\n{shared}")])
-            self.ui.activity(f"added about {short(estimate(shared))} tokens to the conversation")
+        return process.returncode
+
+    def _windows_shell(self, command: str, output: bytearray, share: bool) -> int:
+        args, env = windows.shell(command)
+        env = sandbox.user_environment() | env
+        if not share and not self.ui.fullscreen:
+            return subprocess.run(args, cwd=self.root, env=env).returncode  # with the terminal, where Ctrl-C reaches it too
+        process, read = windows.Process(args, self.root, env), windows.reader()
+        try:
+            for chunk in windows.waiting(iter(lambda: process.stdout.read1(65536), b"")):
+                self.ui.output(read(chunk))
+                output += chunk[:max(0, MAX_OUTPUT - len(output))]
+            return process.wait()
+        except KeyboardInterrupt:
+            return -1
+        finally:
+            process.end()
+            process.close()
 
     def do_new(self, _):
         self.switch()
@@ -505,7 +525,8 @@ class App:
         name = "" if rest == "login" else git.account()
         if not name:
             if not shutil.which("gh"):
-                raise ValueError("Signing in needs GitHub's own command line tool. Get it with !brew install gh, then type /github again.")
+                raise ValueError("Signing in needs GitHub's own command line tool. Get it with " + (
+                    "`winget install GitHub.cli`, then start xeode in a new terminal and type /github again." if WINDOWS else "!brew install gh, then type /github again."))
             with self.ui.busy("Waiting for you to finish at GitHub"):
                 if problem := git.sign_in(self._open_github):
                     raise ValueError(f"GitHub sign-in didn't finish: {problem}")
@@ -697,11 +718,35 @@ def piped(ui: Terminal) -> str:
         kind = os.fstat(sys.stdin.fileno()).st_mode
         if not stat.S_ISFIFO(kind) and not stat.S_ISREG(kind):
             return ""
-        if not select.select([sys.stdin], [], [], 2)[0]:
-            ui.activity("Waiting for what is piped in. If nothing is, start this with < /dev/null")
-        return sys.stdin.buffer.read(MAX_OUTPUT).decode("utf-8", "replace").strip()
+        slow = threading.Timer(2, ui.activity, [f"Waiting for what is piped in. If nothing is, start this with {'$null |' if WINDOWS else '< /dev/null'}"])
+        slow.daemon = True
+        slow.start()
+        try:
+            return sandbox.text(sys.stdin.buffer.read(MAX_OUTPUT)).removeprefix("\ufeff").strip()
+        finally:
+            slow.cancel()
     except (OSError, ValueError, AttributeError):  # there is no input at all
         return ""
+
+
+def set_up_windows() -> None:
+    """Text that isn't ASCII goes through pipes as UTF-8, and older windows show colours."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    windows.colours()
+
+
+def unfit_for_windows(root: Path, printing: bool) -> str:
+    """Why xeode can't work here on Windows, or nothing."""
+    if not windows.git_programs():
+        return "xeode needs Git for Windows. Install it with: winget install Git.Git\nThen start xeode again in a new terminal."
+    if str(root).startswith("\\\\"):
+        return "This folder is on another computer, or in WSL. Start xeode in one on this PC, or install it over there."
+    if not printing and not (sys.stdin and sys.stdin.isatty()):
+        return "Git Bash's own window can't show xeode. Use Windows Terminal, or start it here with: winpty xeode" if os.environ.get("MSYSTEM") else (
+            "xeode needs a terminal window. In a script, give it a request with -p.")
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -719,6 +764,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="use this model for this run")
     parser.add_argument("--effort", choices=EFFORTS, help="use this effort for this run")
     parser.add_argument("--version", action="version", version=f"xeode {__version__}")
+    if WINDOWS:
+        set_up_windows()
     args = parser.parse_args(argv)
     if args.action == "3d" and not args.text:
         parser.error('say what to design, for example: xeode 3d "a mounting bracket for a NEMA 17 motor"')
@@ -733,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     ui.use_theme(config.theme)
     ui.alerts, ui.alert_after = config.alerts, config.alert_after
     http = httpx.Client(timeout=httpx.Timeout(30, read=300), headers={"User-Agent": f"xeode/{__version__}"})
-    auth = Auth(KeychainStore(), http)
+    auth = Auth(system_store(), http)
     client = Client(auth, http)
     try:
         cwd = Path.cwd().resolve()
@@ -749,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "models":
             ui.info("\n".join(f"{m['slug']}  {m.get('display_name', '')}" for m in client.models()))
             return 0
+        if WINDOWS and (unfit := unfit_for_windows(cwd, args.print is not None or args.inspect_prompt is not None or args.action == "probe")):
+            raise SystemExit(unfit)
         root = git_root(cwd) or cwd
         if args.inspect_prompt is not None:
             config.model, config.effort = args.model or config.model or "(chosen when you sign in)", args.effort or config.effort
@@ -796,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"This chat: {insight.receipt(app.agent, usage.Usage(), 0)}")
             return 0
         home_dir = Path.home().resolve()
-        folder = f"~/{root.relative_to(home_dir)}" if root.is_relative_to(home_dir) else str(root)
+        folder = str("~" / root.relative_to(home_dir) if root.is_relative_to(home_dir) else root)
         ui.welcome(f"xeode {__version__}", [folder, f"{app.agent.model} {app.agent.session.settings['effort']}",
                                             "Using ChatGPT plan", "/ lists commands"])
         if recent:

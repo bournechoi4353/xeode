@@ -12,6 +12,7 @@ import build123d as bd
 import ezdxf
 import numpy as np
 import pytest
+from conftest import WINDOWS
 
 from xeode3d import box, clash, cylinder, design, imported, library, part, telling
 from xeode3d.cli import main
@@ -44,7 +45,7 @@ def ready(tmp_path_factory):
         (own.root / "imports").mkdir()
         if file == "linked.step":  # so that the file it points to is really there
             shutil.copy2(FILES / "inches.step", own.root / "imports")
-        if file == "lamp.obj":  # whoever opens this waits forever
+        if file == "lamp.obj" and not WINDOWS:  # whoever opens this waits forever
             os.mkfifo(root / "secret.mtl")
         said = read(own, FILES / file)
         shutil.copytree(own.root / "imports", whole.root / "imports", dirs_exist_ok=True)

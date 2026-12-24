@@ -1,4 +1,4 @@
-"""Isolation for commands. macOS uses sandbox-exec; other systems need their own version."""
+"""Isolation for commands: sandbox-exec on macOS, and on Windows what windows.py does."""
 from __future__ import annotations
 
 import ctypes
@@ -7,10 +7,16 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import windows
+from .config import WINDOWS
 
 SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|PRIVATE_?KEY|AUTH_SOCK", re.I)
 
@@ -32,6 +38,8 @@ _IN_TMP = re.compile(r"""(?:(>>?[ \t]*)|(?<![^\s<>|&;(=]))(['"]?)/(?:private/)?t
 
 
 _user_path = ""  # the PATH as the user has it, once keep_out() has changed xeode's own
+# Windows looks for a program in the current folder first, unless this variable is there.
+_NOT_HERE, _OURS = "NoDefaultCurrentDirectoryInExePath", "set by xeode"
 
 
 class SandboxUnavailable(Exception):
@@ -46,6 +54,10 @@ def keep_out(here: Path, writable=()) -> None:
     projects = [p for p in here.parents if (p / ".git").exists() and not users.is_relative_to(p)]  # a .git that git doesn't take for one counts too
     places = [here, *projects, *map(_real, writable)]
     os.environ["PATH"] = os.pathsep.join(p for p in _user_path.split(os.pathsep) if os.path.isabs(p) and not any(holds(place, p) for place in places))
+    if WINDOWS:
+        os.environ.setdefault(_NOT_HERE, _OURS)
+        if own := windows.git_programs():  # the git on the PATH only starts the one in there, which takes a third longer
+            os.environ["PATH"] = rf"{own}\bin;{own.parent}\usr\bin;{os.environ['PATH']}"
 
 
 def holds(place: str | Path, path: str) -> bool:
@@ -65,9 +77,58 @@ def user_path() -> str:
     return _user_path or os.environ.get("PATH", "")
 
 
+def user_environment() -> dict[str, str]:
+    """The variables as the user has them, without what keep_out() changed."""
+    return {k: v for k, v in os.environ.items() if v != _OURS} | {"PATH": user_path()}
+
+
 def which(name: str) -> str | None:
     """Where commands find a program."""
     return shutil.which(name, path=user_path())
+
+
+class Process(subprocess.Popen):
+    """A program in a process group of its own. windows.Process is the same for Windows."""
+
+    def __init__(self, args: list[str], cwd: Path, env: dict[str, str], mark: str = ""):
+        super().__init__(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        self.mark = mark
+
+    def end(self) -> bool:
+        """End it and everything it started. Returns whether all of it is gone."""
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        self.wait()
+        return not self.mark or end_all(self.mark)
+
+    def close(self) -> None:
+        """Only Windows has something to close."""
+
+
+@dataclass
+class Command:
+    """A command that is ready to start."""
+    args: list[str]
+    mark: str = ""  # on macOS: the name of its sandbox, if all that is in there has to be ended
+    env: dict[str, str] = field(default_factory=dict)  # more variables
+    place: windows.Containment | None = None  # on Windows: what it runs in
+    held: list[Path] = field(default_factory=list)  # and folders that nobody can rename in the meantime
+
+    def start(self, cwd: Path, env: dict[str, str]) -> "Process | windows.Process":
+        env = env | self.env
+        return windows.Process(self.args, cwd, env, self.place, self.held) if WINDOWS else Process(self.args, cwd, env, self.mark)
+
+
+def missing() -> str:
+    """Why commands can't be contained here, or nothing if they can. Then each one needs the user's yes."""
+    return windows.trouble() if WINDOWS and windows.git_programs() else ""
+
+
+def text(data: bytes) -> str:
+    """What a program printed."""
+    return windows.text(data) if WINDOWS else data.decode("utf-8", "replace")
 
 
 def _quote(path: str | Path) -> str:
@@ -128,10 +189,32 @@ def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=(),
     ])
 
 
-def command(script: str, root: Path, tmp: Path, *, private: Path, network=False, **rules) -> list[str]:
+def command(script: str, root: Path, tmp: Path, *, private: Path, network=False, readable: Iterable[str] = (), closed: Iterable[Path] = (),
+            held: Iterable[Path] = (), **rules) -> Command:
+    """Only Windows needs these. readable: folders the user opened, where commands don't see much. closed: files and folders of git that the command
+    can't change, and held: folders it can't rename, where rules have no patterns."""
+    if WINDOWS:
+        return _on_windows(script, root, tmp, private, network, [*map(_real, readable), *map(str, closed)], [*held], **rules)
     if sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"):
         raise SandboxUnavailable("Commands need the macOS sandbox, which isn't available here.")
-    return ["/usr/bin/sandbox-exec", "-p", profile(root, tmp, private=private, network=network, **rules), "/bin/bash", "-c", script]
+    return Command(["/usr/bin/sandbox-exec", "-p", profile(root, tmp, private=private, network=network, **rules), "/bin/bash", "-c", script], rules.get("mark", ""))
+
+
+def _on_windows(script: str, root: Path, tmp: Path, private: Path, network: bool, readable: list[str], held: list[Path], *,
+                writable=(), readonly: bool = False, data: Path | None = None, **_) -> Command:
+    if not windows.git_programs():
+        raise SandboxUnavailable("Commands run in the shell of Git for Windows, which isn't installed. The user can get it with: winget install Git.Git")
+    (tmp / "cache").mkdir(parents=True, exist_ok=True)
+    args, env = windows.bash(script)
+    if missing():
+        return Command(args, env=env)
+    project = [root, *([data] if data and not data.is_relative_to(root) else [])]
+    can_write = [str(p) for p in ([tmp] if readonly else [*project, tmp, *map(_real, writable)])]
+    can_read = [str(windows.git_programs().parent), *windows.programs(user_path(), can_write, root), *readable, *map(str, project if readonly else [])]
+    above = {str(p) for p in (*root.parents, *tmp.parents)}  # tools look for their settings in there, and some fail where they may not even look
+    listed = sorted(p for p in above if not any(windows.within(p, place) for place in (*can_read, *can_write)))  # in both lists, it would be closed
+    may = windows.spec(writable=can_write, readable=can_read, denied=windows.private(private), listed=listed, network=network)
+    return Command(args, env=env, held=held, place=windows.Containment(may))
 
 
 def scratch(script: str, tmp: Path, writable=()) -> str:
@@ -168,8 +251,8 @@ def wants_tmp(text: str) -> bool:
 
 
 def new_mark() -> str:
-    """A name for one sandbox, or nothing where its processes can't be told from others."""
-    return f"xeode.{uuid.uuid4().hex}" if _within(os.getpid(), "xeode") is False else ""
+    """A name for one sandbox, or nothing where its processes can't be told from others. On Windows they are always in one job."""
+    return f"xeode.{uuid.uuid4().hex}" if WINDOWS or _within(os.getpid(), "xeode") is False else ""
 
 
 def _within(pid: int, mark: str) -> bool | None:
@@ -201,12 +284,17 @@ def end_all(mark: str) -> bool:
         time.sleep(0.2 if len(asked) == len(left) else 0.02)
 
 
-def environment(tmp: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k)}
+def environment(tmp: Path, network: bool = False) -> dict[str, str]:
+    env = {k: v for k, v in user_environment().items() if not SECRET_NAME.search(k)}
     n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    env |= {f"GIT_CONFIG_KEY_{n}": "gc.autoDetach", f"GIT_CONFIG_VALUE_{n}": "false",  # it would be ended halfway
+            f"GIT_CONFIG_KEY_{n + 1}": "core.safecrlf", f"GIT_CONFIG_VALUE_{n + 1}": "false",  # no word about each file with other line endings
+            "GIT_CONFIG_COUNT": str(n + 2)}
+    env |= windows.environment(tmp, user_path()) if WINDOWS else {"TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP}
+    if not network:  # trying again only takes time
+        env |= {"npm_config_fetch_retries": "0", "PIP_RETRIES": "0"}
     return env | {
-        f"GIT_CONFIG_KEY_{n}": "gc.autoDetach", f"GIT_CONFIG_VALUE_{n}": "false", "GIT_CONFIG_COUNT": str(n + 1),  # it would be ended halfway
-        "PATH": user_path(), "TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP, "XDG_CACHE_HOME": f"{tmp}/cache", "npm_config_cache": f"{tmp}/npm",
+        "XDG_CACHE_HOME": str(tmp / "cache"), "npm_config_cache": str(tmp / "npm"), "GOCACHE": str(tmp / "go"),
         # Plain, quiet output costs fewer tokens.
         "XEODE": "1", "NO_COLOR": "1", "TERM": "dumb", "CI": "1", "PAGER": "cat", "GIT_PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "npm_config_fund": "false",

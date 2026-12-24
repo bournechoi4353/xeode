@@ -27,7 +27,7 @@ def load(name: str) -> dict[str, str]:
     if name not in names():
         raise ValueError(f"No theme called {name}. Choose from {', '.join(names())}.")
     try:
-        custom = tomllib.loads((home() / "themes" / f"{name}.toml").read_text())
+        custom = tomllib.loads((home() / "themes" / f"{name}.toml").read_text(encoding="utf-8-sig"))
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise ValueError(f"Couldn't read theme {name}: {e}") from None
     for role, code in custom.items():

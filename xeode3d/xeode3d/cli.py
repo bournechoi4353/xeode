@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 2 and argv[0] in ("--help", "-h", "help"):
         if argv[1] in topics():
-            print((GUIDES / f"{argv[1]}.md").read_text().strip())
+            print((GUIDES / f"{argv[1]}.md").read_text(encoding="utf-8").strip())
             return 0
         if argv[1] not in COMMANDS:
             print(f"no guide called {argv[1]}; there are {', '.join(topics())}")
@@ -467,7 +467,7 @@ def do_pieces(project, args) -> str:
 
 def do_export(project, args) -> str:
     files, left, more = project.export(list(dict.fromkeys(args.formats)), args.part, args.printer)
-    said = ["wrote " + ", ".join(str(f.relative_to(project.root)) for f in files)] if files else []
+    said = ["wrote " + ", ".join(f.relative_to(project.root).as_posix() for f in files)] if files else []
     if any(f.suffix in (".step", ".stl", ".3mf", ".dxf", ".svg") for f in files):
         said.append("each model and outline was opened again, and its size matches")
     if left:

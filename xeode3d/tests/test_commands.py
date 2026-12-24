@@ -191,7 +191,9 @@ def test_the_command_ignores_other_python_settings(tmp_path):
         (tmp_path / f"{name}.py").write_text(f"raise SystemExit('wrong {name}')")
     done = subprocess.run([sys.executable, "-c", "from xeode3d.start import main; main()", "--version"], capture_output=True, text=True,
                           env=os.environ | {"PYTHONPATH": str(tmp_path)}, cwd=tmp_path)
-    assert done.stdout.strip() == xeode3d.__version__, done.stderr
+    assert done.stdout.strip() == xeode3d.__version__ and done.returncode == 0, done.stderr
+    wrong = subprocess.run([sys.executable, "-c", "from xeode3d.start import main; main()", "no-such-thing"], capture_output=True, text=True, cwd=tmp_path)
+    assert wrong.returncode == 2 and "no-such-thing" in wrong.stderr  # on Windows, this is another program that passes it on
 
 
 def test_setup_loads_what_a_design_can_need(run):

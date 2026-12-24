@@ -15,5 +15,9 @@ class ProjectError(Exception):
     """Something the user or the model can put right."""
 
 
+class InUse(ProjectError, PermissionError):
+    """Another program keeps us from changing a file."""
+
+
 class Linked(ProjectError, OSError):
     """There is a link where a file or a folder of the design should be."""

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .check import BANNED, MODULES, check, owner
 from .errors import DesignError
+from .files import move
 from .keeping import Kept
 from .sandbox import guard
 
@@ -38,7 +39,7 @@ def main() -> None:
         result = {"build": build, "picture": picture, "inspect": inspect, "export": export, "convert": convert, "plates": plates, "assemble": assemble, "guide": guide, "stress": stress, "sweep": sweep, "simulate": simulate, "play": play}[job["do"]](job, out)
     except DesignError as e:
         result = {"error": {"cause": e.cause, "fix": e.fix, "line": getattr(e, "line", 0)}}
-    (out / "result.json").write_text(json.dumps(result))
+    (out / "result.json").write_text(json.dumps(result), encoding="utf-8")
     sys.stdout.flush()
     os._exit(0)  # tidying up thousands of small objects takes half a second and helps nobody
 
@@ -171,7 +172,7 @@ class Early:
             self.count += 1
             half = self.folder / "half"
             half.write_bytes(data)
-            half.rename(self.folder / f"{self.count:03}-{id}-{color[1:]}.bin")
+            move(half, self.folder / f"{self.count:03}-{id}-{color[1:]}.bin")
         self.waiting = []
 
 
@@ -393,7 +394,7 @@ def play(job: dict, out: Path) -> dict:
         serve(Player(Scene(report, shapes, job["scene"])), sys.stdin, tell)
     except DesignError as e:
         tell({"problem": e.cause, "fix": e.fix})
-    except BrokenPipeError:
+    except OSError:  # nobody listens any more
         pass
     return {}
 
@@ -471,7 +472,7 @@ def guide(job: dict, out: Path) -> dict:
     for step in job["steps"]:
         pictures.append(out / f"step{step['n']}.png")
         draw_step(step, pieces, meshes, parts, pictures[-1])
-    (out / "guide.html").write_text(page(job["title"], job["report"], job["steps"], pictures, job["said"]))
+    (out / "guide.html").write_text(page(job["title"], job["report"], job["steps"], pictures, job["said"]), encoding="utf-8")
     return {}
 
 

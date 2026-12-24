@@ -15,7 +15,7 @@ from contextlib import nullcontext
 
 from . import bearingload, gearload
 from .errors import ProjectError
-from .files import read, read_json, write, write_json
+from .files import read, read_json, remove, write, write_json
 from .fits import GAPS
 from .tetra import program
 from .marks import Marks
@@ -84,7 +84,7 @@ class Trials:
         if name not in self.saved():
             raise ProjectError(f"no saved test called {name}")
         self.project.own()
-        (self.folder / f"{name}.json").unlink()
+        remove(self.folder / f"{name}.json")
 
     def settled(self, test: dict) -> dict:
         """The test with places in place of words that will mean something else tomorrow, such as "selected"."""
@@ -154,8 +154,8 @@ class Trials:
 
     def _tidy(self) -> None:
         for old in sorted(self.kept.glob("*.json"), key=lambda f: f.stat().st_mtime)[:-KEPT]:
-            old.unlink(missing_ok=True)
-            old.with_suffix(".bin").unlink(missing_ok=True)
+            remove(old)
+            remove(old.with_suffix(".bin"))
 
     def surface(self, key: str) -> bytes:
         """What the part of a stress test looks like under its load; see mesh.Surface."""

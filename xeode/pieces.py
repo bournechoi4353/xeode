@@ -126,7 +126,7 @@ class Pieces:
             found.append(f"The design is in {self._name(folder)}: the commands above have to run there.")
         for name in ("model.py", "params.json"):
             try:
-                found.append(tools.read(os.path.normpath(os.path.join(self._name(folder), name))))
+                found.append(tools.read(Path(self._name(folder), name).as_posix()))
             except (ToolError, OSError):
                 continue  # a design traced from a picture has none
         return found
@@ -151,7 +151,7 @@ class Pieces:
     # -- talking to xeode3d and to the model ----------------------------------
 
     def _name(self, folder: Path) -> str:
-        return os.path.relpath(folder, self.agent.session.root)
+        return Path(os.path.relpath(folder, self.agent.session.root)).as_posix()
 
     def _command(self, folder: Path, what: str) -> str:
         name = self._name(folder)

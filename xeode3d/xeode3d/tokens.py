@@ -30,7 +30,7 @@ def log(cache: Path, command: str, text: str) -> None:
     if not cache.is_dir():
         return
     try:
-        with open(cache / "stats.jsonl", "a", opener=here) as f:
+        with open(cache / "stats.jsonl", "a", encoding="utf-8", opener=here) as f:
             f.write(json.dumps({"t": int(time.time()), "command": command, "tokens": count(text)}) + "\n")
     except OSError:
         pass  # counting must never stop a command

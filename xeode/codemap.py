@@ -38,7 +38,7 @@ def build(root: Path, files: list[Path], tokens: int) -> str:
             size = path.stat().st_size
             if size > MAX_FILE or total + size > MAX_TOTAL:
                 continue
-            text = path.read_text(errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         total += size

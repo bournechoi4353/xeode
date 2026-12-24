@@ -18,7 +18,7 @@ import psutil
 
 from .convert import READERS
 from .errors import ProjectError
-from .files import busy, read, read_json, write, write_json
+from .files import busy, clear, move, read, read_json, remove, write, write_json
 from .runner import MEMORY, TIMEOUT
 
 # Memory that reading takes: a fixed amount, and so many bytes for each byte of the file. For STEP see bench/step.py; the rest
@@ -150,8 +150,8 @@ class Library:
             if name in known:  # the old one may be the only copy, so it is kept
                 (self.cache / "replaced").mkdir(parents=True, exist_ok=True)
                 old = known[name], self.cache / "replaced" / f"{_digest(known[name])[:8]}-{known[name].name}"
-                known[name].replace(old[1])
-            os.replace(half, self.folder / f"{name}{kind}")
+                move(known[name], old[1])
+            move(half, self.folder / f"{name}{kind}")
             self.added = self.folder / f"{name}{kind}", *old
         finally:
             Path(half).unlink(missing_ok=True)
@@ -161,9 +161,9 @@ class Library:
         """Undo add(). A file that can't be read doesn't stay, so a better one can have its name."""
         if self.added:
             copy, *old = self.added
-            copy.unlink(missing_ok=True)
+            remove(copy)
             if old:
-                old[1].replace(old[0])
+                move(old[1], old[0])
             self.added = ()
 
     # -- reading ------------------------------------------------------------------
@@ -206,7 +206,7 @@ class Library:
 
     def _read(self, name: str, file: Path) -> None:
         size, need, began = file.stat().st_size, self._room(file), time.monotonic()
-        shutil.rmtree(self.live, ignore_errors=True)
+        clear(self.live)
         write_json(self.live / "file.json", {"name": name, "file": file.name, "began": time.time(), "takes": round(size / SPEED)})
         try:
             with self.project.run({"do": "convert", "file": str(file)}, self._show, timeout=TIMEOUT + size / 1e6 * 2,
@@ -218,10 +218,10 @@ class Library:
                 fresh, target = Path(tempfile.mkdtemp(dir=self.cache, prefix="new-")), self.cache / self._key(file)
                 for made in out.iterdir():
                     shutil.move(made, fresh / made.name)
-                shutil.rmtree(target, ignore_errors=True)
-                fresh.rename(target)
+                clear(target)
+                move(fresh, target)
         finally:
-            shutil.rmtree(self.live, ignore_errors=True)
+            clear(self.live)
         self._tidy()
 
     def _show(self, out: Path) -> None:

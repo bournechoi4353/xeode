@@ -14,10 +14,10 @@ from contextlib import contextmanager, suppress
 from functools import cache
 from pathlib import Path
 
-from . import building, listing
+from . import building, listing, sandbox
 from . import scene as scenes
 from .errors import DesignError, Linked, ProjectError
-from .files import busy, locked, read, read_json, read_text, write, write_json
+from .files import busy, clear, locked, move, read, read_json, read_text, remove, write, write_json
 from .fits import THIN
 from .history import History
 from .materials import printed
@@ -205,9 +205,11 @@ class Project:
         began, mark, saved = time.monotonic(), self.fingerprint(), self._json("params.json")
         job = {"do": "build", "source": self.source(), "settings": self.settings, "values": self._values(before), "picture": picture and _plain(picture), "imports": self._imports(),
                "from": str(self.good) if before else "", "mark": hashlib.sha256(tool().encode()).hexdigest()}
-        shutil.rmtree(self.early, ignore_errors=True)
-        self.early.mkdir(parents=True)
+        clear(self.early)
+        self.early.mkdir(parents=True, exist_ok=True)
         try:
+            if self.workers and sandbox.kind() == "none":  # nobody is asked before the viewer builds
+                raise JobError({"cause": "this system has no sandbox for a design's code, so the viewer doesn't build by itself. It shows what xeode3d build makes"})
             with self.run(job, self._show_early) as (report, out):
                 if lost := [p["id"] for p in report["parts"] if not ID.fullmatch(p["id"])]:  # files are called after them
                     raise JobError({"cause": f"a part can't be called {lost[0][:40]!r}"})
@@ -221,8 +223,8 @@ class Project:
             write_json(self.failed, {"fingerprint": mark, "info": e.info})
             raise
         finally:
-            shutil.rmtree(self.early, ignore_errors=True)
-        self.failed.unlink(missing_ok=True)
+            clear(self.early)
+        remove(self.failed)
         self._save_params(report, saved)
         return report | ({"picture": shot} if shot else {})
 
@@ -236,7 +238,7 @@ class Project:
         data = read(out / "picture.png")
         (out / "picture.png").unlink()
         mark, seen = hashlib.sha256(data).hexdigest(), self.cache / "picture"
-        new = not seen.exists() or seen.read_text() != mark or not Path(picture["path"]).exists()
+        new = not seen.exists() or seen.read_text(encoding="utf-8") != mark or not Path(picture["path"]).exists()
         write(Path(picture["path"]), data)
         write(seen, mark.encode())
         return {"path": str(picture["path"]), "new": new}
@@ -270,11 +272,14 @@ class Project:
                 raise ProjectError("nothing has been built yet")
             scene = scenes.ready(scenes.read(self), report)
             job = {"do": "play", "scene": scene, "report": report, "from": str(self.good), "cache": str(self.cache / "imports")}
-            live = Live(job, readable=self.readable, worker=self.workers and self.workers.take())
-            if not live.hear():  # it says so when it has read the files, which the next build replaces
+            for _ in range(3):
+                live = Live(job, readable=self.readable, worker=self.workers and self.workers.take())
+                if live.hear():  # it says so when it has read the files, which the next build replaces
+                    return live
                 live.close()
-                raise ProjectError("the simulation didn't start")
-            return live
+                if not live.worker.not_begun:
+                    break
+            raise ProjectError("the simulation didn't start")
 
     def draw_import(self, name: str, piece: str, picture: dict) -> dict:
         """Draw an imported file, or one piece of it."""
@@ -309,11 +314,11 @@ class Project:
         fresh, old = Path(tempfile.mkdtemp(dir=self.cache, prefix="new-")), self.cache / "old"
         shutil.copytree(folder, fresh, symlinks=True, dirs_exist_ok=True)
         self.own()  # building took a while, and now folders are removed
-        shutil.rmtree(old, ignore_errors=True)
+        clear(old)
         if self.good.exists():
-            self.good.rename(old)
-        fresh.rename(self.good)
-        shutil.rmtree(old, ignore_errors=True)
+            move(self.good, old)
+        move(fresh, self.good)
+        clear(old)
 
     def current(self) -> dict:
         """The build of the files as they are now, reusing the last one if nothing changed."""
@@ -435,7 +440,7 @@ class Project:
                 if "3mf" in formats and folder.is_dir():  # plates of an earlier export, when there were more of them
                     for old in folder.glob("*.3mf"):
                         if re.fullmatch(rf"{re.escape(name)}(_plate\d+)?\.3mf", old.name):
-                            old.unlink()
+                            remove(old)
                 for file in (Path(file).name for file in result["files"]):
                     write(folder / file, read(out / file))
                     made.append(folder / file)

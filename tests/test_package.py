@@ -1,13 +1,15 @@
 """One install brings xeode and its 3D mode, xeode3d."""
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
 from xeode import __version__
 
 ROOT = Path(__file__).parents[1]
-PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
-LOCKED = {p["name"]: p for p in tomllib.loads((ROOT / "uv.lock").read_text())["package"]}
+PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+LOCKED = {p["name"]: p for p in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]}
 
 
 def brought(names):
@@ -39,4 +41,10 @@ def test_both_have_one_version():
 
 def test_xeode_never_loads_the_3d_mode():
     """It only runs it as a command. Its libraries take seconds to load, and its design code belongs in a sandbox."""
-    assert not [f.name for f in (ROOT / "xeode").glob("*.py") if re.search(r"^\s*(?:import|from) xeode3d\b", f.read_text(), re.M)]
+    assert not [f.name for f in (ROOT / "xeode").glob("*.py") if re.search(r"^\s*(?:import|from) xeode3d\b", f.read_text(encoding="utf-8"), re.M)]
+
+
+def test_a_start_loads_only_what_it_needs():
+    """Windows opens files slowly, and what checks a new sign-in has many of them."""
+    loads = "import sys; from xeode import cli, screen; print(sorted({'jwt', 'cryptography', 'PIL', 'numpy'} & set(sys.modules)))"
+    assert subprocess.run([sys.executable, "-c", loads], cwd=ROOT, capture_output=True, text=True).stdout.strip() == "[]"

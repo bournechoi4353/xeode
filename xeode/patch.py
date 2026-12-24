@@ -84,7 +84,7 @@ def expand(text: str, read: Callable[[str], str]) -> str:
             held, begin = [], 0
         elif moved:
             source, first, last = moved["path"] or path, int(moved["a"] or moved["c"]), int(moved["b"] or moved["d"])
-            lines = read(source).removesuffix("\n").split("\n")
+            lines = _plain(read(source))[0].removesuffix("\n").split("\n")
             if not 1 <= first <= last <= len(lines):
                 raise PatchError(f"{line[1:].strip()}: {source} has {len(lines)} lines")
             if moved["c"]:
@@ -97,7 +97,7 @@ def expand(text: str, read: Callable[[str], str]) -> str:
             out += [line[0] + x for x in lines[first - 1:last]]
             continue
         elif not line.startswith("+"):
-            if begin and [line[1:].rstrip()] != [x.rstrip() for x in read(path).split("\n")[begin - 1 + len(held):][:1]]:
+            if begin and [line[1:].rstrip()] != [x.rstrip() for x in _plain(read(path))[0].split("\n")[begin - 1 + len(held):][:1]]:
                 out.append("@@")
                 held, begin = [], 0
             held.append(line[1:].rstrip())
@@ -162,14 +162,23 @@ def parse(text: str) -> list[FileChange]:
     return changes
 
 
+def _plain(text: str) -> tuple[str, str, str]:
+    """A text without what isn't seen in it: how all its lines end, and a mark at the start. Returns the two after it. In a file with both kinds of line
+    endings, every line keeps its own: there, \\r is a part of the line."""
+    mark = "\ufeff" if text.startswith("\ufeff") else ""
+    newline = "\r\n" if "\r\n" in text and text.count("\r\n") == text.count("\n") else "\n"
+    return text.removeprefix(mark).replace(newline, "\n"), mark, newline
+
+
 def replace(text: str, rules: list[Hunk]) -> str:
     """Apply each rule of a Replace In section to a file's text."""
+    text, mark, newline = _plain(text)
     for rule in rules:
         try:
             text = re.sub(rule.anchor, "\n".join(rule.new), text, flags=re.M)
         except (re.error, IndexError) as e:
             raise PatchError(f"Replace In: {rule.anchor[:80]}: {e}")
-    return text
+    return mark + text.replace("\n", newline)
 
 
 def _find(lines: list[str], want: list[str], start: int, at_end: bool, anchor: bool = False) -> list[int]:
@@ -235,9 +244,7 @@ def _find_loosely(lines: list[str], hunk: Hunk, start: int) -> list[tuple[int, i
 
 
 def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
-    # In a file with both kinds of line endings, every line keeps its own: there, \r is a part of the line.
-    newline = "\r\n" if "\r\n" in original and original.count("\r\n") == original.count("\n") else "\n"
-    body = original.replace(newline, "\n")
+    body, mark, newline = _plain(original)
     ends = body.endswith("\n") or not body
     lines = (body[:-1] if body.endswith("\n") else body).split("\n") if body else []
     before, cursor = list(lines), 0
@@ -297,4 +304,4 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
     result = "\n".join(lines) + ("\n" if ends and lines else "")
     if not original.endswith(("\r", "\n")):
         result = result.removesuffix("\r")  # half of a line ending, and the last line has none
-    return result.replace("\n", newline)
+    return mark + result.replace("\n", newline)

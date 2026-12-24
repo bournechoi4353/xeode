@@ -11,7 +11,7 @@ from .errors import DesignError
 
 @cache
 def load() -> dict:
-    return json.loads((Path(__file__).parent / "stock.json").read_text())
+    return json.loads((Path(__file__).parent / "stock.json").read_text(encoding="utf-8"))
 
 
 def _plain(name) -> str:

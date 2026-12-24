@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from . import bench, faces, sketch
 from .errors import DesignError, ProjectError
-from .files import hold_open, read, read_json, read_text, write_json
+from .files import hold_open, own_input, read, read_json, read_text, remove, write_json
 from .history import History
 from .linkage import Linkage, Locked
 from .marks import LONGEST, Marks
@@ -443,9 +443,9 @@ class Viewer:
                     self.marks.finish([id])
         await self.tell()
 
-    def listen(self, url: str) -> None:
+    def listen(self, url: str, lines) -> None:
         """Follow the program that started us, until it ends, however it ends."""
-        with open(0, encoding="utf-8", errors="replace", closefd=False) as lines:
+        with lines:
             for line in lines:
                 try:
                     said = json.loads(line)
@@ -660,12 +660,13 @@ def serve(project: Project, *, folder: str = "", linked: bool = False, asks: boo
         viewer.server = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False, server_header=False, ws_max_size=100_000, ws_per_message_deflate=False,
                                                       timeout_graceful_shutdown=1))
         if linked:
-            threading.Thread(target=viewer.listen, args=(url,), daemon=True).start()
+            threading.Thread(target=viewer.listen, args=(url, own_input()), daemon=True).start()
         for old, runs in project.viewers().items():
             if not runs:  # it was stopped before it could clean up
-                old.with_suffix(".lock").unlink(missing_ok=True)
-                old.unlink(missing_ok=True)
+                remove(old.with_suffix(".lock"))
+                remove(old)
         note = project.cache / "viewers" / f"{os.getpid()}.json"
+        note.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # on Windows, this and not the mode of a file keeps other users out
         with hold_open(note.with_suffix(".lock")):
             write_json(note, {"url": url.replace(viewer.key, viewer.spare), "pid": os.getpid()}, private=True)
             print(json.dumps({"url": url}), flush=True)
@@ -677,6 +678,6 @@ def serve(project: Project, *, folder: str = "", linked: bool = False, asks: boo
             finally:
                 project.workers.close()
                 viewer.marks.save_look(viewer.marks.look() | {"selected": []})
-                note.unlink(missing_ok=True)
+                remove(note)
         with suppress(OSError):
-            note.with_suffix(".lock").unlink()
+            remove(note.with_suffix(".lock"))

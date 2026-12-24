@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 
+from .config import WINDOWS
 from .context import AUTO, message
 from .images import is_image
 from .tools import Toolbox, ToolError
@@ -22,7 +23,7 @@ def find(text: str, tools: Toolbox) -> list[tuple[str, int, int | None]]:
             real = tools.session.resolve(f"@{name}")
             if real or (tools.root / os.path.expanduser(name)).exists():
                 name = f"@{name}" if real else name
-                item = (name, int(first or 1), int(last or first) if first else None)
+                item = (name.replace("\\", "/") if WINDOWS else name, int(first or 1), int(last or first) if first else None)
                 if item not in found:
                     found.append(item)
                 break

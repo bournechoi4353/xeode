@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import psutil
 import pytest
+from conftest import WINDOWS
 from viewing import Viewer
 from websockets.exceptions import InvalidStatus
 
@@ -93,7 +94,7 @@ def test_the_page_itself_opens_and_may_load_nothing_from_elsewhere(shared):
 
 
 def test_it_can_only_be_reached_from_this_computer(shared):
-    open_ports = [c.laddr for c in psutil.Process(shared.process.pid).net_connections() if c.status == psutil.CONN_LISTEN]
+    open_ports = [c.laddr for program in shared.programs() for c in program.net_connections() if c.status == psutil.CONN_LISTEN]
     assert [a.ip for a in open_ports] == ["127.0.0.1"]
     others = {a.address for addresses in psutil.net_if_addrs().values() for a in addresses if a.family == socket.AF_INET} - {"127.0.0.1"}
     for address in list(others)[:3]:
@@ -451,8 +452,10 @@ def test_two_viewers_of_one_design_dont_lose_each_other(project):
 
 def test_it_ends_with_the_program_that_started_it(viewer):
     notes = viewer.root / ".cache" / "viewers"
-    assert Project(viewer.root).viewer().split("#")[0] == viewer.url.split("#")[0] and (notes / f"{viewer.process.pid}.json").stat().st_mode & 0o077 == 0
-    workers = psutil.Process(viewer.process.pid).children(recursive=True)
+    first, *workers = viewer.programs()
+    assert Project(viewer.root).viewer().split("#")[0] == viewer.url.split("#")[0]
+    (note,) = notes.glob("*.json")
+    assert int(note.stem) in [p.pid for p in (first, *workers)] and (WINDOWS or note.stat().st_mode & 0o077 == 0)
     assert viewer.close() == 0
     assert not [*notes.iterdir()] and Project(viewer.root).viewer() == ""
     assert not psutil.wait_procs(workers, timeout=5)[1]

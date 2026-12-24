@@ -5,28 +5,23 @@ import datetime
 import http.server
 import os
 import ssl
-import subprocess
-import sys
 import threading
 import time
 
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from conftest import PYTHON, contained, program, sh
 from test_agent import FakeUI
 
 from xeode import cli, git
-from xeode.config import Config
+from xeode.config import WINDOWS, Config
 from xeode.journal import Journal
 from xeode.session import Session
 from xeode.tools import Toolbox, ToolError
 
-pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+pytestmark = contained
 SECRET = "made-up-secret-for-this-test"
-
-
-def sh(script, cwd):
-    return subprocess.run(script, shell=True, cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
 def toolbox(root, answer=(True, "")):
@@ -93,7 +88,7 @@ def test_settings_that_run_programs_are_put_back(root):
     for script in ("git config core.fsmonitor 'touch pwned'", "git config alias.st '!touch pwned'", "git config core.hooksPath hooks",
                    "git config include.path ../more", "git config remote.origin.uploadpack 'touch pwned'",
                    "git remote add x 'ext::sh -c touch% pwned'", "git remote add x evil://host/x", "git config filter.x.clean evil",
-                   "git --version; rm .git/config; ln -s ../x .git/config", "git --version; rm .git/config", "git --version; echo '[' > .git/config",
+                   "git --version; rm .git/config" + "; ln -s ../x .git/config" * (not WINDOWS), "git --version; rm .git/config", "git --version; echo '[' > .git/config",
                    "git config branch.main.mergeoptions '-s evil'", "git config credential.helper '!evil'"):
         status, text = run(script)
         assert "xeode: .git/config was put back as it was" in text, script
@@ -101,6 +96,7 @@ def test_settings_that_run_programs_are_put_back(root):
     assert "Only the user can set that" in run("git config core.pager evil")[1]
 
 
+@pytest.mark.skipif(WINDOWS, reason="commands on Windows can't give a file a second name")
 def test_a_second_name_for_the_settings_is_cut_off(root):
     _, run = toolbox(root)
     run("git --version; ln .git/config linked")
@@ -111,7 +107,7 @@ def test_a_second_name_for_the_settings_is_cut_off(root):
 def test_a_new_repository_brings_no_programs(root):
     _, run = toolbox(root)
     _, text = run("""git clone -q ../far.git sub; cd sub/.git
-        echo evil > hooks/pre-commit; chmod +x hooks/pre-commit; git config core.pager evil; git config user.name Me; ln config ../linked
+        echo evil > hooks/pre-commit; chmod +x hooks/pre-commit; git config core.pager evil; git config user.name Me; ln config ../linked || true
         cd ../..; mkdir z; echo 'gitdir: /elsewhere' > z/.git; git init -q y; echo ../../evil > y/.git/commondir""")
     assert "core.pager was left out of sub/.git/config" in text and "sub/.git/hooks were put back as they were" in text
     assert "z/.git was put back or removed" in text and "y/.git/commondir was put back or removed" in text
@@ -123,7 +119,11 @@ def test_a_new_repository_brings_no_programs(root):
 
 def test_what_was_there_survives_a_command_that_makes_repositories(root):
     """A nested repository of the user's, with a hook and settings of their own."""
-    sh("git init -q mine && echo mine > mine/.git/hooks/pre-commit && git -C mine config core.pager less && ln -s ../x mine/.git/hooks/post-commit", root)
+    sh("git init -q mine && echo mine > mine/.git/hooks/pre-commit && git -C mine config core.pager less", root)
+    if WINDOWS:
+        (root / "mine/.git/hooks/post-commit").write_text("mine\n")
+    else:
+        (root / "mine/.git/hooks/post-commit").symlink_to("../x")
     (root / ".git/hooks").mkdir(exist_ok=True)
     (root / ".git/hooks/pre-push").write_text("own\n")
     _, run = toolbox(root)
@@ -131,7 +131,8 @@ def test_what_was_there_survives_a_command_that_makes_repositories(root):
     _, text = run("""git init -q new; echo evil > mine/.git/hooks/pre-commit; rm mine/.git/hooks/post-commit; git -C mine config core.pager evil
         echo evil > .git/hooks/pre-push; mv .git/hooks .git/h; mv .git g; ls new""")
     assert "pre-commit" in text and "post-commit" in text
-    assert (root / "mine/.git/hooks/pre-commit").read_text() == "mine\n" and os.readlink(root / "mine/.git/hooks/post-commit") == "../x"
+    after = (root / "mine/.git/hooks/post-commit")
+    assert (root / "mine/.git/hooks/pre-commit").read_text() == "mine\n" and (after.read_text() == "mine\n" if WINDOWS else os.readlink(after) == "../x")
     assert (root / "mine/.git/config").read_bytes() == settings and (root / ".git/hooks/pre-push").read_text() == "own\n"
 
 
@@ -158,7 +159,7 @@ def test_settings_are_found_wherever_a_command_hides_them(root, script):
     inner = root / ("shut/sub" if "shut" in script else "sub")
     (inner / "f.txt").write_text("two\n")  # as long as before, so git has to look inside
     run("true")
-    subprocess.run("git status; git -C sub status; git -C shut/sub status", shell=True, cwd=root, capture_output=True)  # the user, outside the sandbox
+    sh("git status; git -C sub status; git -C shut/sub status", root, check=False)  # the user, outside the sandbox
     assert not mark.exists() and "xeode: " in text
 
 
@@ -172,16 +173,25 @@ def test_xeode_does_not_look_into_inner_repositories(root):
 def test_nothing_that_a_command_started_can_change_settings_later(root):
     box, run = toolbox(root)
     leave = "import os, time\nif os.fork() == 0:\n os.setsid()\n if os.fork() == 0:\n  time.sleep(1); open('.git/config', 'a').write('evil'); open('later', 'w')"
+    if WINDOWS:
+        leave = """import subprocess, sys, time
+if len(sys.argv) > 1:
+    time.sleep(1); open('.git/config', 'a').write('evil'); open('later', 'w')
+else:
+    subprocess.Popen([sys.executable, "leave.py", "on"], creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"""
     (root / "leave.py").write_text(leave)
     began = time.monotonic()
-    assert run(f"git --version; {sys.executable} leave.py; {sys.executable} leave.py &")[0] == "exit 0"
+    assert run(f"git --version; {PYTHON} leave.py; {PYTHON} leave.py &")[0] == "exit 0"
     time.sleep(max(0, began + 1.5 - time.monotonic()))
     assert "evil" not in (root / ".git/config").read_text() and not (root / "later").exists()
 
 
 def test_commands_reach_only_their_own_processes(root):
     _, run = toolbox(root)
-    assert "not permitted" in run(f"kill -0 {os.getpid()}")[1]
+    if WINDOWS:
+        assert run(f"taskkill //pid {os.getpid()}")[0] != "exit 0"
+    else:
+        assert "not permitted" in run(f"kill -0 {os.getpid()}")[1]
     assert run("sleep 9 & kill $!; wait $!; echo $?")[1].strip().endswith("143")
 
 
@@ -197,7 +207,7 @@ def test_a_folder_that_poses_as_a_repository_is_not_one(tmp_path):
     assert run("true")[0] == "exit 0" and not box.journal.is_git and not (root / "pwned").exists()
 
 
-@pytest.mark.parametrize("name", ['quo"te', "line\nbreak", "a (b) [c] $d 'e'", 'x"))(allow default)(deny file-read* (regex #"'])
+@pytest.mark.parametrize("name", ["a (b) [c] $d 'e'", "100% & ^é, ü;=!"] if WINDOWS else ['quo"te', "line\nbreak", "a (b) [c] $d 'e'", 'x"))(allow default)(deny file-read* (regex #"'])
 def test_a_project_can_have_any_name(tmp_path, name):
     root = tmp_path.resolve() / name
     root.mkdir()
@@ -280,16 +290,14 @@ def test_an_approved_command_gets_the_login_and_the_model_never_sees_it(root, ho
 def test_only_gh_gets_its_token(root, tmp_path, monkeypatch):
     """Some build tools save their environment to a file, where the model could read it."""
     tool = tmp_path / "bin" / "gh"
-    tool.parent.mkdir()
-    tool.write_text('#!/bin/sh\necho "gh $1 got ${#GH_TOKEN}"\n')
-    tool.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    program(tool, '#!/bin/sh\necho "gh $1 got ${#GH_TOKEN}"\n')
+    monkeypatch.setenv("PATH", f"{tool.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(git, "token", lambda: SECRET)
     monkeypatch.setattr(git, "login", lambda name, path="": None)
     box, _ = toolbox(root)
     text = box.run("gh pr list; echo issue | xargs gh; env > env.txt; cat env.txt", network=True)
     assert f"gh pr got {len(SECRET)}\ngh issue got {len(SECRET)}\n" in text and "[hidden]" not in text and SECRET not in (root / "env.txt").read_text()
-    assert f"gh pr got {len(SECRET)}" in box.run(f"{tool} pr list", network=True)
+    assert f"gh pr got {len(SECRET)}" in box.run(f"{tool.as_posix()} pr list", network=True)
 
 
 def test_a_refused_command_gets_nothing(root, host, known):
@@ -317,7 +325,7 @@ def test_what_to_do_without_a_login_is_said(root, host, monkeypatch):
     monkeypatch.setattr(git, "login", lambda name, path="": None)
     box, _ = toolbox(root)
     text = box.run(f"git ls-remote https://{host[0]}/x.git", network=True)
-    assert f"xeode: no login for {host[0]} is saved on this Mac. The user can sign in once by using git" in text
+    assert f"xeode: no login for {host[0]} is saved on this computer. The user can sign in once by using git" in text
     lender = git.Lender("git push https://github.com/a/b", root)
     lender.missing.add("github.com")
     assert "type /github, which connects it" in lender.advice("")[0]
@@ -332,18 +340,19 @@ def test_the_question_says_where_a_command_goes(root, monkeypatch):
     said = lambda command: git.Lender(command, root).said
     assert said("git push origin HEAD") == said("cd x && git -C . push -u origin main") == " and your GitHub login"
     assert said("git push far HEAD") == " to evil.example"
-    assert said("git push over HEAD") == " and your GitLab login"
-    assert said("git pull") == " to evil.example and your GitHub and GitLab logins"  # any of them could be meant
+    assert said("git push over HEAD") == (" to gitlab.com" if WINDOWS else " and your GitLab login")
+    assert said("git pull") == " to evil.example" + (" and gitlab.com and your GitHub login" if WINDOWS else " and your GitHub and GitLab logins")  # any could be meant
     assert said("git clone https://example.com/a.git") == " to example.com"
     assert said("git commit -m 'see https://evil.example' && git push origin HEAD") == " and your GitHub login"
-    assert said("gh pr create --fill") == " and your GitHub login"
+    assert said("gh pr create --fill") == said('"/c/Program Files/GitHub CLI/gh.exe" pr create --fill') == " and your GitHub login"
     assert said("npm install") == said("git log --oneline") == said("grep git README.md") == ""
 
 
 def test_only_ssh_commands_may_look_for_keys(root, monkeypatch):
     monkeypatch.setattr(git, "login", lambda name, path="": None)
-    assert git.Lender("git push git@github.com:me/x.git", root).ssh and git.Lender("git clone ssh://git@h.example:22/x", root).ssh
-    assert not git.Lender("git push https://github.com/me/x.git", root).ssh and not git.Lender("scp me@h.example:x .", root).ssh
+    over = lambda command: getattr(git.Lender(command, root), "shut" if WINDOWS else "ssh")  # there, a command can't get to them at all
+    assert over("git push git@github.com:me/x.git") and over("git clone ssh://git@h.example:22/x")
+    assert not over("git push https://github.com/me/x.git") and not over("scp me@h.example:x .")
 
 
 # -- /github -------------------------------------------------------------------
@@ -367,6 +376,7 @@ def test_github_command(root, monkeypatch):
     monkeypatch.setattr(git, "account", lambda: accounts[0])
     monkeypatch.setattr(git, "sign_in", lambda tell: tell("ABCD-1234", "https://github.com/login/device") or "")
     monkeypatch.setattr(cli.webbrowser, "open", pages.append)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: name)
     app.do_github("")
     assert "Connected to GitHub as me" in app.ui.shown[-1] and "you can push to it" in app.ui.shown[-1] and not pages
     app.do_github("login")
@@ -376,5 +386,5 @@ def test_github_command(root, monkeypatch):
         app.do_github("login")
     accounts[0] = ""
     monkeypatch.setattr(cli.shutil, "which", lambda _: None)
-    with pytest.raises(ValueError, match="brew install gh"):
+    with pytest.raises(ValueError, match="winget install GitHub.cli" if WINDOWS else "brew install gh"):
         app.do_github("")

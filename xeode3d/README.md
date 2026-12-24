@@ -5,7 +5,7 @@ writes `model.py`, `xeode3d` builds it, checks it and draws it, and you watch it
 browser. Everything runs on your computer. xeode3d itself never calls a model and needs no
 key.
 
-It works in millimetres, on macOS. Linux and Windows are not tested yet.
+It works in millimetres, on macOS and Windows 11. Linux is not tested yet.
 
 ![The viewer with a hinged enclosure that xeode designed from a sketch, its lid open](../docs/viewer.png)
 
@@ -16,7 +16,7 @@ It comes with xeode. This needs [uv](https://docs.astral.sh/uv/), and brings bot
     uv tool install git+https://github.com/bournechoi4353/xeode.git
 
 Before the first design, xeode gets it ready with `xeode3d setup`. That loads every library
-once, which takes about a minute because macOS checks them, and builds a hinged box as a test.
+once, which takes about a minute because the system checks them, and builds a hinged box as a test.
 
 To use it with another CLI, run `xeode3d setup` yourself after an install or an update. Then
 tell the model: "to design a 3D object, first run `xeode3d --help modeling`".
@@ -97,7 +97,7 @@ Results are estimates. They never prove that something is safe.
 
 `model.py` is code that a model wrote, and imported files can come from anywhere.
 
-| | macOS | Linux, Windows |
+| | macOS, Windows | Linux |
 |---|---|---|
 | runs in its own process with a time limit (2 minutes), a memory limit (4 GB), an empty environment and a scratch folder | yes | yes |
 | may import only shapes and maths; no `open`, `eval` and such | yes | yes |

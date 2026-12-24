@@ -7,14 +7,14 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from conftest import FakeAPI, completed, message
+from conftest import FakeAPI, completed, message, shell
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.output import DummyOutput
 from test_agent import call, patch
 
-from xeode import screen, themes
+from xeode import screen, themes, windows
 from xeode.cli import App
 from xeode.config import Config
 from xeode.render import Block, markdown, plain_text, read_diff, replay, width_of, wrap
@@ -510,7 +510,13 @@ def test_an_answer_typed_in_full_is_not_a_message_too(root, typed, says, left):
     assert ("x1 = 'one'" in (root / "a.py").read_text()) == (says == "one")
 
 
-def test_your_own_commands_run_inside_the_view(root):
+@pytest.fixture
+def bash(monkeypatch):
+    """The commands below are for this shell. On Windows the user could have another one."""
+    monkeypatch.setattr(windows, "shell", shell)
+
+
+def test_your_own_commands_run_inside_the_view(root, bash):
     def steps(ui, press):
         press("!echo out; echo err >&2; exit 3\r")
         until(lambda: any(b.kind == "steps" for b in ui.blocks), "running")
@@ -519,7 +525,7 @@ def test_your_own_commands_run_inside_the_view(root):
     assert shown(ui)[1:] == [("output", "out\nerr\n"), ("steps", ["exit 3"])] and not api.bodies
 
 
-def test_long_output_shows_its_end(root):
+def test_long_output_shows_its_end(root, bash):
     def steps(ui, press):
         press("!seq 1 20000\r")
         until(lambda: ui.blocks and ui.blocks[-1].text.endswith("\n20000\n"), "running")
@@ -531,7 +537,7 @@ def test_long_output_shows_its_end(root):
     assert len(ui.blocks[-1].text) <= screen.OUTPUT_LIMIT + 2 and kept[0] == "…" and int(kept[2]) == int(kept[1]) + 1
 
 
-def test_progress_bars_do_not_pile_up(root):
+def test_progress_bars_do_not_pile_up(root, bash):
     def steps(ui, press):
         press("!for i in 10 50 100; do printf \"\\r$i%%\"; sleep 0.05; done; printf ' done\\r\\n'; sleep 0.05; printf 'a\\r'; sleep 0.05; printf '\\nb\\r'; sleep 0.05; printf 'c'\r")
         until(lambda: any(b.kind == "output" and b.text.endswith("c") for b in ui.blocks), "running")

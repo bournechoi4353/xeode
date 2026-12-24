@@ -6,12 +6,12 @@ import os
 import shlex
 import socket
 import subprocess
-import sys
 import webbrowser
 
 from . import sketch
 from .errors import ProjectError
 from .files import here, read_text
+from .start import PYTHON
 
 
 def start(project, open_page: bool = True) -> str:
@@ -28,15 +28,16 @@ def start(project, open_page: bool = True) -> str:
         if open_page:
             webbrowser.open(url)
         return "\n".join([f"the viewer is open at {url}", *problems])
+    command = (subprocess.list2cmdline if os.name == "nt" else shlex.join)(["xeode3d", "-C", str(root), "view"])
     try:
         with socket.socket() as test:
             test.bind(("127.0.0.1", 0))
     except PermissionError:
-        return f"This sandbox blocks local ports, so the viewer can't open from here. Ask the user to run: xeode3d -C {shlex.quote(str(root))} view"
+        return f"This sandbox blocks local ports, so the viewer can't open from here. Ask the user to run: {command}"
     project.cache.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, "-I", "-m", "xeode3d.cli", "-C", str(root), "view", "--serve", *([] if open_page else ["--no-open"])]
-    apart = {"creationflags": 0x00000008 | 0x00000200} if os.name == "nt" else {"start_new_session": True}  # it stays when this command ends
-    with open(project.cache / "viewer.log", "w", opener=here) as log:
+    command = [*PYTHON, "-m", "xeode3d.cli", "-C", str(root), "view", "--serve", *([] if open_page else ["--no-open"])]
+    apart = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}  # it stays when this command ends
+    with open(project.cache / "viewer.log", "w", encoding="utf-8", opener=here) as log:
         process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, **apart)
     try:
         url = json.loads(process.stdout.readline())["url"]

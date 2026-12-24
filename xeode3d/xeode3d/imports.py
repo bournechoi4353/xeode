@@ -40,7 +40,7 @@ def imported(name: str, piece="", scale=1, width: float = 0, centered: bool = Tr
     if not entry["folder"]:
         raise NotRead(name)
     folder = Path(entry["folder"])
-    about = json.loads((folder / "about.json").read_text())
+    about = json.loads((folder / "about.json").read_text(encoding="utf-8"))
     if width:
         if scale != 1:
             raise DesignError("give a scale or a width, not both")
@@ -288,7 +288,7 @@ class Profile:
     @classmethod
     def read(cls, folder: Path, about: dict, name: str, pieces: list[str], scale: float, width: float, centered: bool) -> "Profile":
         from .outlines import box_of, regions
-        flat, known = json.loads((folder / "flat.json").read_text()), {p["name"] for p in about["pieces"]}
+        flat, known = json.loads((folder / "flat.json").read_text(encoding="utf-8")), {p["name"] for p in about["pieces"]}
         for piece in pieces:
             if piece not in known:
                 raise _lost(name, piece, about)
@@ -376,7 +376,7 @@ LEGEND = 7  # pieces with a colour and a name of their own; the rest are grey
 def shown(folder: Path, name: str, piece: str) -> list[dict]:
     """An imported file, or one piece of it, as things to draw: its largest pieces each in their own colour."""
     from .design import PALETTE
-    about = json.loads((folder / "about.json").read_text())
+    about = json.loads((folder / "about.json").read_text(encoding="utf-8"))
     if about["kind"] == "flat":
         groups = [(name, Mesh.load((folder / "mesh.bin").read_bytes()))]
     elif about["kind"] == "mesh":

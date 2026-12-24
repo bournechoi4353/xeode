@@ -4,7 +4,7 @@ import os
 import sys
 
 import pytest
-from conftest import completed, message
+from conftest import completed, message, program
 from test_agent import FakeUI, call, make, root  # noqa: F401
 from test_features import png
 
@@ -50,17 +50,15 @@ else:
     state["now"] = ""
     print(f"{id} {'is settled' if what == 'done' else 'stays open'}\\n\\n{give()}")
 file.write_text(json.dumps(state))
-''' % sys.executable
+''' % sys.executable.replace("\\", "/")
 
 
 @pytest.fixture
 def design(root, tmp_path, monkeypatch):  # noqa: F811
-    folder, program = root / "gearbox", tmp_path / "bin" / "xeode3d"
+    folder = root / "gearbox"
     folder.mkdir()
-    program.parent.mkdir()
-    program.write_text(STAND_IN)
-    program.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    program(tmp_path / "bin/xeode3d", STAND_IN)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     (folder / "design.json").write_text("{}")
     (folder / "model.py").write_text("width = 40\n")
     (folder / "params.json").write_text('{"width": 40}')

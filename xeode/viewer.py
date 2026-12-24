@@ -10,8 +10,10 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
+from .config import APART
 from .sandbox import SECRET_NAME, holds, which
 
 PATIENCE = 30  # seconds for a viewer to start
@@ -38,7 +40,7 @@ class Viewer:
     def __init__(self, command: list[str], root: Path, on_ask):
         self.url, self.problem, self.ready, self.on_ask = "", "", threading.Event(), on_ask
         self.process = subprocess.Popen(command, cwd=root, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        text=True, encoding="utf-8", errors="replace", start_new_session=True)
+                                        text=True, encoding="utf-8", errors="replace", **APART)
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self) -> None:
@@ -98,7 +100,10 @@ class Viewers:
             return "", problem
         where = os.path.relpath(folder, root)
         viewer = Viewer([program, "-C", where, "view", "--linked", *(["--asks"] if self.on_ask else [])], root, self._ask)
-        if not viewer.ready.wait(PATIENCE) or not viewer.url:
+        until = time.monotonic() + PATIENCE
+        while not viewer.ready.wait(0.1) and time.monotonic() < until:  # in short steps, so that it can be stopped on Windows too
+            pass
+        if not viewer.url:
             viewer.close()
             return "", viewer.problem or "it didn't start"
         self.open_ones[folder] = viewer

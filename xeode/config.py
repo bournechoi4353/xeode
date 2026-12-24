@@ -45,6 +45,7 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
 class Config:
     model: str = ""  # chosen at first sign-in from the account's own list
     effort: str = "medium"
+    small_models: list[str] = field(default_factory=lambda: ["terra", "luna"])  # parts of names; these get rules of their own
     mode: str = "ask"  # or "auto": start without asking before edits and sandboxed commands
     verbosity: str = "low"
     compact_at: int = 60_000  # tokens in context before summarizing

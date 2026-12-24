@@ -13,8 +13,8 @@ from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result,
 from .journal import Journal, git_root
 from .output import clip_line, estimate, preview, shows_failures
 from .pieces import Pieces
-from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, NEXT_PART, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SUMMARY_REQUEST, TOO_MUCH,
-                      TOOLS)
+from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, NEXT_PART, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SMALL_RULES,
+                      SMALL_TOOLS, SUMMARY_REQUEST, TOO_MUCH, TOOLS)
 from .session import Failures, Session, project_dir
 from .tools import Toolbox, ToolError
 
@@ -37,7 +37,9 @@ GAVE_UP = re.compile(r"\b(?:could ?n['’]t|could not|can['’]t|cannot|was(?:n[
 # Reasons that asking again doesn't change, such as a push without a login. The sandbox isn't one: what it refuses in /tmp works elsewhere.
 OUTSIDE = re.compile(r"\b(?:network|offline|internet|declined?|push(?:ed|ing)?|log(?:ged)? ?in|sign(?:ed)? ?in|authenticat\w+|credentials?|"
                      r"passwords?|account|install(?:ed)?|without (?:your|knowing)|need (?:you|your)|find|locate|(?:\w+n['’]t|not) (?:exist|found)|no such)\b", re.I)
-LEFT_OUT_MOST, LEFT_OUT_IDLE = 8, 3  # how often to ask for the rest, and after how many answers in a row that brought nothing to stop
+# How often to ask for the rest, and after how many answers in a row that brought nothing to stop. A turn that has written this many tokens
+# isn't asked: by then most of the job is there, and in our runs what followed was long testing and small fixes at the price of all the rest.
+LEFT_OUT_MOST, LEFT_OUT_IDLE, LEFT_OUT_WRITTEN = 4, 3, 8_000
 
 
 class Stopped(Exception):
@@ -96,6 +98,8 @@ class Agent:
         python = "" if sandbox.which("python") or not sandbox.which("python3") else ", python3 but no python"  # as on every new Mac
         parts = [f"Project: {root}\nSystem: {platform.system()} {platform.machine()}{python}\n"
                  f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
+        if self.small and all(p.name in (".git", ".DS_Store") for p in root.iterdir()):  # it would spend a step on finding that out
+            parts[0] += "\nThe project is empty: there are no files yet."
         if sandbox.which("xeode3d"):
             parts[0] += "\n" + DESIGN_RULES
         if agents:
@@ -116,11 +120,11 @@ class Agent:
             parts.append("Approaches that already failed here:\n" + "\n".join(reversed(notes)))
         if self.config.map_tokens and (code := self.code_map(self.config.map_tokens)):
             parts.append("Code map, partial (file: names it defines):\n" + code)
-        return [message("developer", RULES), self.kept(message("developer", "\n\n".join(parts)))]
+        return [message("developer", self.rules), self.kept(message("developer", "\n\n".join(parts)))]
 
     def kept(self, item: dict) -> dict:
         """Mark where a later context may differ from this one: up to there, it can start from the cache."""
-        if model_version(self.session.settings.get("model") or self.config.model) >= (5, 6):
+        if model_version(self.model) >= (5, 6):
             item["content"][0]["prompt_cache_breakpoint"] = {"mode": "explicit"}
         return item
 
@@ -159,7 +163,20 @@ class Agent:
 
     @property
     def model(self) -> str:
-        return self.session.settings["model"]
+        return self.session.settings.get("model") or self.config.model
+
+    @property
+    def small(self) -> bool:
+        return any(name in self.model for name in self.config.small_models)
+
+    @property
+    def rules(self) -> str:
+        return SMALL_RULES if self.small else RULES
+
+    @property
+    def offered(self) -> list[dict]:
+        """The tools, as this model gets them."""
+        return SMALL_TOOLS if self.small else TOOLS
 
     @property
     def compact_at(self) -> int:
@@ -178,7 +195,7 @@ class Agent:
         return {
             "model": settings["model"],
             "input": self.context.items(),
-            "tools": TOOLS,
+            "tools": self.offered,
             "parallel_tool_calls": True,
             "reasoning": {"effort": settings["effort"]},
             "text": {"verbosity": self._verbosity()},
@@ -203,7 +220,10 @@ class Agent:
         self.session.set(effort=effort)
 
     def set_model(self, model: str) -> None:
+        before = self.rules
         self.session.set(model=model)
+        if self.rules != before:  # this costs nothing, because each model has its own cache
+            self.session.set_prefix([message("developer", self.rules), *self.context.prefix[1:]])
 
     def _check_budget(self) -> None:
         budget = self.session.settings.get("budget") or 0
@@ -225,9 +245,9 @@ class Agent:
     def _confirm_cost(self, new: list[dict]) -> None:
         """Ask before a message that will send a lot at the full, uncached rate."""
         added = sum(map(item_tokens, new))
-        resent = self.context.uncached(TOOLS)
+        resent = self.context.uncached(self.offered)
         if self.cold:
-            resent = self.context.tokens(TOOLS) - max(self._shorter()[1], 0)
+            resent = self.context.tokens(self.offered) - max(self._shorter()[1], 0)
         limit = self.config.warn_tokens
         if not limit or added + resent < limit:
             return
@@ -250,13 +270,14 @@ class Agent:
         self._tell()
         self.session.add(new, turn=self.journal.turn)
         question = text.rstrip().endswith("?")  # "I can't" may be the answer to it
-        fixes = steps = asked = idle = there = 0
+        fixes = steps = asked = idle = there = written = 0
         while steps < max(self.config.max_steps, DESIGN_STEPS if self.tools.designing else 0):
             steps += 1
             self._check_budget()
-            if self.context.tokens(TOOLS) > max(self._compact_after, self.compact_at):
+            if self.context.tokens(self.offered) > max(self._compact_after, self.compact_at):
                 self.compact(working=True)
             reply = self._request()
+            written += reply.usage.output
             calls = [item for item in reply.items if item.get("type") in CALLS]
             text = self._run_calls(calls) if calls else reply.text
             if calls and not text:
@@ -270,14 +291,16 @@ class Agent:
                     self.ui.end_stream()
                 before, there = there, self.journal.changes(self.journal.turn)
                 idle = 0 if there > before else idle + 1
-                if asked < LEFT_OUT_MOST and idle <= LEFT_OUT_IDLE and (there or not question) and self._left_out(text):
-                    asked += 1
-                    self.ui.activity("that isn't all that was asked for, so xeode asks for the rest")
-                    if idle and not calls:
-                        self._ask_again(reply)
-                    else:
-                        self.session.add([message("user", f"{AUTO} {LEFT_OUT}")])
-                    continue
+                if (there or not question) and self._left_out(text):
+                    if asked < LEFT_OUT_MOST and idle <= LEFT_OUT_IDLE and written < LEFT_OUT_WRITTEN:
+                        asked += 1
+                        self.ui.activity("that isn't all that was asked for, so xeode asks for the rest")
+                        if idle and not calls:
+                            self._ask_again(reply)
+                        else:
+                            self.session.add([message("user", f"{AUTO} {LEFT_OUT}")])
+                        continue
+                    self.ui.warn("The model says that something is still missing. Say continue to have it go on.")
                 if self.pieces.more(text):
                     steps = 0
                     continue
@@ -421,7 +444,7 @@ class Agent:
         """Replace history with a summary. Everything stays searchable in @log."""
         if not self.context.entries:
             return False
-        before = self.context.tokens(TOOLS)
+        before = self.context.tokens(self.offered)
         body = self.body() | {"tool_choice": "none", "reasoning": {"effort": "low"}}
         body["input"] = body["input"] + [message("user", SUMMARY_REQUEST)]
         try:
@@ -438,7 +461,7 @@ class Agent:
             return False
         self.tools.forget()
         self.restart([message("user", self._carry_over(summary, working))])
-        after = self.context.tokens(TOOLS)
+        after = self.context.tokens(self.offered)
         self._compact_after = max(self.config.compact_at, int(after * 1.5))
         self.ui.warn(f"Context summarized: about {before:,} to {after:,} tokens. The full log is kept.")
         return True

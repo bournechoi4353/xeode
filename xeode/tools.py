@@ -4,7 +4,6 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
-import json
 import os
 import re
 import shlex
@@ -19,7 +18,7 @@ from typing import ContextManager, Protocol
 from . import git, images, sandbox, viewer
 from . import patch as patches
 from .config import Config, home, log_error, write_atomic
-from .context import text_of, typed
+from .context import arguments, text_of, typed
 from .journal import GIT, Journal, State, UndoConflict, git_root
 from .output import MAX_LINE, clean, clip_line, estimate, preview, shows_files, shows_failures
 from .session import Failures, Session
@@ -105,18 +104,16 @@ class Toolbox:
     def call(self, item: dict) -> str:
         name, self.shown = item["name"].rsplit(".", 1)[-1], []
         try:
-            if item["type"] == "custom_tool_call":
-                if name != "patch":
-                    raise ToolError(f"unknown tool {name}")
+            plain = item["type"] == "custom_tool_call"
+            if plain and name == "patch":
                 return self._patch_and_check(item.get("input") or "")
-            method = {"read": self.read, "search": self.search, "run": self.run,
-                      "note_failure": self.note_failure}.get(name)
-            if method is None:
+            method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure}
+            if name not in method:
                 raise ToolError(f"unknown tool {name}")
-            args = json.loads(item.get("arguments") or "{}")
+            args = arguments(item)
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
-            return method(**{k: v for k, v in args.items() if v is not None})
+            return method[name](**{k: v for k, v in args.items() if v is not None})
         except (ToolError, patches.PatchError) as e:
             return f"error: {e}"
         except (TypeError, ValueError) as e:

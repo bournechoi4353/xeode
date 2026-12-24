@@ -104,6 +104,8 @@ class Session:
         kind, context = event["e"], self.context
         if kind == "reset":
             context.reset(event["prefix"], event["items"])
+        elif kind == "prefix":
+            context.prefix = event["prefix"]
         elif kind == "add":
             added, turn = context.add(event["items"], event.get("reasoning", 0), event.get("turn", 0)), event.get("turn", 0)
             if turn:
@@ -141,6 +143,9 @@ class Session:
 
     def reset(self, prefix: list[dict], items: list[dict]) -> None:
         self._write({"e": "reset", "prefix": prefix, "items": items})
+
+    def set_prefix(self, prefix: list[dict]) -> None:
+        self._write({"e": "prefix", "prefix": prefix})
 
     def set(self, **values) -> None:
         self._write({"e": "set", "values": values})

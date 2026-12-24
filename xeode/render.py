@@ -4,13 +4,12 @@ Styled text is a list of (style, text) pairs, with a click handler as an optiona
 """
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 
 from prompt_toolkit.utils import get_cwidth
 
-from .context import AUTO, CALLS, text_of, typed
+from .context import AUTO, CALLS, arguments, text_of, typed
 from .output import safe
 from .patch import split_ending
 
@@ -375,7 +374,7 @@ def highlight(parts: list, start: int, end: int) -> list:
 def step_of(call: dict) -> str:
     """One line about a tool call."""
     try:
-        args = json.loads(call.get("arguments") or "{}")
+        args = arguments(call)
     except ValueError:
         args = {}
     args = args if isinstance(args, dict) else {}
@@ -419,7 +418,7 @@ def replay(events: list[dict]) -> list[Block]:
             for item in event["items"]:
                 number += 1
                 text = safe(text_of(item)).expandtabs(4)
-                if item.get("type") == "custom_tool_call":
+                if item.get("type") == "custom_tool_call" and item.get("name") != "run":
                     calls[item.get("call_id")] = Block("diff", safe(split_ending(item.get("input", ""))[0]).expandtabs(4), entry=number)
                     blocks.append(calls[item.get("call_id")])
                 elif item.get("type") in CALLS:

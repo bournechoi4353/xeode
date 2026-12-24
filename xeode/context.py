@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from . import images
@@ -9,6 +10,7 @@ from .output import estimate
 
 CALLS = {"function_call": "function_call_output", "custom_tool_call": "custom_tool_call_output"}
 DROPPED = "[removed by the user to save space]"
+OPTIONS = re.compile(r"#((?:[ ,]*\b(?:network|timeout) ?[=:] ?\w+)+)[ ,]*(?:\n|\Z)")  # above a command that comes as plain text
 AUTO = "[added by xeode, not typed by the user]"  # starts user-role text such as attached files
 
 
@@ -30,6 +32,19 @@ def text_of(item: dict) -> str:
         output = item.get("output") or ""
         return output if isinstance(output, str) else "".join(p.get("text", "") for p in output)
     return ""
+
+
+def arguments(call: dict) -> dict:
+    """What a call asks for. Commands from small models are plain text, with the settings in a first line such as "# network=true timeout=600"."""
+    if call.get("type") != "custom_tool_call":
+        return json.loads(call.get("arguments") or "{}")
+    text, found = (call.get("input") or "").strip("\n"), {}
+    if text.startswith('{"command"'):  # the other form, all the same
+        return json.loads(text)
+    while given := OPTIONS.match(text):
+        found |= {name: value for name, value in re.findall(r"(network|timeout) ?[=:] ?(\w+)", given[1])}
+        text = text[given.end():]
+    return {"command": text, "network": found.get("network", "").lower() in ("true", "yes", "1"), "timeout": int(found.get("timeout", "0").rstrip("s"))}
 
 
 def pictures(item: dict) -> list[dict]:

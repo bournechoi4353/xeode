@@ -42,7 +42,6 @@ from .auth import AuthError
 from .config import log_error
 from .output import overwrite, safe
 from .prompt import Complete, history_file
-from .prompts import TOOLS
 from .render import Block, Line, fit, highlight, one_line, plain_text, replay, width_of, wrap
 from .session import Session, saved_events
 from .ui import FRAMES, Terminal, short
@@ -417,7 +416,7 @@ class Screen(Terminal):
             agent = self.app.agent
             self.title = self.title or Session.title(agent.session.dir)
             budget = agent.session.settings.get("budget") or 0
-            self.stats = {"used": agent.context.tokens(TOOLS), "limit": agent.compact_at,
+            self.stats = {"used": agent.context.tokens(agent.offered), "limit": agent.compact_at,
                           "fresh": agent.spent.fresh, "cached": agent.spent.cached, "saved": insight.saved(agent),
                           "budget": agent.spent.fresh * 100 // budget if budget else None,
                           "model": agent.model, "effort": agent.session.settings["effort"]}

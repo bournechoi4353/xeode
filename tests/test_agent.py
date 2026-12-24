@@ -14,6 +14,7 @@ from xeode.config import Config
 from xeode import context as history
 from xeode.context import CALLS, DROPPED, Context, text_of
 from xeode.output import estimate
+from xeode.prompts import RULES, SMALL_RULES, TOOLS
 from xeode.render import replay
 from xeode.session import Failures, Session, saved_events
 from xeode.ui import Terminal
@@ -264,7 +265,7 @@ def new_file(name, done, n=1):
     return patch(f"*** Add File: {name}\n+x = 1\n*** Run: true\n*** Done: {done}", n)
 
 
-def test_unfinished_work_goes_on(root):
+def test_unfinished_work_goes_on(root, monkeypatch):
     agent, api = make(root, completed(new_file("b.py", "Added a partial parser. Sets are not implemented.")),
                       completed(new_file("c.py", "Added sets. It doesn't yet fully support ranges.", 2)), completed(new_file("d.py", "Added ranges.", 3)))
     assert agent.turn("Write a parser").startswith("Added ranges.")
@@ -275,26 +276,81 @@ def test_unfinished_work_goes_on(root):
         agent, api = make(root, *[completed(REASONING, message(gave_up)) for _ in range(4)])
         assert agent.turn("Write a parser") == gave_up and len(api.bodies) == 4  # it isn't asked forever
         said = [[text_of(i) for i in body["input"] if i["role"] == "developer"][-2:] for body in api.bodies]
-        assert "one module after another" in said[1][-1] and "the next missing part" in said[2][-1] and said[2] == said[3]
+        assert "one file per step" in said[1][-1] and "the next missing part" in said[2][-1] and said[2] == said[3]
         for body in api.bodies[1:]:  # the answer is out of the conversation, or the model would repeat it
             assert body["input"][-1]["role"] == "developer"
             assert gave_up not in json.dumps(body["input"], ensure_ascii=False) and "reasoning" not in {i["type"] for i in body["input"]}
         assert gave_up in agent.session.transcript.read_text()
     part = lambda n: completed(new_file(f"part{n}.py", "Added a part. The parser is still incomplete.", n))
-    agent, api = make(root, *map(part, range(9)))
+    agent, api = make(root, *map(part, range(5)))
     agent.turn("Write a parser")
-    assert len(api.bodies) == 9  # more often while every answer brings more of it
+    assert len(api.bodies) == 5 and "still missing" in agent.ui.shown[-1]  # not forever, and then the user hears about it
+    agent, api = make(root, completed(new_file("small.py", "It is incomplete.")), completed(new_file("large.py", "It is still incomplete.", 2), usage={
+        "input_tokens": 100, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 7_990, "output_tokens_details": {"reasoning_tokens": 0}}))
+    agent.turn("Write a parser")
+    assert len(api.bodies) == 2 and "still missing" in agent.ui.shown[-1]  # a turn that has written a lot isn't asked
     for number, (said, asked) in enumerate({"It is **not yet a drop-in replacement** for `re`.": True, "Groups and lookarounds are still missing.": True,
                                             "The parser is still not fully YAML 1.2 compliant.": True, "It returns None if any parts are missing.": False,
                                             "Symlinks are unsupported.": False}.items(), 20):
         agent, api = make(root, completed(new_file(f"part{number}.py", f"Added a part. {said}")), completed(message("All of it works.")))
         agent.turn("Write a parser")
-        assert len(api.bodies) == 1 + asked
+        assert len(api.bodies) == 1 + asked and not any("still missing. Say" in text for text in agent.ui.shown)
+    monkeypatch.setattr("xeode.agent.LEFT_OUT_MOST", 8)
     no = "I can't complete the parser in this response."
     refusals = lambda n: [completed(message(no)) for _ in range(n)]
     agent, api = make(root, part(10), *refusals(3), part(11), *refusals(4))
     assert agent.turn("Write a parser") == no and len(api.bodies) == 9  # only answers in a row that bring nothing end it
     assert no not in json.dumps(api.bodies[-1]["input"]) and (root / "part11.py").exists()
+
+
+def test_small_models_get_rules_of_their_own(root, tmp_path):
+    empty = tmp_path / "empty"
+    (empty / ".git").mkdir(parents=True)
+    said = {}
+    for folder in (root, empty):
+        for model in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"):
+            agent = Agent(FakeAPI().client(), Config(model=model), Session(folder), FakeUI())
+            rules, notes = [text_of(item) for item in agent.context.prefix]
+            said[folder, model] = rules == SMALL_RULES, rules == RULES, "no files yet" in notes
+    for (folder, model), found in said.items():
+        small = "terra" in model or "luna" in model
+        assert found == (small, not small, small and folder == empty), model
+    assert Agent(FakeAPI().client(), Config(model="gpt-6.1-terra", small_models=[]), Session(root), FakeUI()).rules == RULES
+
+
+def test_small_models_give_commands_as_plain_text(root):
+    plain = lambda text, n=1: {"type": "custom_tool_call", "id": f"ct{n}", "call_id": f"c{n}", "namespace": "code", "name": "run", "input": text}
+    code = 'print("a\\tb")\n'
+    agent, api = make(root, completed(plain(f"cat > new.py <<'EOF'\n{code}EOF\npython3 new.py")), completed(plain("# network=true timeout=7\n# hello\necho hi", 2)),
+                      completed(plain('{"command": "echo json", "timeout": 5}', 3)), completed(plain("# timeout: 1s\nsleep 5", 4)), completed(plain("#!/bin/sh\necho $((1 + 1))", 5)),
+                      completed(message("Done.")), ui=FakeUI((True, "")))
+    agent.set_model("gpt-6.1-terra")
+    agent.turn("Go")
+    assert (root / "new.py").read_text() == code
+    said = outputs(api.bodies[-1])
+    assert said[0] == "a\tb" and said[1:3] == ["hi", "json"] and "timed out after 1s" in said[3] and said[4] == "2"
+    assert "WITH NETWORK ACCESS" in agent.ui.asked[1] and agent.ui.asked[1].endswith(": # hello\necho hi") and "NETWORK" not in "".join(agent.ui.asked[2:])
+    kinds = {tool["name"]: tool["type"] for body in api.bodies for tool in body["tools"][0]["tools"]}
+    assert kinds["run"] == kinds["patch"] == "custom" and kinds["read"] == "function"
+    shown = replay(saved_events(agent.session.events))
+    assert [row.split("\n")[0] for block in shown if block.kind == "steps" for row in block.rows][1:3] == ["Run: # hello echo hi", "Run: echo json"]
+    assert not [block for block in shown if block.kind == "diff"]
+    assert "python3 new.py -> exit 0" in record.make(agent.context.entries, 4_000)
+    agent.set_model("gpt-6.2-sol")
+    assert agent.offered == TOOLS and agent.tools.call(plain("echo old")) == "old"  # what came before stays valid
+
+
+def test_another_model_can_bring_other_rules(root):
+    agent, api = make(root, completed(message("one")), completed(message("two")), completed(message("three")))
+    agent.turn("first")
+    agent.set_model("gpt-6.1-terra")
+    agent.turn("second")
+    again = Agent(api.client(), Config(), Session(root, agent.session.id), FakeUI())  # as after a restart
+    again.set_model("gpt-6.2-sol")
+    again.turn("third")
+    big, small, back = [body["input"] for body in api.bodies]
+    assert [text_of(start[0]) for start in (big, small, back)] == [RULES, SMALL_RULES, RULES]
+    assert small[1:len(big)] == big[1:] and back[1:len(small)] == small[1:]  # nothing else changes
 
 
 def test_a_shortcoming_in_an_answer_starts_no_work(root):

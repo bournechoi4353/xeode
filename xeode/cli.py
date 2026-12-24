@@ -213,12 +213,12 @@ class App:
         sections = defaultdict(int)
         for item, label in zip(context.prefix, ("xeode rules", "project notes")):
             sections[label] += estimate(text_of(item))
-        sections["tool definitions"] = estimate(str(TOOLS))
+        sections["tool definitions"] = estimate(str(self.agent.offered))
         for entry in context.entries:
             sections[entry.section] += entry.tokens
         whole = sum(sections.values())
         rows = [f"{name:<24}{tokens:>9,}  {bar(tokens, whole)}" for name, tokens in sections.items()]
-        rows.append(f"{'total':<24}{context.tokens(TOOLS):>9,}  (summarized above {self.agent.compact_at:,})")
+        rows.append(f"{'total':<24}{context.tokens(self.agent.offered):>9,}  (summarized above {self.agent.compact_at:,})")
         rows.append("Sections are estimates; the total uses the API's count when there is one.\n")
         rows += [f"{e.id:>4} {e.tokens:>7,} {'*' if e.pinned else ' '} {e.section}: {e.label}"
                  for e in context.entries if text_of(e.item)]
@@ -490,7 +490,7 @@ class App:
             raise ValueError("No such chat. /resume lists them.")
         self.switch(target)
         if not self.ui.fullscreen:
-            self.ui.info(f"Resumed {target}, about {self.agent.context.tokens(TOOLS):,} tokens of context.")
+            self.ui.info(f"Resumed {target}, about {self.agent.context.tokens(self.agent.offered):,} tokens of context.")
             self.recap()
 
     def recap(self) -> None:
@@ -552,7 +552,7 @@ class App:
 
     def toolbar(self) -> str:
         agent = self.agent
-        used = agent.context.tokens(TOOLS)
+        used = agent.context.tokens(agent.offered)
         parts = [f"{agent.model} {agent.session.settings['effort']}",
                  f"context {bar(used, agent.compact_at, 8)} {short(used)}/{short(agent.compact_at)}",
                  f"{short(agent.spent.fresh)} new, {short(agent.spent.cached)} cached",
@@ -685,7 +685,7 @@ def inspect_prompt(client: Client, config: Config, ui: Terminal, root: Path, tex
     try:
         body = client.payload(app.agent.first_request(text), set(load_state().get("refused", [])))
         print(json.dumps(body, indent=2, ensure_ascii=False))
-        ui.warn(f"About {app.agent.context.tokens(TOOLS):,} tokens. Nothing was sent. The sign-in and a cache key go along as headers.")
+        ui.warn(f"About {app.agent.context.tokens(app.agent.offered):,} tokens. Nothing was sent. The sign-in and a cache key go along as headers.")
     finally:
         app.close()
         shutil.rmtree(app.agent.session.dir, ignore_errors=True)

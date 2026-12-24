@@ -4,11 +4,10 @@ After a break the cache is gone, so all history would be sent again at the full 
 that moment, and the bulk of it (files read, output, code written) is on disk anyway."""
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 
-from .context import CALLS, Entry, text_of, typed
+from .context import CALLS, Entry, arguments, text_of, typed
 from .output import estimate, preview
 from .patch import split_ending
 
@@ -46,7 +45,7 @@ class Turn:
                 self.reply = _cut(closing, REPLY)
             return
         try:
-            args = json.loads(call.get("arguments") or "{}")
+            args = arguments(call)
         except ValueError:
             return
         if call["name"] == "run":

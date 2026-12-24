@@ -199,37 +199,56 @@ In xeode, one round of the five jobs took 42 credits with `gpt-6.2-sol` and 66 w
 
 | Job | Checks passed by Codex | Checks passed by xeode | Credits, Codex | Credits, xeode |
 |---|---|---|---:|---:|
-| Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.5 | 1.1 |
-| SQL database | 74, 75, 59 of 80 | 75, 71, 78 of 80 | 2.0 | 4.6 |
-| Regular expression engine | 133, 182, 178 of 189 | 185, 189, 188 of 189 | 2.8 | 6.7 |
-| Indexes for TinyDB | 77, 77, 77 of 77 | 77, 76, 77 of 77 | 2.1 | 1.2 |
-| Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.6 | 1.4 |
-| **All five** | **95%**, 9 of 15 runs passed all | **98%**, 9 of 15 runs passed all | **9.9** | **15.0** |
+| Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.6 | 1.0 |
+| SQL database | 74, 70, 74 of 80 | 72, 59, 75 of 80 | 2.0 | 1.4 |
+| Regular expression engine | 185, 178, 147 of 189 | 170, 159, 168 of 189 | 2.4 | 1.5 |
+| Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 2.0 | 1.7 |
+| Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.6 | 0.9 |
+| **All five** | **94%**, 9 of 15 runs passed all | **93%**, 9 of 15 runs passed all | **9.5** | **6.5** |
 
-The same at low thinking:
+xeode used 32% fewer credits and passed 25 checks fewer out of 1,386. At low thinking the two come out level:
 
 | Job | Checks passed by Codex | Checks passed by xeode | Credits, Codex | Credits, xeode |
 |---|---|---|---:|---:|
-| Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.5 | 0.9 |
-| SQL database | 49, 16, 68 of 80 | 54, 11, 77 of 80 | 1.3 | 3.4 |
-| Regular expression engine | 136, 179, 185 of 189 | 182, 189, 186 of 189 | 2.2 | 5.2 |
-| Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 77 of 77 | 1.6 | 1.1 |
-| Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.5 | 2.4 |
-| **All five** | **89%**, 9 of 15 runs passed all | **91%**, 10 of 15 runs passed all | **8.1** | **13.0** |
+| Chess rules engine | 84, 84, 84 of 84 | 84, 84, 84 of 84 | 1.3 | 1.0 |
+| SQL database | 74, 19, 46 of 80 | 75, 8, 12 of 80 | 1.3 | 1.4 |
+| Regular expression engine | 165, 127, 128 of 189 | 182, 179, 165 of 189 | 1.5 | 1.7 |
+| Indexes for TinyDB | 77, 77, 77 of 77 | 77, 77, 75 of 77 | 1.7 | 2.0 |
+| Config files for Click | 32, 32, 32 of 32 | 32, 32, 32 of 32 | 1.5 | 1.2 |
+| **All five** | **82%**, 9 of 15 runs passed all | **86%**, 8 of 15 runs passed all | **7.3** | **7.2** |
 
-A small model often answers that such a job is too much, or it writes a part, stops, and says so. `gpt-6.1-terra` did that more in xeode than in Codex, probably because
-xeode's rules ask for the whole job in few steps. So xeode now reads the closing words:
+#### Why the small model used to cost more
 
-- If they say that something is missing, it asks for the rest, up to eight times.
-- An answer that only refuses is taken out of the conversation first, because the model would say the same again.
-- A script that the model writes to `/tmp`, which the sandbox closes, goes to a folder where it works.
+Until this version `gpt-6.1-terra` got the same rules as the big models, and in the first published runs it used 51% more credits than Codex
+at medium thinking and 61% more at low. Two things caused almost all of it:
 
-This was needed in 17 of the 30 runs above, and it is what costs the credits: every round sends the whole conversation again. But every round also brings more of the job. In one of
-our practice jobs, decimal arithmetic, 42 of 113 results were right after the first answer and 97 at the end, on average over eight runs. `/budget` sets a limit, and Esc stops the work.
-With the two bigger models xeode never had to ask for the rest.
+- **"One patch with the whole change."** The rules ask every model to look once and then send the whole change as a single patch. The small
+  model answered that this was too much for one response, or wrote a small part of it and said so. xeode then asked for the rest, up to eight
+  times, and every one of those rounds sends the whole conversation again. It was needed in 17 of 30 runs. The rounds did bring more of the
+  job, but the last ones bought a handful of checks for a full round's price.
+- **Commands wrapped in JSON.** This model writes its files with shell commands rather than patches, and those went through the same JSON
+  arguments as every other tool, where every line break and quote is escaped. Over our runs that is about 9% more tokens for the same command,
+  and the model also wrote shorter, weaker files inside the escaping.
 
-We worked out the wording with two other jobs, but it was these five that showed us the problem, and we ran them again after each change. So this comparison is weaker
-than the main one. The runs of all versions are in [more](benchmarks/results/more).
+So models named in `small_models` now get rules and a `run` tool of their own (`SMALL_RULES` in `prompts.py`):
+
+- A change to a project that already has code, or something small and new, is still one patch with its tests.
+- A big new program is written one file per step with `cat > FILE <<'EOF'`, starting with the files the request is mostly about, and with no
+  tests until all of it is written. That is close to how the same model works in Codex, and it stops the "this is too much" answers.
+- Commands reach the model as plain text instead of JSON arguments.
+
+Asking for the rest is kept, because it still pays: it costs 0.2 to 0.35 credits and brings 5 to 21 more checks. It is now needed in 3 of the
+15 runs instead of more than half of them. The bigger models never needed it and their rules did not change, so their tables above still hold.
+
+**How far to trust this.** We read the weak runs of these same five jobs to find the two causes above, so the jobs are not independent of the
+fix. The new wording was worked out on eight other jobs before we ran these five again: on those it came out about 6% cheaper than Codex on
+big new packages with 6% more checks passed, cheaper on a change inside an existing project, and about half the price on small jobs. Codex's
+runs in the medium table are from the same afternoon and were not run again. So this comparison is weaker than the main one. Every version we
+tried, the worse ones included, is in [more](benchmarks/results/more).
+
+**Where it still loses.** At low thinking xeode is level with Codex rather than cheaper: the model gives up sooner there, so more rounds go on
+asking for the rest. The SQL job goes badly for both tools at low thinking, and worse for xeode: 8 and 12 of 80 checks in two runs, against
+Codex's 19 and 46. At medium the one weak run is the middle SQL run, 59 of 80.
 
 **Less thinking** saves little with the big model. One round of the five jobs with `gpt-6.3-astra` at low thinking took 57 credits in xeode instead of 66, and all five
 passed every check.
@@ -287,6 +306,7 @@ of four jobs that Codex did much better, for three reasons:
 - File contents were cut to about 1,000 tokens, and the model gave up on code that it couldn't see. Commands that only show files may now fill 10,000 tokens.
 - The built-in rules asked for few steps and few words, and the model took that as leave to do only a part. They now ask for everything first.
 - Nothing noticed when the model itself wrote that something was missing. xeode now asks for the rest, for as long as the answers bring more of it, at most eight times.
+  Small models have since got rules of their own and need the asking far less often: see [cheaper models](#cheaper-models).
 
 On the eleven practice jobs this costs about 12% more credits than before. All 33 runs passed, as they did before.
 

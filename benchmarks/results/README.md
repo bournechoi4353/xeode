@@ -16,10 +16,9 @@ The files in this folder hold the runs that count:
 | `2026-12-23-0248-gpt-6.3-astra-medium.jsonl` | xeode, three times each job |
 | `2026-12-23-0344-gpt-6.3-astra-low.jsonl` | xeode at low thinking, once each job |
 | `2026-12-23-0607-gpt-6.2-sol-medium.jsonl` | the middle model in both tools, three times each job, with the published version of xeode |
-| `2026-12-23-0230-gpt-6.1-terra-low.jsonl` | the small model in Codex, low thinking |
-| `2026-12-23-0445-gpt-6.1-terra-low.jsonl` | the small model in xeode, low thinking |
-| `2026-12-23-0313-gpt-6.1-terra-medium.jsonl` | the small model in Codex, medium thinking |
-| `2026-12-23-0447-gpt-6.1-terra-medium.jsonl` | the small model in xeode, medium thinking |
+| `2026-12-23-1528-gpt-6.1-terra-medium.jsonl` | the small model in Codex, medium thinking |
+| `2026-12-23-1601-gpt-6.1-terra-medium.jsonl` | the small model in xeode, medium thinking, with the rules small models now get |
+| `2026-12-23-1615-gpt-6.1-terra-low.jsonl` | the small model in both tools, low thinking |
 
 ## The other runs
 
@@ -40,5 +39,9 @@ released. Their runs are in [more](more), and none is left out:
 | `2026-12-23-0428-gpt-6.3-astra-medium.jsonl` | a late version once more with the big model, once each job | nothing: this was to see whether it still does as well as in the main table |
 | `2026-12-23-0553-gpt-6.3-astra-medium.jsonl` | the published version except for the last small things, once each job | nothing much: the same question again |
 | `2026-12-23-0604-gpt-6.1-terra-low.jsonl` | both tools, only the TinyDB job, once each | nothing: a test of the script after its last change, so that Ctrl-C stops it |
+| `2026-12-23-0445-gpt-6.1-terra-low.jsonl`, `2026-12-23-0447-gpt-6.1-terra-medium.jsonl` | the small model in xeode before it had rules of its own | these were published first, and used 51% more credits than Codex at medium thinking and 61% more at low |
+| `2026-12-23-0230-gpt-6.1-terra-low.jsonl`, `2026-12-23-0313-gpt-6.1-terra-medium-codex.jsonl` | Codex with the small model, the first two sets | nothing was wrong with them: the tables now use Codex's runs of 15:28 and 16:15, from the same afternoon as xeode's |
+| `2026-12-23-1513-gpt-6.1-terra-medium.jsonl` | a first try at rules of their own for small models; stopped after 19 runs | the model began with the smallest layer and ran tests in every step, and the SQL job fell to 11 and 14 of 80 |
+| `2026-12-23-1528-gpt-6.1-terra-medium.jsonl` | xeode's half of that afternoon's pair, with the wording still half-way | the same weakness on the SQL job, 14 of 80 in one run. Codex's half of that run is the file of the same name in the folder above, and the tables use it |
 
 What we changed is described under [cheaper models](../../benchmark.md#cheaper-models).

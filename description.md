@@ -3,7 +3,7 @@
 xeode is an open-source coding agent for the terminal. It runs on the user's own ChatGPT plan, and its main goal is to use as little of
 that plan as possible without losing context that matters. A second part, xeode3d, lets the same agent design real 3D parts and machines.
 
-- Version 0.2.0, early development, macOS only for now. MIT licence. The repository is `bournechoi4353/xeode`.
+- Version 0.2.0, early development, macOS and Windows 11. MIT licence. The repository is `bournechoi4353/xeode`.
 - One install brings both, for Python 3.12, with the commands `xeode` and `xeode3d`. uv fetches that Python by itself. It is about 360 MB to download and 1.2 GB on disk, nearly all of it for 3D.
 - xeode is in `xeode/` and needs four packages (`httpx`, `keyring`, `PyJWT[crypto]`, `prompt_toolkit`).
 - xeode3d is in `xeode3d/`. xeode runs it as a command and never imports it: its libraries take seconds to load, and a design's code belongs in a sandbox.
@@ -15,7 +15,7 @@ Keep these true in every change.
 
 **Signing in and OpenAI**
 - xeode uses the official Sign in with ChatGPT and calls the Responses API directly. It never reads Codex's login file and never uses internal ChatGPT backends.
-- Tokens are kept in the macOS Keychain, never in files, logs or error texts.
+- Tokens are kept in the macOS Keychain, or in Windows' Credential Manager (`VaultStore`, which splits a sign-in across entries), never in files, logs or error texts.
 - Model names come from the account's own list and live in the config. None is written into the code.
 - Don't rely on memory for endpoints, scopes, parameters or model names: check [OpenAI's page](https://developers.openai.com/siwc/token-sharing-open-source) and the Responses API docs. If they don't support something, say so and don't guess.
 
@@ -44,11 +44,11 @@ Keep these true in every change.
 1. `cli.py` reads the arguments and starts the full-screen app (`screen.py`) or the plain prompt (`ui.py`, also for `-p` and pipes).
 2. A message can bring files, lines and pictures with it (`mentions.py`). If it would send more than 20,000 new tokens, xeode asks first.
 3. `agent.py` sends the fixed start (`prompts.py`: rules and tools, then notes on the project), the history and the message, and streams the answer (`api.py`).
-4. The model works with five tools (`tools.py`): `read`, `search`, `patch`, `run` and `note_failure`. Several can run in one step.
+4. The model works with five tools (`tools.py`): `read`, `search`, `patch`, `run` and `note_failure`. Several can run in one step. Models named in `small_models` get `run` as plain text instead of JSON arguments, which is about 9% fewer tokens for the same command.
 5. A patch is free text matched by context (`patch.py`). It can move code by line numbers, change many files at once, and end with the command that checks it and the closing message.
 6. Changes and commands are shown and asked about, then recorded with a git checkpoint (`journal.py`). Commands run in the sandbox (`sandbox.py`, `git.py`). `/tmp` is closed there, so a script that the model writes to it goes to the chat's own temporary folder.
 7. If the check at the end of a patch passes, the turn is over without another request. If it fails, the model gets the output. In a pipe such as `pytest | tail`, every part has to end well, and output that tells of failed tests never counts as passed.
-8. If the model's closing words say that something asked for is missing, xeode asks for the rest, up to eight times while the answers bring more of it. An answer that only says that the job is too big is taken out of the conversation first, because small models repeat it. Reasons from outside, such as a missing login, are left alone.
+8. If the model's closing words say that something asked for is missing, xeode asks for the rest, up to eight times while the answers bring more of it. An answer that only says that the job is too big is taken out of the conversation first, because small models repeat it. Reasons from outside, such as a missing login, are left alone. Models named in `small_models` get rules of their own (`SMALL_RULES`), which ask for one file per step on a big new program instead of one patch for all of it; that brought the asking down from more than half of the benchmark runs to 3 of 15.
 9. The turn ends with a line about the tokens it used and what was kept out of the context (`insight.py`).
 
 ## Where the tokens are saved
@@ -82,7 +82,7 @@ What was tried and what it gave, also the ideas that failed, is in [benchmark.md
 - **Checks:** overlaps, motion through the whole range, wall thickness, printing, screws and fits, gear strength, stress (gmsh and scikit-fem), and a simulation with gravity (MuJoCo). Saved tests run again when a part changes, and find their faces again when its sizes change (`picks.py`).
 - **Piece by piece:** once the whole design stands, each pair of gears, each joint and each part gets a round of its own with its own tests, then the whole (`pieces.py` on both sides). `/pieces off` ends this.
 - **Files:** 3MF plates for the slicer, STEP, STL, DXF, SVG, PDF templates, a shopping list and an assembly guide.
-- **First use:** macOS checks a library when it is first loaded, and for these that takes about a minute, longer than a build may take. So xeode runs `xeode3d setup` once after an install or an update, outside the sandbox and before the first command of a design (`Toolbox.prepare_design`). It remembers that in `~/.xeode/3d-ready`.
+- **First use:** the system checks a library when it is first loaded, and for these that takes about a minute, longer than a build may take. So xeode runs `xeode3d setup` once after an install or an update, outside the sandbox and before the first command of a design (`Toolbox.prepare_design`). It remembers that in `~/.xeode/3d-ready`.
 
 ## The code
 
@@ -131,10 +131,12 @@ Checked in December 2026.
 
 ## Limits
 
-- macOS only. The sandbox uses `sandbox-exec`, which Apple calls deprecated, though it works. Windows and Linux need their own.
+- macOS and Windows 11. On macOS the sandbox uses `sandbox-exec`, which Apple calls deprecated, though it works. On Windows it uses the system's own process containment (`windows.py`), which needs no administrator, but needs Windows 11 with its updates and Git for Windows 2.98 or later; with an older Git xeode says so and asks before every command. Linux needs its own.
+- Only `gpt-6.1-terra` was measured with `SMALL_RULES`. `gpt-6-luna` is in `small_models` as well because it is smaller still, but the five jobs have not been run with it.
+- Signing in on Windows writes to the Credential Manager. Its own tests pass and the store was exercised with a stand-in for OpenAI, but a real browser sign-in on Windows has not been run.
 - `!command` runs in the user's own shell, outside the sandbox, and `/undo` doesn't cover it.
 - Outside a git repository, and in repositories inside the project, `/undo` covers edits but not what commands changed.
-- The smaller the model, the less xeode saves. On the five benchmark jobs it used 49% fewer credits than Codex with `gpt-6.3-astra` and 25% fewer with `gpt-6.2-sol`, but 51 to 61% more with `gpt-6.1-terra`: see "Cheaper models" in [benchmark.md](benchmark.md).
+- The smaller the model, the less xeode saves. On the five benchmark jobs it used 49% fewer credits than Codex with `gpt-6.3-astra` and 25% fewer with `gpt-6.2-sol`, and with `gpt-6.1-terra` 32% fewer at medium thinking but the same at low: see "Cheaper models" in [benchmark.md](benchmark.md).
 - One known gap in xeode3d: a program that already runs as the user and swaps a folder for a link in the moment between the check and the use isn't caught.
 
 ## Working on it

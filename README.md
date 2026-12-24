@@ -6,7 +6,7 @@
   <b>An open-source alternative to OpenAI's Codex CLI that used about half the credits<br>in our benchmark, with a built-in 3D modeling mode.</b>
 </p>
 <p align="center">
-  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-30303c?style=flat-square">
+  <img alt="Platform: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-30303c?style=flat-square">
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-a8b8ff?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-b8a8f8?style=flat-square"></a>
 </p>
@@ -20,7 +20,7 @@ uv tool install git+https://github.com/bournechoi4353/xeode.git
 
 <p align="center">
   <sub>Brings xeode and its 3D mode together: about 360 MB to download, 1.2 GB on disk.<br>
-  Needs macOS 12 or later, <a href="https://docs.astral.sh/uv/">uv</a>, git and a ChatGPT account. Then run <code>xeode</code> in your project.</sub>
+  Needs macOS 12 or later or Windows 11, <a href="https://docs.astral.sh/uv/">uv</a>, git and a ChatGPT account. Then run <code>xeode</code> in your project.</sub>
 </p>
 
 > [!WARNING]
@@ -48,7 +48,7 @@ We gave Codex and xeode the same five jobs, three times each, with the same mode
 
 - **Look at the credits, not at the tokens.** Credits are OpenAI's price for the tokens. Most of what Codex sends is cached input, which costs a twentieth, so the total of all tokens flatters us.
 - **The code has to work.** Both tools passed every hidden check in all of their 15 runs. One check contradicted the job's text, so we corrected it after the runs. Before that, xeode had 13 of 15: [what was wrong](benchmark.md#the-check-we-corrected).
-- **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25% fewer credits, and with the small `gpt-6.1-terra` the saving is gone. There xeode got as much of the five jobs done as Codex, or a little more, but used 51% more credits. [More on that](benchmark.md#cheaper-models).
+- **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25% fewer credits, and with the small `gpt-6.1-terra` 32% fewer at medium thinking but no less at all at low. [More on that](benchmark.md#cheaper-models).
 - **Check it yourself** with one command: `python3 benchmarks/run.py`. The jobs, the hidden checks and every run are in [benchmarks](benchmarks/README.md). [benchmark.md](benchmark.md) has all the measurements, also the bad ones.
 
 ### How it works
@@ -102,13 +102,13 @@ The design opens in your browser and changes while the model works. Turn it, cut
 | `DXF`, `SVG`, `PDF` | outlines for a laser or router, and templates at full size |
 | shopping list, assembly guide | what to buy, and every step with a picture |
 
-It comes with xeode, so there is nothing more to install. The first design after an install or an update starts about a minute later, because macOS checks the 3D libraries once. How the 3D mode works and what its checks mean is in [its own README](xeode3d/README.md).
+It comes with xeode, so there is nothing more to install. The first design after an install or an update starts about a minute later, because the 3D libraries are checked once. How the 3D mode works and what its checks mean is in [its own README](xeode3d/README.md).
 
 When the whole design stands, xeode goes through it once more piece by piece, with tests for each. That makes better designs and takes far more of your plan than writing code; `/pieces off` leaves it out. Results are estimates, never proof that something is safe.
 
 ## Quickstart and commands
 
-1. Install xeode with the line at the top and run `xeode login`. Sign in with ChatGPT in your browser. Your tokens go to the macOS Keychain. If macOS asks about it later, that is xeode reading its own entry: choose *Always Allow*.
+1. Install xeode with the line at the top and run `xeode login`. Sign in with ChatGPT in your browser. Your tokens go to the macOS Keychain, or to Windows' Credential Manager. If macOS asks about it later, that is xeode reading its own entry: choose *Always Allow*.
 2. Run `xeode` in your project.
 3. Ask for something: "find out why the search crashes on an empty text, and fix it". xeode shows each change and command, and you say yes or no.
 
@@ -168,12 +168,14 @@ Settings are in `~/.xeode/config.toml`. The ones people change:
 | `warn_tokens` | `20000` | ask before a message that sends more new tokens than this |
 | `budget` | `0` | a limit of new tokens for each chat; 0 is none |
 | `alerts` | `"bell"` | or `"desktop"`, or `"off"` |
+| `small_models` | `["terra", "luna"]` | parts of model names that get the rules for small models: a big new program one file per step, and commands as plain text |
 
 Standing instructions belong in `AGENTS.md`. Keep it short, because it is part of every request. Your own slash commands are Markdown files in `.xeode/commands/`.
 
 ## Safety
 
-- Commands run in a sandbox of macOS: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- Commands run in a sandbox — `sandbox-exec` on macOS, Windows' own process containment on Windows 11: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- On Windows the sandbox needs Git for Windows 2.98 or later, because older ones can't start Git Bash inside it. With an older Git, xeode says so and asks before every command instead.
 - `/undo` covers files that git doesn't ignore. Outside a git repository, and in repositories inside your project, it covers edits but not what commands changed.
 - Checkpoints are kept in your repository as `refs/xeode/*`. A normal `git push` doesn't send them.
 - Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI, and nowhere else.

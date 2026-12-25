@@ -330,28 +330,30 @@ xeode used **61.98% fewer credits** (557.47 fewer) and solved **three fewer task
 
 We estimated credits from token counts: 200 per million uncached input tokens, 10 per million cached input tokens and 1,000 per million output tokens. These are not measured plan deductions. Totals use unrounded costs.
 
-<details>
-<summary>All 18 tasks</summary>
+On the **12 tasks both tools solved**, xeode used **59% fewer credits**. This comparison leaves out tasks where xeode was cheaper but failed.
 
-| Task | Codex | Credits | xeode | Credits | Credits saved |
-| --- | --- | ---: | --- | ---: | ---: |
-| adaptix-name-mapping-aliases | Pass | 25.49 | Pass | 13.47 | 47.15% |
-| claude-code-by-agents-recursive-delegation | Pass | 15.78 | Pass | 6.19 | 60.80% |
-| dynamodb-toolbox-conditional-attribute-requirements | Pass | 87.16 | Pass | 27.83 | 68.07% |
-| dynamodb-toolbox-lazy-recursive-schemas | Pass | 167.32 | Pass | 50.35 | 69.90% |
-| eicrud-keyset-pagination-cursor | Pass | 37.74 | Fail | 10.81 | 71.35% |
-| fastapi-implicit-head-options | Pass | 28.70 | Pass | 12.19 | 57.53% |
-| fd-deterministic-multi-key-sorting | Pass | 20.29 | Pass | 8.38 | 58.69% |
-| igel-persist-feature-schema | Fail | 20.55 | Fail | 8.47 | 58.78% |
-| koota-query-predicates | Fail | 56.03 | Fail | 42.43 | 24.27% |
-| kysely-window-grouping-helpers | Pass | 31.98 | Pass | 13.57 | 57.57% |
-| langchain-request-coalescing | Pass | 39.50 | Pass | 18.55 | 53.03% |
-| opa-template-string-reconstruction | Pass | 81.79 | Fail | 1.76 | 97.84% |
-| optique-conditional-option-dependencies | Pass | 100.13 | Fail | 27.78 | 72.26% |
-| sqlfmt-create-table-ddl-formatting | Fail | 56.99 | Fail | 28.22 | 50.49% |
-| tengo-callable-instance-isolation | Pass | 30.48 | Pass | 12.25 | 59.83% |
-| testem-per-launcher-reports | Pass | 30.18 | Pass | 10.50 | 65.22% |
-| true-myth-iterable-collection-combinators | Pass | 17.26 | Pass | 16.06 | 6.96% |
-| valibot-recursive-schema-composition | Pass | 52.11 | Pass | 33.19 | 36.30% |
+<details>
+<summary>Every task</summary>
+
+| Round | Task | Codex | xeode | Cheaper by | Solved by |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | true-myth | 17.3 | 16.1 | 7% | both |
+| 1 | testem | 30.2 | 10.5 | 65% | both |
+| 1 | tengo | 30.5 | 12.2 | 60% | both |
+| 1 | adaptix | 25.5 | 13.5 | 47% | both |
+| 1 | igel | 20.6 | 8.5 | 59% | neither |
+| 1 | koota | 56.0 | 42.4 | 24% | neither |
+| 1 | opa | 81.8 | 1.8 | 98% | Codex |
+| 1 | dynamodb conditional | 87.2 | 27.8 | 68% | both |
+| 1 | fd | 20.3 | 8.4 | 59% | both |
+| 1 | eicrud | 37.7 | 10.8 | 71% | Codex |
+| 2 | valibot | 52.1 | 33.2 | 36% | both |
+| 2 | sqlfmt | 57.0 | 28.2 | 50% | neither |
+| 2 | dynamodb lazy schemas | 167.3 | 50.4 | 70% | both |
+| 2 | optique | 100.1 | 27.8 | 72% | Codex |
+| 2 | langchain | 39.5 | 18.6 | 53% | both |
+| 2 | claude-code-by-agents | 15.8 | 6.2 | 61% | both |
+| 2 | kysely | 32.0 | 13.6 | 58% | both |
+| 2 | fastapi | 28.7 | 12.2 | 58% | both |
 
 </details>

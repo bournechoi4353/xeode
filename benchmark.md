@@ -3,6 +3,8 @@
 Does xeode really use less of your ChatGPT plan than OpenAI's own Codex, and is its code as good? Here is everything we measured,
 including what went wrong. To check it yourself, run [one command](benchmarks/README.md).
 
+For work on existing projects, see the [18-task DeepSWE comparison](#5-deepswe-v11). The five jobs below measure writing new code.
+
 **In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Both tools passed every hidden check in all of their 15 runs. That is after we had corrected [one check that was wrong](#the-check-we-corrected): before, xeode had 13 of 15.
 
 The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it used 32% fewer credits and
@@ -314,3 +316,42 @@ On the eleven practice jobs this costs about 12% more credits than before. All 3
 
 [offline.py](benchmarks/tuning/offline.py) replays a fixed list of seven steps, among them two test runs and three reads of files, without a model. With xeode's limits, 44,358 tokens
 are sent over all steps. Without them it's 229,159. That is 81% less, for this list. It says nothing about Codex, which has limits of its own.
+
+## 5. DeepSWE v1.1
+
+In an earlier run of [DeepSWE](https://deepswe.datacurve.ai/), both tools received grades on **18 of 113 tasks** using `gpt-6.3-astra` at medium reasoning effort. These are all 18 paired results from that run, not a full-suite score.
+
+| Tool | Solved | Pass rate | Total credits | Credits per solve |
+| --- | ---: | ---: | ---: | ---: |
+| Codex | 15/18 | 83.33% | 899.47 | 59.96 |
+| xeode | 12/18 | 66.67% | 342.00 | 28.50 |
+
+xeode used **61.98% fewer credits** (557.47 fewer) and solved **three fewer tasks**. Its cost per solve was **52.47% lower**, counting credits spent on failed attempts.
+
+We estimated credits from token counts: 200 per million uncached input tokens, 10 per million cached input tokens and 1,000 per million output tokens. These are not measured plan deductions. Totals use unrounded costs.
+
+<details>
+<summary>All 18 tasks</summary>
+
+| Task | Codex | Credits | xeode | Credits | Credits saved |
+| --- | --- | ---: | --- | ---: | ---: |
+| adaptix-name-mapping-aliases | Pass | 25.49 | Pass | 13.47 | 47.15% |
+| claude-code-by-agents-recursive-delegation | Pass | 15.78 | Pass | 6.19 | 60.80% |
+| dynamodb-toolbox-conditional-attribute-requirements | Pass | 87.16 | Pass | 27.83 | 68.07% |
+| dynamodb-toolbox-lazy-recursive-schemas | Pass | 167.32 | Pass | 50.35 | 69.90% |
+| eicrud-keyset-pagination-cursor | Pass | 37.74 | Fail | 10.81 | 71.35% |
+| fastapi-implicit-head-options | Pass | 28.70 | Pass | 12.19 | 57.53% |
+| fd-deterministic-multi-key-sorting | Pass | 20.29 | Pass | 8.38 | 58.69% |
+| igel-persist-feature-schema | Fail | 20.55 | Fail | 8.47 | 58.78% |
+| koota-query-predicates | Fail | 56.03 | Fail | 42.43 | 24.27% |
+| kysely-window-grouping-helpers | Pass | 31.98 | Pass | 13.57 | 57.57% |
+| langchain-request-coalescing | Pass | 39.50 | Pass | 18.55 | 53.03% |
+| opa-template-string-reconstruction | Pass | 81.79 | Fail | 1.76 | 97.84% |
+| optique-conditional-option-dependencies | Pass | 100.13 | Fail | 27.78 | 72.26% |
+| sqlfmt-create-table-ddl-formatting | Fail | 56.99 | Fail | 28.22 | 50.49% |
+| tengo-callable-instance-isolation | Pass | 30.48 | Pass | 12.25 | 59.83% |
+| testem-per-launcher-reports | Pass | 30.18 | Pass | 10.50 | 65.22% |
+| true-myth-iterable-collection-combinators | Pass | 17.26 | Pass | 16.06 | 6.96% |
+| valibot-recursive-schema-composition | Pass | 52.11 | Pass | 33.19 | 36.30% |
+
+</details>

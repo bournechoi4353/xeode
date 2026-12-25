@@ -5,8 +5,8 @@ including what went wrong. To check it yourself, run [one command](benchmarks/RE
 
 **In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Both tools passed every hidden check in all of their 15 runs. That is after we had corrected [one check that was wrong](#the-check-we-corrected): before, xeode had 13 of 15.
 
-The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it passed 98% of the checks
-and Codex 95%, but it used 51% more credits: see [cheaper models](#cheaper-models).
+The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it used 32% fewer credits and
+passed 93% of the checks, Codex 94%. At low thinking it saved nothing: see [cheaper models](#cheaper-models).
 
 What to keep in mind:
 

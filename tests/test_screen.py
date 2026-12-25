@@ -1,12 +1,15 @@
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import servers
 from conftest import FakeAPI, completed, message, shell
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.input import create_pipe_input
@@ -195,7 +198,7 @@ SHIFT_TAB = "\x1b[Z"
 
 def test_shift_tab_goes_through_the_modes(root):
     def steps(ui, press):
-        for mode, says in (("auto", "asks only about the network"), ("plan", "changes no files"), ("ask", "asks before")):
+        for mode, says in (("auto", "asks about the network"), ("plan", "changes no files"), ("ask", "asks before")):
             press(SHIFT_TAB)
             until(lambda: ui.mode == mode, mode)
             idle(ui)
@@ -278,6 +281,58 @@ def test_the_network_still_asks_in_auto_mode_until_allowed(root):
         idle(ui)
     run = lambda n: completed(call("run", n, command=f"echo {n}", network=True))
     use(root, steps, run(1), run(2), completed(message("Done")), run(3), completed(message("OK")), auto=True)
+
+
+def test_a_question_hides_nothing(root):
+    def steps(ui, press):
+        press("go\r")
+        until(lambda: ui.question, "the question")
+        assert "echo a\\u001b[2K\\u202e" in ui.question.text and "\x1b" not in ui.question.text
+        time.sleep(screen.SETTLED + 0.1)
+        press("n")
+        idle(ui)
+    use(root, steps, completed(call("run", command="echo a\x1b[2K\u202e")), completed(message("OK")))
+
+
+def test_mcp_servers_can_be_allowed_at_a_question(root):
+    (root / "server.py").write_text(Path(servers.__file__).read_text())
+    add = lambda n: completed(call("mcp", n, server="demo", tool="add", arguments={"a": n, "b": 1}))
+
+    def allow(ui, press, says):
+        until(lambda: ui.question, "a question")
+        assert ("a", says) in ui.question.choices
+        time.sleep(screen.SETTLED + 0.1)
+        press("a")
+
+    def steps(ui, press):
+        press(f"/mcp add demo --env DEMO_KEY=abc12345 '{sys.executable}' ./server.py\r")
+        until(lambda: any("demo is connected" in (b.text or "") for b in ui.blocks), "connecting")
+        assert any("DEMO_KEY=[hidden]" in (b.text or "") for b in ui.blocks) and not any("abc12345" in (b.text or "") for b in ui.blocks)
+        idle(ui)
+        press("go\r")
+        allow(ui, press, "Always allow this tool")
+        until(lambda: any(b.text == "Two sums" for b in ui.blocks), "the end")  # the second sum didn't ask
+        idle(ui)
+        ui.app.servers.get("demo").close()  # it lies where commands can change it, so starting it again takes a yes
+        press(SHIFT_TAB)
+        until(lambda: ui.auto, "switching")
+        ui.allowed.clear()
+        press("go on\r")
+        allow(ui, press, "Always start it")
+        until(lambda: ui.question and "Start" not in ui.question.text, "the next question")
+        allow(ui, press, "Always allow this server")
+        until(lambda: any(b.text == "Done" for b in ui.blocks), "the end")
+        idle(ui)
+    use(root, steps, add(1), add(2), completed(message("Two sums")), add(3), completed(message("Done")))
+
+
+def test_a_new_chat_tells_what_the_project_suggests(root):
+    (root / ".mcp.json").write_text('{"mcpServers": {"unreal-mcp": {"type": "http", "url": "http://127.0.0.1:8000/mcp"}}}')
+
+    def steps(ui, press):
+        page = "\n".join("".join(part[1] for part in line) for line in ui._draw_welcome(100, 40))
+        assert "This project suggests an MCP server: unreal-mcp. See /mcp" in page
+    use(root, steps)
 
 
 def test_the_mode_cannot_change_under_a_plan(root):

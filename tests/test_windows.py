@@ -1,6 +1,8 @@
 """What is different on Windows. All that can be tried without one runs everywhere; commands in the containment are in test_safety.py."""
+import base64
 import importlib.util
 import io
+import json
 import os
 import socket
 import struct
@@ -391,8 +393,8 @@ def test_pictures_without_the_tool_of_the_mac(tmp_path, monkeypatch):
     Image.new("RGB", (300, 90), "red").save(tmp_path / "wide.jpg", exif=turned)
     note.write_text("no picture")
     assert images.size(tmp_path / "wide.jpg") == 300 and images.size(note) == 0
-    part = images.load(tmp_path / "wide.jpg", 100, tmp_path / "tmp")
-    assert part["image_url"].startswith("data:image/jpeg;base64,") and Image.open(tmp_path / "tmp/image.jpeg").size == (30, 100)
+    kind, data = images.load(tmp_path / "wide.jpg", 100)["image_url"].split(",")
+    assert kind == "data:image/jpeg;base64" and Image.open(io.BytesIO(base64.b64decode(data))).size == (30, 100)
 
 
 # -- programs --
@@ -428,6 +430,28 @@ def test_a_program_that_is_given_something(tmp_path):
     said = process.communicate(b"abc" * 100_000)[0]
     process.close()
     assert said == b"ABC" * 100_000 and process.returncode == 0 and (tmp_path / "errors").read_text() == "aside"
+
+
+def test_a_script_gets_its_arguments_through_cmd():
+    plain = [r"C:\Program Files\x.exe", "a b", 'say "hi"', "c\\"]
+    assert windows.line(plain) == subprocess.list2cmdline(plain)
+    said = windows.line([r"C:\node js\npx.cmd", "-y", "@a/b@1", "a & b", "%PATH%", 'q"x', "end\\"])
+    assert said.endswith(r'cmd.exe" /e:ON /v:OFF /d /c ""C:\node js\npx.cmd" "-y" "@a/b@1" "a & b" "%%cd:~,%PATH%%cd:~,%" "q""x" "end\\""')
+    with pytest.raises(ValueError, match="line breaks"):
+        windows.line(["x.CMD", "a\nb"])
+
+
+@on_windows
+@pytest.mark.parametrize("ending", ["py", "cmd"])
+def test_a_program_gets_exactly_the_arguments_it_was_given(tmp_path, ending):
+    (tmp_path / "show.py").write_text("import json, sys; print(json.dumps(sys.argv[1:]))")
+    (tmp_path / "show.cmd").write_text(f'@"{sys.executable}" "%~dp0show.py" %*\n')
+    given = ["-y", "a b", "", 'say "hi"', "50%", "%PATH%", "%CD%", "!PATH!", "a&b|c>d<e^f", "end\\", 'end\\"', "(x)", "a,b;c=d", "ü ☀", "*.py", "'"]
+    process = windows.Process(windows.line([*([sys.executable, str(tmp_path / "show.py")] if ending == "py" else [str(tmp_path / "show.cmd")]), *given]), tmp_path, dict(os.environ))
+    said = process.stdout.read()
+    process.wait(20)
+    process.close()
+    assert json.loads(said) == given
 
 
 @on_windows

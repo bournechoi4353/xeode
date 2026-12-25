@@ -4,6 +4,7 @@ Styled text is a list of (style, text) pairs, with a click handler as an optiona
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -388,6 +389,9 @@ def step_of(call: dict) -> str:
             f" ({args['glob']})" if args.get("glob") else "")
     if name == "run":
         return f"Run: {args.get('command', '')}"
+    if name == "mcp":
+        given = args.get("arguments")
+        return f"{args.get('server', 'mcp')}: {args.get('tool') or 'tools'}" + (f" {json.dumps(given, ensure_ascii=False)}" if given else "")
     return f"noted: {args.get('note', '')}" if name == "note_failure" else name
 
 

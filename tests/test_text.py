@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from xeode.output import clean, estimate, preview, safe, shows_files, shows_failures
+from xeode.output import clean, estimate, preview, safe, shows_files, shows_failures, visible
 from xeode.patch import PatchError, apply_hunks, parse
 
 
@@ -13,6 +13,14 @@ def test_clean():
     assert clean("a\na\nb") == "a\na\nb"
     assert clean("a\n\n\n\nb") == "a\n\nb"
     assert "\x1b" not in safe("\x1b]52;c;aGk=\x07hi") and safe("\x1b]0;t\x07hi") == "hi"
+
+
+def test_nothing_is_missing_from_what_the_user_agrees_to():
+    assert visible("rm x\x1b[2K\x1b[1Gls\r") == "rm x\\u001b[2K\\u001b[1Gls\\u000d" and visible("a\u202eb\u200bc\ufeff\U000e0041\x9b") == "a\\u202eb\\u200bc\\ufeff\\ue0041\\u009b"
+    assert visible("a\u2800\u3164\u115f\u1160\uffa0b") == "a\\u2800\\u3164\\u115f\\u1160\\uffa0b"  # blanks that don't count as such
+    plain = "tab\tand\nline, é, ü, 日本語, العربية, 😀, ❤️"
+    assert visible(plain) == plain and visible("a\r\nb") == "a\nb"
+    assert safe("half \ud83c") == "half \ufffd" and visible("half \ud83c") == "half \\ud83c"
 
 
 def test_preview_keeps_both_ends():

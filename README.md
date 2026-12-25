@@ -139,6 +139,7 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 | `/check pytest -q` | run this after edits; only failures go to the model |
 | `/cost`, `/why`, `/context`, `/budget` | what was used, why, what the model sees now, and a limit |
 | `/github` | whether pushing to GitHub works, and signing in to it |
+| `/mcp` | connect [MCP servers](#mcp-servers), which give the model more tools |
 | `/3d`, `/view`, `/pieces` | design in 3D, show a design, work through it piece by piece |
 | `/model`, `/effort`, `/theme`, `/vim`, `/alerts` | settings |
 
@@ -156,6 +157,31 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 | Ctrl-N, Ctrl-B, Ctrl-Q | new chat, hide the list, quit |
 
 You can also click everything, scroll with the wheel, and drag to copy.
+
+### MCP servers
+
+An [MCP](https://modelcontextprotocol.io) server gives the model more tools, such as a browser, a database or an issue tracker. It is a program on your computer or has an address:
+
+```
+/mcp add playwright npx -y @playwright/mcp@latest
+/mcp add linear https://mcp.linear.app/mcp
+/mcp add github https://api.githubcopilot.com/mcp/ --header "Authorization: Bearer YOUR_TOKEN"
+```
+
+After `/mcp add` you can also paste what a server's page shows for other programs: its JSON, or a whole line such as `claude mcp add ...`. A server is for this project, or for all of them with `--scope user`.
+
+| | |
+|---|---|
+| `/mcp`, `/mcp NAME` | your servers, and what one of them offers |
+| `/mcp login NAME` | sign in to a server in your browser, if it wants that |
+| `/mcp allow NAME`, `/mcp ask NAME` | use its tools without asking, or ask each time |
+| `/mcp off NAME`, `/mcp on NAME`, `/mcp remove NAME` | stop using it, use it again, forget it |
+
+- **It costs few tokens.** The model gets the names of your servers, about 190 tokens in a chat, and looks up a server's tools when it needs them. For the official servers for files, GitHub and the browser, 69 tools in all, we estimate that list at 2,800 tokens. As JSON, the way it is usually sent, it would be 15,600.
+- **It asks before each use,** in auto mode too, until you allow a tool or a server.
+- **A key in what you add** goes to the Keychain or the Credential Manager, not into a file. xeode knows it by its name and its looks, and shows `[hidden]` in its place. It reads your keys only for a server that has one.
+- **A program starts in a folder of its own.** Add `--cwd .` after the name if it has to start in your project. xeode then asks before each start, because commands can change what is there.
+- **If your project has a `.mcp.json`,** xeode shows what is in there and uses none of it until you type `/mcp on NAME`.
 
 ### Settings
 
@@ -175,10 +201,11 @@ Standing instructions belong in `AGENTS.md`. Keep it short, because it is part o
 ## Safety
 
 - Commands run in a sandbox — `sandbox-exec` on macOS, Windows' own process containment on Windows 11: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- MCP servers run outside the sandbox, with your rights, and see what the model sends them. Connect only those you trust. `/undo` takes back what one on your computer changed in the project, but not what one on the web did.
 - On Windows the sandbox needs Git for Windows 2.98 or later, because older ones can't start Git Bash inside it. With an older Git, xeode says so and asks before every command instead.
 - `/undo` covers files that git doesn't ignore. Outside a git repository, and in repositories inside your project, it covers edits but not what commands changed.
 - Checkpoints are kept in your repository as `refs/xeode/*`. A normal `git push` doesn't send them.
-- Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI, and nowhere else.
+- Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI, and to nobody else unless the model uses an MCP server that you connected.
 - OpenAI offers no way to read what is left of your plan. Look at <https://chatgpt.com/settings/usage>.
 
 xeode isn't made or endorsed by OpenAI.

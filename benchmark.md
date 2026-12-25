@@ -305,7 +305,7 @@ of four jobs that Codex did much better, for three reasons:
 
 - File contents were cut to about 1,000 tokens, and the model gave up on code that it couldn't see. Commands that only show files may now fill 10,000 tokens.
 - The built-in rules asked for few steps and few words, and the model took that as leave to do only a part. They now ask for everything first.
-- Nothing noticed when the model itself wrote that something was missing. xeode now asks for the rest, for as long as the answers bring more of it, at most eight times.
+- Nothing noticed when the model itself wrote that something was missing. xeode now asks for the rest, for as long as the answers bring more of it, at most four times.
   Small models have since got rules of their own and need the asking far less often: see [cheaper models](#cheaper-models).
 
 On the eleven practice jobs this costs about 12% more credits than before. All 33 runs passed, as they did before.

@@ -10,11 +10,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import home, read, write_atomic
+from .config import home, is_link, read, write_atomic
 from .context import CALLS, Context, Entry, result, text_of, typed
 from .output import safe
 
 TITLE = 70  # characters
+TMP = "xeode-"  # how the folders for commands' own files begin
 DESIGN = "Design this as a 3D model: "  # how /3d begins a message
 INTERRUPTED = "Interrupted before a result was recorded. Check the current state before repeating this."
 
@@ -57,6 +58,12 @@ def project_dir(root: Path) -> Path:
     return path
 
 
+def is_tmp(path: str) -> bool:
+    """Whether a path leads through a folder where commands keep their own files. Each chat has one."""
+    ways, there = (Path(path), Path(os.path.realpath(path))), os.path.realpath(tempfile.gettempdir()).lower()
+    return any(place.name.lower().startswith(TMP) and os.path.realpath(place.parent).lower() == there for way in ways for place in (way, *way.parents))
+
+
 class Failures:
     """Approaches that didn't work, kept per project across sessions."""
 
@@ -80,9 +87,9 @@ class Session:
         self.outputs = self.dir / "outputs"
         # Outside ~/.xeode, which commands can't see into: SQLite and others need to read the parent folders.
         name = hashlib.sha256(str(self.dir).encode()).hexdigest()[:12]
-        self.tmp = Path(os.path.realpath(tempfile.gettempdir())) / f"xeode-{name}"
-        for path in (self.outputs, self.tmp):
-            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.tmp = Path(os.path.realpath(tempfile.gettempdir())) / f"{TMP}{name}"
+        self.outputs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.make_tmp()
         self.events, self.transcript = self.dir / "events.jsonl", self.dir / "log.txt"
         self.context = Context()
         self.settings: dict = {}
@@ -90,6 +97,13 @@ class Session:
         self.turn = 0
         self.asked: list[tuple[int, list[Entry]]] = []  # each message from the user with what came with it, by turn
         self._load()
+
+    def make_tmp(self) -> Path:
+        """The folder for commands' own files. The system may have tidied it away, and a link in its place could lead anywhere."""
+        if is_link(self.tmp):
+            self.tmp.unlink()
+        self.tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return self.tmp
 
     # -- loading ----------------------------------------------------------
 

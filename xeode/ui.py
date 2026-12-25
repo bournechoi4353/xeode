@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from . import geode, themes
 from .config import APART
 from .markdown import Markdown
-from .output import safe
+from .output import clip_line, safe, visible
 from .tools import ABSENT
 from .viewer import Viewers
 
@@ -206,7 +206,7 @@ class Terminal:
     def show_diff(self, diff: str) -> None:
         if self.quiet:
             return
-        lines = safe(diff).split("\n")
+        lines = visible(diff).split("\n")
         approved = self.auto or "edits" in self.allowed
         shown = lines[:DIFF_LINES] if approved else lines
         roles = {"+": "add", "-": "remove", "@": "hunk"}
@@ -231,7 +231,7 @@ class Terminal:
         """A yes/no question about cost. Without anyone to ask, the work goes ahead."""
         if not self.interactive or self.auto:
             return True
-        self._print(self.paint("strong", safe(question)))
+        self._print(self.paint("strong", visible(question)))
         while True:
             try:
                 answer = self._input("[y]es, [n]o: ").lower()
@@ -250,7 +250,10 @@ class Terminal:
             self.missed |= auto
             return False, ABSENT
         self.alert("Waiting for your approval")
-        self._print(self.paint("strong", safe(question)))
+        lines, (width, height) = visible(question).split("\n"), shutil.get_terminal_size()
+        self._print(self.paint("strong", "\n".join(lines)))
+        if sum(1 + len(line) // width for line in lines) > height - 3:  # its start is out of sight
+            self._print(self.paint("strong", f"This was all of: {clip_line(lines[0], 200)}"))
         choices = ("[y]es, [n]o" + (", [a]lways this session" if key else "") + (", [s]top asking (auto mode)" if auto else "")
                    + ", or type what to do instead: ")
         while True:

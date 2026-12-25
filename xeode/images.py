@@ -7,6 +7,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 
@@ -20,18 +21,18 @@ def is_image(path: str | Path) -> bool:
     return Path(path).suffix.lower() in KINDS
 
 
-def load(path: Path, limit: int, tmp: Path) -> dict:
+def load(path: Path, limit: int) -> dict:
     """The part of a message that holds a picture, at most `limit` pixels a side."""
     if path.stat().st_size > MAX_IMAGE:
         raise ValueError("the image is over 20 MB")
     kind = KINDS[path.suffix.lower()]
-    if size(path) > limit:
-        kind = "jpeg" if kind == "jpeg" else "png"
-        tmp.mkdir(exist_ok=True, mode=0o700)
-        small = tmp / f"image.{kind}"
-        if _shrink(path, kind, limit, small):
-            path = small
-    data = base64.b64encode(path.read_bytes()).decode()
+    with tempfile.TemporaryDirectory(prefix="xeode-") as folder:  # not one where commands can write: the tool would follow a link that they left there
+        if size(path) > limit:
+            kind = "jpeg" if kind == "jpeg" else "png"
+            small = Path(folder) / f"image.{kind}"
+            if _shrink(path, kind, limit, small):
+                path = small
+        data = base64.b64encode(path.read_bytes()).decode()
     return {"type": "input_image", "image_url": f"data:image/{kind};base64,{data}", "detail": "auto"}
 
 

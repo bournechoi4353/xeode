@@ -1,12 +1,15 @@
 """The tools the model can call. Each returns a short string; errors are strings too."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import difflib
 import fnmatch
 import hashlib
+import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -16,12 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ContextManager, Protocol
 
-from . import git, images, sandbox, viewer, windows
+from . import git, images, sandbox, signatures, viewer, windows
 from . import patch as patches
 from .config import WINDOWS, Config, home, is_link, log_error, write_atomic
 from .context import arguments, text_of, typed
 from .journal import GIT, Journal, Snapshot, State, git_root
-from .output import MAX_LINE, clean, clip_line, estimate, preview, shows_files, shows_failures
+from .mcp import McpError, Refused
+from .output import MAX_LINE, clean, clip_line, estimate, preview, safe, shows_files, shows_failures
+from .servers import Server, Servers
 from .session import Failures, Session
 
 SENSITIVE = ("*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*", ".netrc", ".npmrc",
@@ -47,6 +52,8 @@ DESIGN_PIXELS, DESIGN_PHOTO = 4_096, 2_048  # a picture the model asks for, and 
 DESIGN_TIMEOUT = 600
 SETUP_TIMEOUT = 1800
 
+MCP_LIST, MCP_FULL = 3_000, 1_500  # tokens for the tools of a server: in short, and with all that is known about them
+MCP_PICTURES = 4  # in one answer
 
 ABSENT = " (nobody is available to approve it)"
 
@@ -70,6 +77,11 @@ def _told(text: str, notes: list[str]) -> str:
     return "\n".join([text.rstrip("\n"), *(f"xeode: {note}" for note in notes)]).lstrip("\n") if notes else text
 
 
+def _only_reads(tool: dict) -> bool:
+    """Whether the server says that a tool of its changes nothing."""
+    return (tool.get("annotations") or {}).get("readOnlyHint") is True
+
+
 def is_sensitive(path: Path) -> bool:
     name = path.name.lower()
     match = lambda patterns: any(fnmatch.fnmatch(name, p) for p in patterns)
@@ -77,9 +89,10 @@ def is_sensitive(path: Path) -> bool:
 
 
 class Toolbox:
-    def __init__(self, session: Session, config: Config, ui: UI, journal: Journal):
+    def __init__(self, session: Session, config: Config, ui: UI, journal: Journal, servers: Servers | None = None):
         self.session, self.config, self.ui, self.journal = session, config, ui, journal
         self.root = session.root
+        self.servers = servers or Servers(self.root, config.writable_paths)
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
         self._checkpointed = 0
@@ -110,14 +123,14 @@ class Toolbox:
             plain = item["type"] == "custom_tool_call"
             if plain and name == "patch":
                 return self._patch_and_check(item.get("input") or "")
-            method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure}
+            method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure, "mcp": self.mcp}
             if name not in method:
                 raise ToolError(f"unknown tool {name}")
             args = arguments(item)
             if not isinstance(args, dict):
                 raise ToolError("arguments must be an object")
             return method[name](**{k: v for k, v in args.items() if v is not None})
-        except (ToolError, patches.PatchError) as e:
+        except (ToolError, McpError, patches.PatchError) as e:
             return f"error: {e}"
         except (TypeError, ValueError) as e:
             return f"error: bad arguments: {e}"
@@ -142,6 +155,11 @@ class Toolbox:
         # Without the second sentence, a small model wouldn't do it either when the user asked for it again.
         return self._refused(f"the user declined {what}{why}" + (". If they ask for it again later, do it" if why != ABSENT else ""))
 
+    @staticmethod
+    def _keep_out(path: Path) -> None:
+        if sandbox.holds(home(), str(path)):  # they say, for example, which MCP servers to start
+            raise ToolError("xeode's own files are off limits")
+
     def _path(self, name: str) -> Path:
         """What a name in the project or a full path stands for."""
         name = os.path.expanduser(name)
@@ -153,8 +171,8 @@ class Toolbox:
                 raise ToolError(f"{name} doesn't exist")
             return saved
         path = Path(os.path.realpath(self._path(name)))
-        if home().resolve() in path.parents:
-            raise ToolError("xeode's own files are off limits")
+        if (home() / "mcp").resolve() not in path.parents:  # that one has what MCP servers wrote
+            self._keep_out(path)
         reason = None if self._inside(path) else "outside the project"
         if is_sensitive(path):
             reason = "a file that may hold secrets"
@@ -171,6 +189,7 @@ class Toolbox:
             real = Path(os.path.realpath(real))  # a name can also be written in short, as in GIT~1
         if not self._inside(real) or real == self.root:
             raise ToolError(f"{name} is outside the project")
+        self._keep_out(real)
         if any(part.lower() == ".git" for part in real.relative_to(self.root).parts):
             raise ToolError(f"{name}: git's own files can't be edited")
         if is_link(real):
@@ -250,7 +269,7 @@ class Toolbox:
 
     def picture(self, name: str, limit: int = 0) -> dict:
         path, limit = self._readable(name), limit or (DESIGN_PIXELS if self.designing else self.config.image_pixels)
-        part = images.load(path, limit, self.session.tmp)
+        part = images.load(path, limit)
         if limit < DESIGN_PHOTO and images.size(path) > limit:
             self.shrunk.append(name)
         self.ui.activity(f"attached {name}")
@@ -586,7 +605,7 @@ class Toolbox:
         making, tracked = bool(git.MAKES.search(command)), self.journal.is_git
         changing = making or bool(git.CALL.search(command))
         mark = sandbox.new_mark() if (changing or WINDOWS) and not self.planning and not sandbox.missing() else ""
-        self.session.tmp.mkdir(exist_ok=True, mode=0o700)  # the system may tidy it away
+        self.session.make_tmp()
         with ThreadPoolExecutor(1) as beside:  # on Windows, each of the two takes about 80 ms
             before = beside.submit(self.journal.snapshot)
             own = git.data_of(self.root)
@@ -612,13 +631,7 @@ class Toolbox:
                 notes = settings.check()  # before the journal, which uses git too
             if making:
                 self.journal.look()
-            missed, recorded = set(self.journal.unsaved), None
-            with contextlib.suppress(subprocess.SubprocessError):
-                recorded = self.journal.record_since(before)
-            if tracked and recorded is None:
-                self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")
-            elif left := sorted(self.journal.unsaved - missed):
-                self.ui.warn(f"/undo won't cover {', '.join(left[:5])}{' and more' * (len(left) > 5)}, because git can't save {'it' if len(left) == 1 else 'them'}.")
+            self._record(before, tracked)
         self.ui.activity(f"{status}, {time.monotonic() - began:.1f}s")
         if status != "exit 0":
             for line in clean(text).split("\n")[-5:]:
@@ -629,6 +642,16 @@ class Toolbox:
         for note in notes:
             self.ui.activity(f"  {note}")
         return status, _told(text, notes)
+
+    def _record(self, before: Snapshot | None, tracked: bool) -> None:
+        """Journal what has changed since a snapshot, and tell the user what /undo can't bring back."""
+        missed, recorded = set(self.journal.unsaved), None
+        with contextlib.suppress(subprocess.SubprocessError):
+            recorded = self.journal.record_since(before)
+        if tracked and recorded is None:
+            self.ui.warn("Couldn't record what this command changed, so /undo won't cover it.")
+        elif left := sorted(self.journal.unsaved - missed):
+            self.ui.warn(f"/undo won't cover {', '.join(left[:5])}{' and more' * (len(left) > 5)}, because git can't save {'it' if len(left) == 1 else 'them'}.")
 
     def trim(self, status: str, text: str, command: str = "") -> str:
         """What the model sees of a command: a preview, with the full text saved to a file."""
@@ -697,6 +720,156 @@ class Toolbox:
         if process.returncode == windows.NOT_BEGUN and tries > 1:
             return self._watch(command, timeout, env, lender, where, tries - 1)
         return sandbox.text(bytes(output)), status or f"exit {process.returncode}"
+
+    # -- MCP servers ------------------------------------------------------
+
+    def connect(self, server: Server, sure: bool = False) -> None:
+        """Start a server, or reach it, unless that is done. sure: the user has just said what it is to run."""
+        if server.ready:
+            return
+        if not sure and not server.entry.get("start") and (what := server.inside()):
+            ok, why = self.ui.confirm(f"Start the MCP server {server.name}? It runs outside the sandbox and uses {what}, which commands can change.\n{server.command}{server.details}",
+                                      key=f"mcp-start:{server.name}", auto=False)
+            if not ok and why == ABSENT:
+                raise self._refused(f"{server.name} wasn't started: it uses files that commands can change, and nobody is here to allow that. The user can allow it for good with /mcp allow {server.name}")
+            if not ok:
+                raise self._declined(f"starting {server.name}", why)
+        with self.ui.busy(f"{'Starting' if 'command' in server.entry else 'Connecting to'} {server.name}"):
+            server.open()
+
+    def mcp(self, server: str = "", tool: str = "", arguments: dict | str | None = None) -> str:
+        """Use a tool of an MCP server, or tell which ones it has, or what one takes."""
+        found = self.servers.find(server)
+        if isinstance(arguments, str):  # some models write JSON into JSON
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        if not isinstance(arguments, dict | None):
+            raise ToolError("arguments must be an object")
+        try:
+            self.connect(found)
+            if not tool or "*" in tool:
+                return self._offered(found, tool)
+            known = found.tool(tool)
+            takes = signatures.Shape(known)
+            if arguments is None and not (takes.empty and _only_reads(known)):  # one that takes nothing may still do something
+                self.ui.activity(f"{found.name}: looked up {tool}")
+                optional = "" if takes.top.get("required") else f"\n[{'It takes nothing' if takes.empty else 'Everything is optional'}: use it with arguments {{}}]"
+                return self._short(found.hide(signatures.described(known))) + optional
+            return self._use(found, known, arguments or {})
+        except Refused as e:
+            wants = "to sign in" if e.status == 401 else "to sign in again, for more rights than it got"
+            self.ui.warn(f"{found.name} wants you {wants}. Type /mcp login {found.name}")
+            raise self._refused(f"{found.name} wants the user {wants}. They can do that with /mcp login {found.name}") from None
+        except McpError as e:  # with what the server said, which can be long
+            raise ToolError(self._short(str(e), failed=True)) from None
+
+    def _offered(self, server: Server, pattern: str) -> str:
+        """The tools of a server, as text for the model."""
+        tools = server.tools(pattern)
+        self.ui.activity(f"{server.name}: {len(tools)} tool{'s' * (len(tools) != 1)}" + (f" for {pattern}" if pattern else ""))
+        if not tools:
+            return f"no tool fits {pattern}" if pattern else "this server has no tools"
+        server.shown = True
+        text = signatures.listed(tools, MCP_LIST, MCP_FULL)
+        if not pattern and "command" in server.entry and server.folder() != self.root:
+            text += f"\n[It runs in a folder of its own, so files need full paths. The project is {self.root}]"
+        said = "" if pattern else signatures.wrapped(preview(server.link.instructions.strip(), 500, start=1)[0])
+        return safe(server.hide(text + (f"\n\nWhat the server says about itself:\n{said}" if said else "")))
+
+    def _use(self, server: Server, tool: dict, arguments: dict) -> str:
+        """Call a tool, once the user agrees."""
+        name = tool["name"]
+        said = {key: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) for key, value in arguments.items()}
+        shown = "\n".join(f"{key}: {value}".replace("\n", "\n    ") for key, value in said.items())  # so that no value can pass for another argument
+        doubt = self.planning and not _only_reads(tool)
+        if doubt or not server.allowed:
+            question = f"Use {server.name}: {name}" + (f"\n{shown}" if shown else "") + ("\n(plan mode: the server doesn't say that this only reads)" if doubt else "")
+            key = f"mcp:{server.name}" + ("" if self.ui.auto and not doubt else f":{name}{':plan' * doubt}")
+            ok, why = self.ui.confirm(question, key=key, auto=False)
+            if not ok and why == ABSENT:
+                raise self._refused(f"not used: nobody is here to allow it. The user can allow this server for good with /mcp allow {server.name}")
+            if not ok:
+                raise self._declined(f"the use of {name}", why)
+        # What a program on this computer changes in the project can be undone, as with a command. One that says it only reads may still save a picture there.
+        watched, tracked = server.local, self.journal.is_git
+        before = self.journal.snapshot() if watched else None
+        if watched:
+            self._checkpoint(before)
+        began, line = time.monotonic(), clip_line(" ".join(f"{server.name}: {name} {shown}".split()), 150)
+        self.ui.activity(line)
+        failed = lambda why: self.ui.activity(f"failed, {time.monotonic() - began:.1f}s: {clip_line(' '.join(safe(why).split()), 200)}")
+        try:
+            with self.ui.busy(line):
+                came = server.use(name, arguments)
+        except Refused:
+            raise
+        except McpError as e:
+            failed(str(e))
+            raise
+        finally:
+            if watched:
+                self._record(before, tracked)
+        text = self._answer(server, came)
+        if came.get("isError"):
+            failed(text)
+            text = f"error: {text}"
+        else:
+            self.ui.activity(f"done, {time.monotonic() - began:.1f}s")
+        if server.shown and server.link.changed:
+            text += f"\n[{server.name} has other tools now. Name only the server to see them]"
+        return text
+
+    def _answer(self, server: Server, came: dict) -> str:
+        """What a tool answered: its text, with pictures attached, and other files put where commands can use them."""
+        texts, more = [], came.get("structuredContent")
+        for part in came.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            inner = part.get("resource") if isinstance(part.get("resource"), dict) else {}
+            if isinstance(text := inner.get("text", part.get("text")), str):
+                texts.append(server.hide(signatures.tidy(text)))
+            elif data := part.get("data") or inner.get("blob"):
+                texts.append(self._file(str(data), str(part.get("mimeType") or inner.get("mimeType") or "")))
+            elif part.get("uri"):
+                texts.append(server.hide("[link: " + " ".join(str(part[key]) for key in ("uri", "name", "description") if part.get(key)) + "]"))
+        if more is not None and not any(self._same(text, more) for text in texts):
+            folded = server.hide(signatures.folded(more))
+            texts.append(folded if not texts or estimate(folded) <= 100 else f"[the same as data: read {self.session.save_output(signatures.wrapped(folded))}]")
+        return self._short("\n".join(texts), failed=bool(came.get("isError"))) or "no output"
+
+    @staticmethod
+    def _same(text: str, value) -> bool:
+        """Whether a text says what a value holds. Some libraries wrap what a tool returns as {"result": ...}."""
+        if isinstance(value, dict) and value.keys() == {"result"}:
+            value = value["result"]
+        try:
+            said = json.loads(text)
+        except (ValueError, RecursionError):
+            return text == value
+        return said == value or isinstance(value, list) and said in value  # each of a list may come as a text of its own
+
+    def _file(self, data: str, kind: str) -> str:
+        """Keep what isn't text as a file, and attach it if it is a picture. Returns what to say about it."""
+        try:
+            content = base64.b64decode(data)
+        except ValueError:
+            return f"[{kind or 'a file'} that can't be read]"
+        ending = {"image/jpeg": "jpg", "image/svg+xml": "svg", "audio/mpeg": "mp3", "audio/x-wav": "wav"}.get(kind) or re.sub(r"\W", "", kind.rpartition("/")[2])[:8] or "bin"
+        path = self.session.make_tmp() / f"mcp-{secrets.token_hex(3)}.{ending}"
+        with open(path, "xb") as file:  # a new one. Commands can write there too, and might have put a link in its place
+            file.write(content)
+        what = f"$TMPDIR/{path.name}, {len(content) / 1000:,.0f} kB"
+        if images.is_image(path) and len(self.shown) < MCP_PICTURES:
+            with contextlib.suppress(ValueError, OSError):
+                self.shown.append(images.load(path, DESIGN_PIXELS if self.designing else self.config.image_pixels))
+                return f"[picture attached; the original is {what}]"
+        return f"[file: {what}]"
+
+    def _short(self, text: str, failed: bool = False) -> str:
+        """As much of a server's text as a file would get, mostly its start, or as an error of a command. All of it is saved."""
+        full = signatures.wrapped(safe(text).strip("\n"))
+        short, cut = preview(full, self.config.output_fail_tokens if failed else self.config.read_tokens, start=0.8)
+        self.session.saved("shortened", min(estimate(text), SAVED_CAP) - estimate(short))
+        return short + (f"\n[full output: read {self.session.save_output(full)}, {full.count(chr(10)) + 1} lines]" if cut else "")
 
     # -- memory -----------------------------------------------------------
 

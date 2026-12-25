@@ -26,7 +26,6 @@ from prompt_toolkit.data_structures import Point
 from prompt_toolkit.enums import EditingMode
 from prompt_toolkit.filters import Condition, vi_mode
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
@@ -40,9 +39,10 @@ from . import geode, insight, themes
 from .api import ApiError
 from .auth import AuthError
 from .config import log_error
-from .output import overwrite, safe
-from .prompt import Complete, history_file
+from .output import overwrite, safe, visible
+from .prompt import Complete, History, history_file
 from .render import Block, Line, fit, highlight, one_line, plain_text, replay, width_of, wrap
+from .servers import shown
 from .session import Session, saved_events
 from .ui import FRAMES, Terminal, short
 from .viewer import Viewers
@@ -281,7 +281,7 @@ class Screen(Terminal):
 
     def show_diff(self, diff: str) -> None:
         if diff:
-            self._add(Block("diff", safe(diff).expandtabs(4), open=not (self.auto or "edits" in self.allowed)))
+            self._add(Block("diff", visible(diff).expandtabs(4), open=not (self.auto or "edits" in self.allowed)))
 
     def alert(self, text: str) -> None:
         def ring():
@@ -306,7 +306,8 @@ class Screen(Terminal):
         if not ((auto and self.auto) or key in self.allowed):
             self.alert("Waiting for your approval")
             always = {"edits": "Always allow edits", "run": "Always allow this command", "network": "Always allow network",
-                      "read": "Always allow this file"}.get((key or "").split(":")[0])
+                      "read": "Always allow this file", "mcp": f"Always allow this {'tool' if (key or '').count(':') > 1 else 'server'}",
+                      "mcp-start": "Always start it"}.get((key or "").split(":")[0])
             choices = [("y", "Yes"), *([("a", always)] if always else []), *([("s", "Stop asking")] if auto else []), ("n", "No")]
             try:
                 answer, note = self._question(question, choices, note=True, auto=auto)
@@ -327,7 +328,7 @@ class Screen(Terminal):
 
     def _question(self, text: str, choices: list, *, note: bool = False, auto: bool = False) -> tuple[str, str]:
         """Show a question and wait. Returns (the key chosen, or what was typed instead)."""
-        question = Question(safe(text).expandtabs(4), choices, note, auto)
+        question = Question(visible(text).expandtabs(4), choices, note, auto)
         while self.box.text and time.monotonic() - self.typed_at < PAUSE:
             time.sleep(0.05)
         long = None
@@ -517,7 +518,7 @@ class Screen(Terminal):
     def _do(self, kind: str, value: str) -> bool:
         app = self.app
         if kind == "send":
-            self._add(Block("user", safe(value).expandtabs(4)))
+            self._add(Block("user", safe(shown(value)).expandtabs(4)))
             return app.handle(value)
         if kind == "ask":  # from the 3D viewer
             self._add(Block("user", safe(value).expandtabs(4)))
@@ -638,7 +639,7 @@ class Screen(Terminal):
 
     def _build(self) -> None:
         config = self.app.config
-        self.box = Buffer(multiline=True, history=FileHistory(str(history_file())), on_text_changed=self._typed)
+        self.box = Buffer(multiline=True, history=History(str(history_file())), on_text_changed=self._typed)
         self.completer = Complete(self.app)
         empty = Condition(lambda: not self.box.text)
         box = BufferControl(self.box, focusable=True, input_processors=[ConditionalProcessor(
@@ -800,7 +801,8 @@ class Screen(Terminal):
         text = [[("class:heading", f"What should we build in {root.name}?")], [],
                 [("class:dim", "Ask for a change, a fix or an explanation.")],
                 [("class:dim", "/ lists commands, @ attaches a file, ! runs a command.")],
-                [("class:dim", "Shift-Tab changes how much it may do without asking.")]]
+                [("class:dim", "Shift-Tab changes how much it may do without asking.")],
+                *([[("class:dim", self.app.hint)]] if self.app.hint else [])]
         rows = [*art, [], *text] if height >= len(art) + len(text) + 2 else text
         rows = [[]] * max(0, (height - len(rows)) // 2) + rows
         out = []

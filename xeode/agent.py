@@ -13,8 +13,9 @@ from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result,
 from .journal import Journal, git_root
 from .output import clip_line, estimate, preview, shows_failures
 from .pieces import Pieces
-from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, NEXT_PART, PLAN_OFF, PLAN_ON, RULES, SIDE_QUESTION, SMALL_RULES,
-                      SMALL_TOOLS, SUMMARY_REQUEST, TOO_MUCH, TOOLS)
+from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, MCP_HOW, MCP_OFF, MCP_OFFERED, MCP_ON, MCP_TOOL, NEXT_PART, PLAN_OFF, PLAN_ON,
+                      RULES, SIDE_QUESTION, SMALL_RULES, SMALL_TOOLS, SUMMARY_REQUEST, TOO_MUCH, TOOLS)
+from .servers import Servers
 from .session import Failures, Session, project_dir
 from .tools import Toolbox, ToolError
 
@@ -40,6 +41,7 @@ OUTSIDE = re.compile(r"\b(?:network|offline|internet|declined?|push(?:ed|ing)?|l
 # How often to ask for the rest, and after how many answers in a row that brought nothing to stop. A turn that has written this many tokens
 # isn't asked: by then most of the job is there, and in our runs what followed was long testing and small fixes at the price of all the rest.
 LEFT_OUT_MOST, LEFT_OUT_IDLE, LEFT_OUT_WRITTEN = 4, 3, 8_000
+ASKED = "?"  # in place of the names of MCP servers: the model knows how the user can connect one
 
 
 class Stopped(Exception):
@@ -52,15 +54,16 @@ def model_version(name: str) -> tuple[int, int]:
 
 
 class Agent:
-    def __init__(self, client: Client, config: Config, session: Session, ui):
+    def __init__(self, client: Client, config: Config, session: Session, ui, servers: Servers | None = None):
         self.client, self.config, self.session, self.ui = client, config, session, ui
         self.journal = Journal(session.root, session.dir, session.id)
         self.journal.turn = max(self.journal.turn, session.turn)
-        self.tools = Toolbox(session, config, ui, self.journal)
+        self.tools = Toolbox(session, config, ui, self.journal, servers)
         self.context = session.context
         self.spent = usage.total(usage.read(session=session.id))
         self._compact_after = config.compact_at
         self._warned = False
+        self._mcp_problem = ""  # with the settings of MCP servers, as last shown
         self._checked = 0  # changes this turn that the automatic check has seen
         self.doing, self.pieces = "Working", Pieces(self)
         if not self.context.prefix:
@@ -147,8 +150,8 @@ class Agent:
         except OSError:
             return ""
 
-    def _tell(self) -> None:
-        """Tell the model about settings that changed since it was last told."""
+    def _tell(self, asked: str = "") -> None:
+        """Tell the model about settings that changed since it was last told. asked: what the user says now."""
         settings, check = self.session.settings, self.check_command
         if self._agents_hash() != settings.get("agents"):
             note = self._limited("AGENTS.md", self._agents_text() or "(removed)", self.config.agents_tokens)
@@ -160,6 +163,26 @@ class Agent:
         if settings.get("plan_told", False) != self.tools.planning:
             self.session.add([message("developer", PLAN_ON if self.tools.planning else PLAN_OFF)])
             self.session.set(plan_told=self.tools.planning)
+        self._tell_servers(asked)
+
+    def _tell_servers(self, asked: str) -> None:
+        """Without MCP servers nothing is sent about them, unless the user speaks of them."""
+        servers, told = self.tools.servers, self.session.settings.get("mcp_told", "")
+        now = ", ".join(servers.names())
+        if servers.problem and servers.problem != self._mcp_problem:
+            self.ui.warn(f"MCP servers: {servers.problem}")
+        self._mcp_problem = servers.problem
+        if now and told != now:
+            tool = [] if self.session.settings.get("mcp_tool") else [MCP_TOOL]
+            self.session.add([*tool, message("developer", MCP_ON.format(now))])
+            self.session.set(mcp_told=now, mcp_tool=True)
+        elif not now and told not in ("", ASKED):
+            self.session.add([message("developer", MCP_OFF)])
+            self.session.set(mcp_told="")
+        elif not now and not told and re.search(r"\bmcps?\b", asked, re.I):
+            offers = ", ".join(servers.offers())
+            self.session.add([message("developer", MCP_HOW + (MCP_OFFERED.format(offers) if offers else ""))])
+            self.session.set(mcp_told=ASKED)
 
     # -- requests ---------------------------------------------------------
 
@@ -205,7 +228,7 @@ class Agent:
 
     def first_request(self, text: str) -> dict:
         """What a new chat would send for a message."""
-        self._tell()
+        self._tell(text)
         self.session.add([message("user", text), *mentions.attach(text, self.tools)], turn=1)
         return self.body()
 
@@ -269,7 +292,7 @@ class Agent:
         self.pieces.begin()
         if self.cold:
             self._shorten()
-        self._tell()
+        self._tell(text)
         self.session.add(new, turn=self.journal.turn)
         question = text.rstrip().endswith("?")  # "I can't" may be the answer to it
         fixes = steps = asked = idle = there = written = 0
@@ -395,6 +418,10 @@ class Agent:
             lost["plan_told"] = None  # None never matches, so the current setting is sent again
         if any(n == CHECK_OFF or n.startswith(CHECK_ON.split("`")[0]) for n in notes):
             lost["check_told"] = None
+        if any(n.startswith((MCP_ON.split("{")[0], MCP_OFF, MCP_HOW)) for n in notes):
+            lost["mcp_told"] = ""
+        if any(e.item.get("type") == "additional_tools" for e in removed):
+            lost["mcp_tool"] = False
         if lost:
             self.session.set(**lost)
         self.tools.forget()
@@ -435,7 +462,7 @@ class Agent:
 
     def restart(self, items: list[dict]) -> None:
         """Begin a new context with these. The tools must have forgotten what they showed before them."""
-        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False, wordy=False)
+        self.session.set(agents=self._agents_hash(), check_told="", plan_told=False, wordy=False, mcp_told="", mcp_tool=False)
         self.session.reset(self._prefix(), items)
         self._tell()
 

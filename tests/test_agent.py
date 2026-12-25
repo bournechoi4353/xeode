@@ -10,7 +10,7 @@ from xeode import record, sandbox
 from xeode.agent import Agent, Stopped
 from xeode.api import ApiError
 from xeode.cli import App
-from xeode.config import WINDOWS, Config
+from xeode.config import WINDOWS, Config, is_link
 from xeode import context as history
 from xeode.context import CALLS, DROPPED, Context, text_of
 from xeode.output import estimate
@@ -242,6 +242,33 @@ def test_scripts_for_tmp_go_to_the_chats_own_folder(root):
         agent, _ = make(root, completed(call("run", command="echo x > /tmp/xeode-test.txt")), completed(message("Done.")))
         agent.turn(f"Use the Python in {there}/bin")
         assert (agent.session.tmp / "xeode-test.txt").exists()
+
+
+@contained
+def test_a_link_in_place_of_the_chats_folder_goes(root, tmp_path):
+    agent, _ = make(root)
+    (tmp_path / "elsewhere").mkdir()
+    agent.session.tmp.rmdir()
+    link(agent.session.tmp, tmp_path / "elsewhere")
+    assert agent.tools.call(call("run", command="echo x > $TMPDIR/file; cat $TMPDIR/file")) == "x"
+    assert not is_link(agent.session.tmp) and not list((tmp_path / "elsewhere").iterdir())
+
+
+@pytest.mark.parametrize("where", ["proj/.xeode", "proj", "."])
+def test_xeodes_own_files_are_off_limits(root, tmp_path, monkeypatch, where):
+    own = tmp_path / where
+    monkeypatch.setenv("XEODE_HOME", str(own))
+    agent, _ = make(root)
+    file = root / ".xeode/mcp.json"
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("{}")
+    if where != ".":  # else the project itself is in there
+        assert "off limits" in agent.tools.call(call("read", path=str(own)))
+    if where == "proj/.xeode" and (other := root / ".XEODE" / file.name).exists():  # most disks of Macs and PCs don't mind the case of a name
+        assert "off limits" in agent.tools.call(call("read", path=str(other)))
+    for said in (agent.tools.call(call("read", path=str(file))), agent.tools.call(patch(f"*** Update File: {file}\n@@\n-{{}}\n+{{1}}"))):
+        assert "xeode's own files are off limits" in said
+    assert file.read_text() == "{}" and not agent.ui.asked
 
 
 def test_what_the_user_wants_in_tmp():

@@ -139,6 +139,30 @@ def _real(path: str | Path) -> str:
     return os.path.realpath(os.path.expanduser(path))
 
 
+def _steps(path: str | Path) -> list[str]:
+    """Each folder and link that a path leads through, with itself. Who can replace one of them decides where the path leads."""
+    at, parts, steps = "/", os.path.join(os.getcwd(), os.path.expanduser(path)).split("/")[::-1], []
+    while parts and len(steps) < 200:  # links can go round in a circle
+        part = parts.pop()
+        if part == "..":
+            at = os.path.dirname(at)
+        elif part not in ("", "."):
+            steps.append(os.path.join(at, part))
+            if os.path.islink(steps[-1]):
+                to = os.readlink(steps[-1])
+                at, parts = "/" if to.startswith("/") else at, parts + to.split("/")[::-1]
+            else:
+                at = steps[-1]
+    return steps
+
+
+def _opened(folders: Iterable[str], places: Iterable[str | Path]) -> list[str]:
+    """Where the folders lead that the user opened. In a place where commands can write, one could have become a link to anywhere, so there it doesn't count."""
+    real = {os.path.abspath(os.path.expanduser(p)): _real(p) for p in folders}
+    around, same = [*map(str, places), *real.values()], os.path.normcase  # Windows doesn't mind the case of a name
+    return [to for p, to in real.items() if same(p) == same(to) or not any(same(p) != same(place) and Path(p).is_relative_to(place) for place in around)]
+
+
 def _pattern(path: str | Path) -> str:
     """A path in a pattern of the profile, where nothing makes a quote part of the text."""
     return re.escape(_real(path)).replace('"', ".")
@@ -149,7 +173,9 @@ def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=(),
     """Later rules win, so exceptions come last. data: the folder with the project's git data. mark: the command may change git's
     settings, and with making also make repositories; end_all(mark) and git.Settings.check() have to follow."""
     outside = [data] if data and not Path(_real(data)).is_relative_to(_real(root)) else []  # of a worktree or a submodule
-    writes = [f"(subpath {_quote(_real(p))})" for p in ((tmp,) if readonly else (root, tmp, *outside, *writable))]
+    places = (tmp,) if readonly else (root, tmp, *outside, *writable)
+    writes = [f"(subpath {_quote(_real(p))})" for p in places]
+    steps = " ".join(f"(literal {_quote(step)})" for step in sorted({step for p in places for step in _steps(p)}))
     secrets = [f"(subpath {_quote(_real(Path.home() / p))})" for p in PRIVATE_DIRS]
     secrets += [f"(literal {_quote(_real(Path.home() / p))})" for p in PRIVATE_FILES]
     secrets.append(f"(subpath {_quote(_real(private))})")
@@ -182,10 +208,13 @@ def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=(),
         f"(deny file-write* {' '.join(kept)})" if kept else "",
         "" if readonly else f'(allow file-write-unlink (regex #"^{_pattern(root)}/.+/\\.git(/|$)"))',  # a cloned folder can go
         f'(allow file-write* (regex #"^{_pattern(data)}/config(\\.worktree)?$"))' if data and mark and not readonly else "",
-        f"(deny file-read* {' '.join(secrets)})",
+        f"(deny file-read* file-write* {' '.join(secrets)})",  # also in a folder that the user opened: xeode's own says which MCP servers to start
         # What ssh needs beside the user's agent. The keys themselves stay out of reach.
         f'(allow file-read* (literal {_quote(_real(Path.home() / ".ssh"))}) (regex #"^{ssh_dir}/(known_hosts2?|config|[^/]+\\.pub)$") (regex #"^{ssh_dir}/config\\.d(/|$)"))' if ssh else "",
         f"(allow file-read* file-write* (subpath {_quote(_real(tmp))}))",
+        # These folders stay where they are. With a link in place of one, the next command could write wherever that leads.
+        f"(deny file-write-unlink {steps})",
+        f"(deny file-write-create (require-all (vnode-type SYMLINK) (require-any {steps})))",
     ])
 
 
@@ -193,6 +222,9 @@ def command(script: str, root: Path, tmp: Path, *, private: Path, network=False,
             held: Iterable[Path] = (), **rules) -> Command:
     """Only Windows needs these. readable: folders the user opened, where commands don't see much. closed: files and folders of git that the command
     can't change, and held: folders it can't rename, where rules have no patterns."""
+    for place in (root, tmp):
+        if os.path.normcase(_real(place)) != os.path.normcase(place):
+            raise SandboxUnavailable(f"{place} leads to {_real(place)} now. The user has to start xeode again.")
     if WINDOWS:
         return _on_windows(script, root, tmp, private, network, [*map(_real, readable), *map(str, closed)], [*held], **rules)
     if sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"):
@@ -209,7 +241,7 @@ def _on_windows(script: str, root: Path, tmp: Path, private: Path, network: bool
     if missing():
         return Command(args, env=env)
     project = [root, *([data] if data and not data.is_relative_to(root) else [])]
-    can_write = [str(p) for p in ([tmp] if readonly else [*project, tmp, *map(_real, writable)])]
+    can_write = [str(p) for p in ([tmp] if readonly else [*project, tmp, *_opened(writable, [*project, tmp])])]
     can_read = [str(windows.git_programs().parent), *windows.programs(user_path(), can_write, root), *readable, *map(str, project if readonly else [])]
     above = {str(p) for p in (*root.parents, *tmp.parents)}  # tools look for their settings in there, and some fail where they may not even look
     listed = sorted(p for p in above if not any(windows.within(p, place) for place in (*can_read, *can_write)))  # in both lists, it would be closed

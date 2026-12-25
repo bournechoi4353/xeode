@@ -15,6 +15,7 @@ from prompt_toolkit.styles import Style
 
 from . import themes
 from .config import home
+from .servers import ACTIONS
 
 MAX_FILES = 30
 
@@ -32,12 +33,23 @@ def match_files(typed: str, files: list[str]) -> list[str]:
     return [r[-1] for r in sorted(ranked)[:MAX_FILES]]
 
 
+class History(FileHistory):
+    """Earlier lines, for the arrow keys. One that adds an MCP server may hold a key, so it isn't written to the file."""
+
+    def store_string(self, string: str) -> None:
+        if not re.match(r"\s*/mcp\s+add\b", string):
+            super().store_string(string)
+
+
 class Complete(Completer):
     def __init__(self, app):
         self.app, self.files = app, None
 
     def options(self, command: str) -> list[str]:
         from .cli import ALERTS, EFFORTS, MODES
+        if command.startswith("mcp"):
+            action, names = command[4:], self.app.servers.all_names()
+            return [*ACTIONS, *names] if not action else names if action in ACTIONS and action != "add" else []
         return {"effort": list(EFFORTS), "mode": list(MODES), "theme": themes.names(), "alerts": list(ALERTS), "github": ["login"],
                 "map": ["on", "off"], "check": ["off"], "budget": ["off"]}.get(command, [])
 
@@ -47,7 +59,7 @@ class Complete(Completer):
             for name, about in self.app.names().items():
                 if name.startswith(match[1]):
                     yield Completion(f"/{name}", -len(text), display_meta=about)
-        elif match := re.fullmatch(r"/([\w-]+) (\S*)", text):
+        elif match := re.fullmatch(r"/([\w-]+|mcp \w+) (\S*)", text):
             yield from (Completion(o, -len(match[2])) for o in self.options(match[1]) if o.startswith(match[2]))
         if match := re.search(r"(?:^|(?<=[\s(]))@([^\s\"#]*)$", text):
             if self.files is None:  # listed once per prompt
@@ -78,7 +90,7 @@ def build(app) -> PromptSession:
         event.app.invalidate()
 
     return PromptSession(
-        history=FileHistory(str(history_file())), key_bindings=keys, completer=Complete(app), complete_while_typing=True,
+        history=History(str(history_file())), key_bindings=keys, completer=Complete(app), complete_while_typing=True,
         complete_in_thread=True,
         cursor=DynamicCursorShapeConfig(lambda: ModalCursorShapeConfig() if app.config.vim else CursorShape._NEVER_CHANGE),
         bottom_toolbar=lambda: ANSI(app.ui.paint("dim", app.toolbar())),

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import httpx
 
-from . import __version__, commands, git, insight, sandbox, themes, usage, windows
+from . import __version__, commands, git, insight, sandbox, signatures, themes, usage, windows
 from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
@@ -27,11 +27,13 @@ from .config import WINDOWS, Config, home, load_state, lock, log_error, save_sta
 from .context import AUTO, message, text_of
 from .credentials import system_store
 from .journal import UndoConflict, git_root
-from .output import estimate
+from .mcp import McpError, Refused
+from .output import clip_line, estimate
 from .prompts import TOOLS
 from .render import replay
+from .servers import ACTIONS, Server, Servers, typed
 from .session import DESIGN, Session, project_dir, saved_events
-from .tools import MAX_OUTPUT
+from .tools import MAX_OUTPUT, ToolError
 from .ui import Terminal, short
 from .usage import USAGE_URL
 from .viewer import designs
@@ -39,7 +41,7 @@ from .viewer import designs
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 MODES = {  # in the order that Shift-Tab goes through them
     "ask": ("Ask first", "asks before it edits files or runs commands"),
-    "auto": ("Auto", "edits and runs sandboxed commands; asks only about the network"),
+    "auto": ("Auto", "edits and runs sandboxed commands; asks about the network and MCP servers"),
     "plan": ("Plan", "looks and plans, but changes no files"),
 }
 ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
@@ -65,6 +67,7 @@ COMMANDS = {  # name: (arguments, description)
     "resume": ("[N]", "list or reopen earlier chats"),
     "rename": ("NAME", "rename this chat"),
     "github": ("[login]", "connect GitHub, and see whether this project can be pushed"),
+    "mcp": ("[add|remove|on|off|...]", "connect MCP servers, which give the model more tools"),
     "model": ("[NAME]", "list or change the model"),
     "effort": ("[LEVEL]", ", ".join(EFFORTS)),
     "theme": ("[NAME]", "list or change colours"),
@@ -78,6 +81,14 @@ HELP = "\n".join(f"{f'/{name} {args}':<34}{about}" for name, (args, about) in CO
 !COMMAND runs a command yourself; !!COMMAND also shows its output to the model.
 Your own commands go in .xeode/commands/NAME.md or ~/.xeode/commands/NAME.md."""
 KEYS = "Enter sends; Ctrl-J or Esc then Enter adds a line. Ctrl-C stops the current work; Ctrl-D quits."
+MCP_HELP = """\
+/mcp add NAME COMMAND          connect a program on this computer
+/mcp add NAME https://ADDRESS  connect a server by its address
+/mcp add --scope user ...      the same for all your projects
+/mcp NAME                      see what a server offers
+/mcp off|on|remove NAME        stop using it, use it again, forget it
+/mcp allow|ask NAME            use its tools without asking, or ask each time
+/mcp login|logout NAME         sign in to a server in your browser, or out of it"""
 MAP_TOKENS = 1_000
 
 
@@ -93,19 +104,27 @@ def parse_count(text: str) -> int:
     return int(float(match[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[match[2]])
 
 
+def _count(server: Server) -> str:
+    return f"{len(server.offered)} tool{'s' * (len(server.offered) != 1)}"
+
+
 class App:
     def __init__(self, client: Client, config: Config, ui: Terminal, root: Path):
         self.client, self.config, self.ui, self.root = client, config, ui, root
         self.agent: Agent | None = None
         self._lock = None
         self.custom = commands.load(root)
+        self.servers = Servers(root, config.writable_paths, lambda: client.auth.store)
         self.draft = ""  # text to start the next prompt with
         self.first = ""  # a line to handle before the first prompt
+        self.hint = ""  # for a new chat: what the project offers and the user hasn't decided about
 
     def open(self, session_id: str | None = None) -> None:
         session = Session(self.root, session_id)
         claim = self._claim(session.dir)
-        self.agent, self._lock = Agent(self.client, self.config, session, self.ui), claim
+        self.agent, self._lock = Agent(self.client, self.config, session, self.ui, self.servers), claim
+        offers = [*self.servers.offers()]
+        self.hint = f"This project suggests {'an MCP server' if len(offers) == 1 else 'MCP servers'}: {', '.join(offers)}. See /mcp" if offers else ""
 
     @staticmethod
     def _claim(folder: Path):
@@ -135,6 +154,7 @@ class App:
 
     def close(self) -> None:
         self.ui.viewers.close()
+        self.servers.close()
         self.agent.tools.cleanup()
         self._lock.close()  # Windows deletes no file that is open
         if not self.agent.context.entries:
@@ -157,7 +177,7 @@ class App:
 
     def command(self, line: str) -> bool:
         """Handle a slash command. Returns False to quit."""
-        name, _, rest = line[1:].partition(" ")
+        name, rest = (*re.split(r"\s+", line[1:], maxsplit=1), "")[:2]
         if name in ("quit", "exit"):
             return False
         handler = getattr(self, f"do_{name}") if name in COMMANDS else None
@@ -169,8 +189,8 @@ class App:
             return True
         try:
             handler(rest.strip())
-        except (ValueError, UndoConflict, ApiError, AuthError, OSError) as e:
-            self.ui.warn(str(e))
+        except (ValueError, UndoConflict, ApiError, AuthError, McpError, ToolError, OSError) as e:
+            self.ui.warn(clip_line(str(e), 2_000))
         except KeyboardInterrupt:
             self.ui.warn("Stopped.")
         except Exception as e:
@@ -539,6 +559,136 @@ class App:
         self.ui.info(f"Your browser opens {url}\nType this code there: {code}")
         webbrowser.open(url)
 
+    # -- MCP servers ------------------------------------------------------
+
+    def do_mcp(self, rest):
+        action, rest = (*re.split(r"\s+", rest, maxsplit=1), "")[:2]
+        if action == "add":
+            return self._add_servers(rest)
+        if action in ACTIONS:
+            if not (name := rest):
+                raise ValueError(f"Say which one: /mcp {action} NAME")
+            return getattr(self, f"_mcp_{action}")(name)
+        known, offers = self.servers.all(), self.servers.offers()
+        if self.servers.problem:
+            self.ui.warn(self.servers.problem)
+        if action in offers and action not in known:
+            return self.ui.info(f"This project suggests {action}: {offers[action].command}{offers[action].details}\n/mcp on {action} connects it.")
+        if action:
+            return self._show_server(self.servers.get(action))
+        rows = [f"{name:<15} {state:<21} {server.command}" for name, state, server in [
+            *((name, self._state(server), server) for name, server in known.items()),
+            *((name, "suggested anew" if name in known else "suggested", server) for name, server in offers.items())]]
+        if offers:
+            rows.append("This project's .mcp.json suggests what is marked so. /mcp on NAME connects it, /mcp off NAME leaves it out for good.")
+        self.ui.info("\n".join([*(rows or ["No MCP servers yet."]), "", MCP_HELP]))
+
+    @staticmethod
+    def _state(server: Server) -> str:
+        if not server.on:
+            return "off"
+        return (f"connected, {_count(server)}" if server.ready else "on") + (", allowed" if server.allowed else "")
+
+    def _offered(self, name: str) -> Server | None:
+        """A server that the project suggests and the user hasn't decided about."""
+        return self.servers.offers().get(name)
+
+    def _add_servers(self, text: str) -> None:
+        found, scope = typed(text)
+        for name, entry in found.items():
+            if (old := self.servers.all().get(name)) and old.scope == scope and not self.ui.confirm(f"There already is a server {name}: {old.command}\nReplace it?", key=None, auto=False)[0]:
+                continue
+            entry, certain = self.servers.placed(entry)
+            server = self.servers.put(name, entry, scope)
+            self._ask_again(name)
+            if server.scope != scope:
+                self.ui.info(f"{name} is there for all your projects now. This one has a server of its own with that name, which it goes on using.")
+                continue
+            self._try(server, certain and not server.leads())
+
+    def _ask_again(self, name: str) -> None:
+        """Forget what the user allowed a server at a question."""
+        self.ui.allowed = {key for key in self.ui.allowed if key not in (f"mcp:{name}", f"mcp-start:{name}") and not (key or "").startswith(f"mcp:{name}:")}
+
+    def _try(self, server: Server, sure: bool = False) -> None:
+        """Connect a server that the user has just added or turned on, and say how that went. sure: they have just said or seen what exactly it runs."""
+        name = server.name
+        if "url" in server.entry and server.entry["url"].startswith("http://") and not server.local:
+            self.ui.warn(f"What goes to {name} isn't encrypted, because its address begins with http://")
+        try:
+            self.agent.tools.connect(server, sure)
+        except Refused:
+            self.ui.info(f"{name} wants you to sign in: /mcp login {name}")
+        except (McpError, ToolError) as e:
+            self.ui.warn(f"{clip_line(str(e), 2_000)}\n{name} stays in the list. /mcp {name} tries again, /mcp remove {name} takes it out.")
+        else:
+            self.ui.info(f"{name} is connected, with {_count(server)}. The model gets it with your next message" + (
+                "." if server.allowed else f", and xeode asks you before each use. /mcp allow {name} stops the questions."))
+
+    def _show_server(self, server: Server) -> None:
+        if not server.on:
+            return self.ui.info(f"{server.name} is off: {server.command}\n/mcp on {server.name} turns it on.")
+        self.agent.tools.connect(server)
+        about = server.link.about
+        who = " ".join(str(said) for said in (about.get("title") or about.get("name"), about.get("version")) if said)
+        tools = [f"  {tool['name']:<28} {signatures.brief(signatures.about(tool))}".rstrip() for tool in server.tools()]
+        self.ui.info(server.hide("\n".join([f"{server.name}: {server.command}", self._state(server) + (f", {who}" if who else ""), *tools])))
+
+    def _mcp_on(self, name):
+        offer = self._offered(name)
+        server = offer or self.servers.left_out(name) or self.servers.get(name)
+        asks = offer or server.entry.get("from") and not server.on
+        if asks:
+            what = "This address came" if "url" in server.entry else "This program runs outside the sandbox. It came"
+            leads = f"\nHere it leads to {way}, which commands can change." if (way := server.leads()) else ""
+            if not self.ui.confirm(f"Connect the MCP server {name}? {what} with the project:\n{server.command}{server.details}{leads}", key=None, auto=False)[0]:
+                return
+            self._ask_again(name)  # what was allowed may have been said of another program
+        self._try(self.servers.put(name, offer.entry, "project") if offer else self.servers.change(server, disabled=None), sure=bool(asks))
+
+    def _mcp_off(self, name):
+        if offer := self._offered(name):
+            self.servers.put(name, offer.entry | {"disabled": True}, "project")
+        else:
+            self.servers.change(name, disabled=True)
+        self._ask_again(name)
+        self.ui.info(f"The {name} that came with this project is off. Your own {name} stays on." if self.servers.get(name).on else f"{name} is off. /mcp on {name} turns it on.")
+
+    def _mcp_remove(self, name):
+        self.servers.remove(name)
+        self._ask_again(name)
+        self.ui.info(f"{name} is removed.")
+
+    def _mcp_allow(self, name):
+        start = None
+        if what := self.servers.get(name).inside():
+            start = self.ui.confirm(f"{name} uses {what}, which commands can change, and it runs outside the sandbox. If a part of its program is in there, a command "
+                                    "could change what it does. Start it without asking too?", key=None, auto=False)[0] or None
+        self.servers.change(name, allow=True, start=start)
+        self.ui.info(f"xeode uses the tools of {name} without asking, also in later chats and with -p. In plan mode it still asks about those that may change something. "
+                     + ("It asks before it starts the server. " if what and not start else "") + f"/mcp ask {name} goes back.")
+
+    def _mcp_ask(self, name):
+        self.servers.change(name, allow=None, start=None)
+        self._ask_again(name)
+        self.ui.info(f"xeode asks before it uses a tool of {name}.")
+
+    def _mcp_login(self, name):
+        server = self.servers.get(name)
+        if not server.on:
+            raise ValueError(f"{name} is off. /mcp on {name} turns it on.")
+
+        def browse(url: str, place: str) -> None:
+            self.ui.info(f"Your browser opens {place}, where you sign in for {name}. If it doesn't, open this address:\n{url}")
+            webbrowser.open(url)
+        with self.ui.busy("Waiting for you to finish in the browser"):
+            server.sign_in(browse)
+        self._try(self.servers.get(name))
+
+    def _mcp_logout(self, name):
+        self.servers.get(name).sign_out()
+        self.ui.info(f"Signed out of {name}.")
+
     def do_model(self, rest):
         models = self.client.models()
         rest = rest or self.ui.pick("Model", [(m["slug"], m.get("display_name", "")) for m in models], self.agent.model)
@@ -758,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inspect-prompt", metavar="PROMPT", help="show exactly what a message would send to OpenAI, without sending it")
     parser.add_argument("-c", "--continue", dest="last", action="store_true", help="reopen the latest session")
     parser.add_argument("--auto", action="store_true",
-                        help="don't ask before project edits and sandboxed commands (network still asks)")
+                        help="don't ask before project edits and sandboxed commands (the network and MCP servers still ask)")
     parser.add_argument("--plain", action="store_true", help="scroll in the terminal instead of filling it")
     parser.add_argument("--new", action="store_true", help="with login: add another account")
     parser.add_argument("--model", help="use this model for this run")
@@ -781,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
     ui.alerts, ui.alert_after = config.alerts, config.alert_after
     http = httpx.Client(timeout=httpx.Timeout(30, read=300), headers={"User-Agent": f"xeode/{__version__}"})
     auth = Auth(system_store(), http)
-    client = Client(auth, http)
+    client, started = Client(auth, http), None
     try:
         cwd = Path.cwd().resolve()
         sandbox.keep_out(cwd, config.writable_paths)
@@ -798,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if WINDOWS and (unfit := unfit_for_windows(cwd, args.print is not None or args.inspect_prompt is not None or args.action == "probe")):
             raise SystemExit(unfit)
-        root = git_root(cwd) or cwd
+        root = (git_root(cwd) or cwd).resolve()  # commands are only run if it still is where it says
         if args.inspect_prompt is not None:
             config.model, config.effort = args.model or config.model or "(chosen when you sign in)", args.effort or config.effort
             inspect_prompt(client, config, ui, root, args.inspect_prompt)
@@ -814,13 +964,15 @@ def main(argv: list[str] | None = None) -> int:
             return probe(client, config, ui)
         if Path.home().resolve().is_relative_to(root):
             raise SystemExit("Start xeode inside a project folder, not in your home folder or one above it.")
+        if root.is_relative_to(home().resolve()):
+            raise SystemExit("Start xeode inside a project folder, not in the one with its own files.")
         full = ui.interactive and sys.stdout.isatty() and not args.plain and os.environ.get("TERM") != "dumb"
         if full:
             from .screen import Screen
             ui = Screen(auto=auto)
             ui.use_theme(config.theme)
             ui.alerts, ui.alert_after = config.alerts, config.alert_after
-        app = App(client, config, ui, root)
+        app = started = App(client, config, ui, root)
         app.first = f"/3d {' '.join(args.text)}" if args.text else ""
         recent = Session.recent(root, 1) if args.last else []
         app.open(recent[0][0] if recent else None)
@@ -852,6 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
             app.recap()
         elif earlier := [title for sid, title in Session.recent(root, 2) if sid != app.agent.session.id]:
             ui.activity(f"Last session: {earlier[0]} (/resume 1)")
+        if app.hint:
+            ui.activity(app.hint)
         app.loop()
         app.close()
         return 0
@@ -863,6 +1017,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         ui.warn(log_error(e))
         return 1
+    finally:
+        if started:
+            started.servers.close()
 
 
 if __name__ == "__main__":

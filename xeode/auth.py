@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -77,16 +77,24 @@ class Auth:
         self.store = store
         self.http = http
         self._jwks = jwks  # tests supply their own key set
+        self._known: tuple[str | None, dict | None] | None = None  # the sign-in as last read, and the mark it had
 
     # -- accounts ---------------------------------------------------------
 
     def account(self) -> dict | None:
-        active = self.store.get("active")
-        return self.store.get(f"account:{active['client_id']}") if active else None
+        """The sign-in in use. macOS may ask for the user's password each time its Keychain is read, so that is done only when it has changed."""
+        mark = load_state().get("sign_in")
+        if not self._known or self._known[0] != mark:
+            active = self.store.get("active")
+            self._known = mark, self.store.get(f"account:{active['client_id']}") if active else None
+        return self._known[1]
 
-    def _save(self, record: dict) -> None:
+    def _save(self, record: dict, *, active: bool = False) -> None:
         self.store.set(f"account:{record['client_id']}", record)
-        self.store.set("active", {"client_id": record["client_id"]})
+        if active:
+            self.store.set("active", {"client_id": record["client_id"]})
+        save_state(sign_in=secrets.token_hex(8))  # every window reads it again. Last, or one could miss what was still to be written
+        self._known = None
 
     # -- sign-in ----------------------------------------------------------
 
@@ -95,7 +103,7 @@ class Auth:
         existing = None if new_account else self.account()
         state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
-        with _Callback(state) as callback:
+        with Callback(state) as callback:
             url = self.authorize_url(callback.uri, state, nonce, verifier, existing)
             notify("Opening your browser to continue with ChatGPT...")
             if not open_browser(url):
@@ -163,7 +171,7 @@ class Auth:
             "issuer": ISSUER, "subject": claims["sub"], "email": claims.get("email"),
             "client_id": client_id, "ext_agent_host_id": host_id(), "id_token": tokens["id_token"],
         } | self._token_fields(tokens)
-        self._save(record)
+        self._save(record, active=True)
         return record
 
     @staticmethod
@@ -216,6 +224,7 @@ class Auth:
         if self._fresh(record, rejected):
             return record["access_token"]
         with _refresh_lock():
+            self._known = None
             record = self._usable()  # another process may have refreshed meanwhile
             if self._fresh(record, rejected):
                 return record["access_token"]
@@ -243,7 +252,7 @@ class Auth:
         })
         if response.status_code == 200:
             record = record | self._token_fields(response.json(), record)
-            self.store.set(f"account:{record['client_id']}", record)
+            self._save(record)
             return record
         code = _error_code(response)
         if code in DEAD_REFRESH_CODES:
@@ -254,11 +263,12 @@ class Auth:
     def _clear(self, record: dict) -> None:
         """Drop tokens but keep the registration for the next sign-in."""
         keep = ("issuer", "subject", "email", "client_id", "ext_agent_host_id")
-        self.store.set(f"account:{record['client_id']}", {k: record.get(k) for k in keep})
+        self._save({k: record.get(k) for k in keep})
 
     def logout(self) -> bool:
         """Sign out. Returns whether OpenAI confirmed the session was revoked."""
         with _refresh_lock():
+            self._known = None
             record = self.account()
             if not record or not record.get("access_token"):
                 raise AuthError("Not signed in.")
@@ -278,15 +288,17 @@ class Auth:
             return confirmed
 
 
-class _Callback:
-    """One-shot loopback listener. Requests with the wrong state are ignored."""
+class Callback:
+    """One-shot loopback listener. Requests with the wrong state are ignored. fixed: only this address will do, so it can't be on another port."""
 
-    def __init__(self, state: str):
+    def __init__(self, state: str, fixed: bool = False):
         self.params: dict | None = None
         self._done = threading.Event()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30
+
             def do_GET(self):
                 parts = urlsplit(self.path)
                 params = {k: v[0] for k, v in parse_qs(parts.query).items()}
@@ -306,12 +318,14 @@ class _Callback:
             def log_message(self, *args):  # the request line contains the code
                 pass
 
-        class Server(HTTPServer):
+        class Server(ThreadingHTTPServer):  # browsers open connections in advance, and may say nothing on them
             allow_reuse_address = not WINDOWS  # there it would let another program listen on the same port
 
         try:
             self._server = Server(("127.0.0.1", PREFERRED_PORT), Handler)
         except OSError:
+            if fixed:
+                raise AuthError(f"Another program uses port {PREFERRED_PORT}, which this sign-in needs. Close it and try again.") from None
             self._server = Server(("127.0.0.1", 0), Handler)
         self.uri = f"http://127.0.0.1:{self._server.server_port}{CALLBACK_PATH}"
 
@@ -327,5 +341,5 @@ class _Callback:
         until = time.monotonic() + timeout
         while not self._done.wait(0.1):  # in short steps, or Ctrl-C would have to wait for it on Windows
             if time.monotonic() > until:
-                raise AuthError("Sign-in timed out. Run `xeode login` to try again.")
+                raise AuthError("Nobody finished the sign-in in time. Try again.")
         return self.params

@@ -1,9 +1,11 @@
 """The Responses API over HTTP streaming, using a ChatGPT plan token."""
 from __future__ import annotations
 
+import codecs
 import json
+import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 
@@ -15,6 +17,7 @@ from .usage import USAGE_URL, Usage
 from .windows import waiting
 
 BASE_URL = "https://api.openai.com/v1"
+MAX_EVENT = 50_000_000  # characters
 TRANSIENT_CODES = {"subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
                    "server_error", "server_is_overloaded"}
 MESSAGES = {
@@ -53,15 +56,38 @@ class Reply:
                        for part in item.get("content") or [] if part.get("type") == "output_text")
 
 
-def _sse(lines) -> Iterator[dict]:
-    data: list[str] = []
-    for line in lines:
-        if line.startswith("data:"):
-            data.append(line[5:].removeprefix(" "))
-        elif not line and data:
-            payload, data = "\n".join(data), []
-            if payload != "[DONE]":
-                yield json.loads(payload)
+def events(chunks: Iterable[bytes]) -> Iterator[dict[str, str]]:
+    """Server-sent events, each as its fields. A line ends only where the standard says so: httpx also ends one at marks that JSON may hold as they
+    are, such as U+2028."""
+    decode, held, line, event, size = codecs.getincrementaldecoder("utf-8")("replace").decode, "", [], {}, 0
+    for chunk in chunks:
+        text = held + decode(chunk)
+        held = "\r" * text.endswith("\r")  # the \n that belongs to it may come next
+        first, *rest = re.split(r"\r\n|\n|\r", text.removesuffix("\r"))
+        line.append(first)
+        if (size := size + len(first)) > MAX_EVENT:
+            raise httpx.DecodingError("too much at once")
+        for more in rest:
+            whole, line, size = "".join(line), [more], size + len(more)
+            name, _, value = whole.partition(":")
+            if name:
+                value = value.removeprefix(" ")
+                event[name] = f"{event[name]}\n{value}" if name == "data" and name in event else value
+            elif not whole:  # the end of an event. A line that begins with a colon is a comment
+                if event:
+                    yield event
+                event, size = {}, len(more)
+
+
+def _sse(chunks: Iterable[bytes]) -> Iterator[dict]:
+    for event in events(chunks):
+        if (data := event.get("data", "[DONE]")) != "[DONE]":
+            yield json.loads(data)
+
+
+def encoded(body: dict) -> bytes:
+    """JSON as httpx would write it, but half a character somewhere in the chat doesn't make it fail: that would be so for every message after it."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8", "replace")
 
 
 def _sleep(seconds: float) -> None:
@@ -143,12 +169,12 @@ class Client:
 
     def _events(self, body: dict, token: str, session: str, opened: list[httpx.Response]) -> Iterator[tuple[str, dict]]:
         """What OpenAI sends, each with the id of the request. opened: gets the response, to close it from outside."""
-        with self.http.stream("POST", f"{BASE_URL}/responses", json=body, headers=self._headers(token, session)) as response:
+        with self.http.stream("POST", f"{BASE_URL}/responses", content=encoded(body), headers=self._headers(token, session) | {"Content-Type": "application/json"}) as response:
             opened.append(response)
             if response.status_code != 200:
                 response.read()
                 raise self._http_error(response)
-            for event in _sse(response.iter_lines()):
+            for event in _sse(response.iter_bytes()):
                 yield response.headers.get("x-request-id", ""), event
 
     def _once(self, body: dict, token: str, on_text, session: str = "") -> Reply:

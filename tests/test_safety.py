@@ -1,9 +1,10 @@
+import ntpath
 import os
 import socket
 import subprocess
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -299,6 +300,29 @@ def test_tools_of_the_user_stay_on_the_path(repo, tmp_path, monkeypatch):
     assert os.environ["PATH"].split(os.pathsep)[-1] == str(tmp_path / ".local/bin")
 
 
+def test_a_link_where_commands_can_write_opens_nothing(tmp_path):
+    project, opened, far = (tmp_path / name for name in ("project", "opened", "far"))
+    for folder in (project, opened / "real", far):
+        folder.mkdir(parents=True)
+    link(tmp_path / "mine", far)  # by the user, as nobody else can write there
+    link(opened / "theirs", far)
+    link(project / "theirs", far)
+    leads = lambda *names: sandbox._opened([str(tmp_path / name) for name in names], [project])
+    assert leads("mine", "opened") == [str(far), str(opened)]
+    assert leads("opened", "opened/real") == [str(opened), str(opened / "real")]
+    assert leads("opened", "opened/theirs", "project/theirs") == [str(opened)]
+
+
+def test_an_opened_folder_can_be_written_in_other_letters_on_windows(monkeypatch):
+    on_disk = {name.lower(): name for name in (r"C:\Users\me\proj", r"C:\Users\me\.cache\uv", r"D:\data")}
+    monkeypatch.setattr(sandbox, "os", SimpleNamespace(path=ntpath))
+    monkeypatch.setattr(sandbox, "Path", PureWindowsPath)
+    monkeypatch.setattr(sandbox, "_real", lambda path: on_disk.get(ntpath.normpath(path).lower(), r"C:\elsewhere"))
+    leads = lambda name: sandbox._opened([name], [PureWindowsPath(r"C:\Users\me\proj")])
+    assert [leads(name) for name in (r"C:\Users\me\.cache\uv", "c:/users/me/.cache/uv", "d:/DATA")] == [[r"C:\Users\me\.cache\uv"], [r"C:\Users\me\.cache\uv"], [r"D:\data"]]
+    assert leads(r"c:\users\ME\proj\theirs") == []  # a link in the project
+
+
 @pytest.fixture
 def run(repo, tmp_path, xeode_home):
     """Run a script in the sandbox, with the repository as the project."""
@@ -373,6 +397,50 @@ class TestSandbox:
 
     def test_private_data_blocked(self, run, xeode_home):
         assert "confidential" not in run(f"cat '{xeode_home}/secret'").stdout
+
+    @mac  # on Windows, what is closed is closed to writing as well
+    def test_what_is_private_stays_so_in_an_opened_folder(self, run, tmp_path, xeode_home):
+        opened = [str(tmp_path)]
+        assert run(f"echo x > '{tmp_path}/fine'", writable=opened).returncode == 0
+        for script in ("echo x > 'HOME/mcp.json'", "rm 'HOME/secret'", "mv 'HOME' 'HOME2'"):
+            assert run(script.replace("HOME", str(xeode_home)), writable=opened).returncode != 0, script
+        assert (xeode_home / "secret").exists() and not (xeode_home / "mcp.json").exists()
+
+    @mac
+    @pytest.mark.parametrize("name", ["home/session/tmp", "repo", "outer/opened", "outer"])
+    def test_an_open_folder_stays_in_its_place(self, run, tmp_path, name):
+        """With a link there, the next command could write wherever that leads."""
+        opened, place = [str(tmp_path / "outer/opened"), str(tmp_path / "outer")], tmp_path / name
+        for folder in ("outer/opened", "elsewhere"):
+            (tmp_path / folder).mkdir(parents=True)
+        for script in (f"mv '{place}' '{place}.old'", f"mv '{place}' \"$TMPDIR/old\"", f"mv '{place}' '{tmp_path}/repo/old'", f"rm -rf '{place}'"):
+            run(f"{script}; ln -s '{tmp_path}/elsewhere' '{place}'", writable=opened)
+            assert place.is_dir() and not place.is_symlink(), script
+
+    @mac
+    def test_no_link_comes_where_a_folder_is_missing(self, run, tmp_path):
+        later, opened = tmp_path / "later", [str(tmp_path / "later")]
+        (tmp_path / "elsewhere").mkdir()
+        for script in (f"ln -s '{tmp_path}/elsewhere' '{later}'", f"ln -s '{tmp_path}/elsewhere' made; mv made '{later}'"):
+            assert run(script, writable=opened).returncode != 0 and not later.is_symlink(), script
+        assert run(f"mkdir '{later}' && echo x > '{later}/file'", writable=opened).returncode == 0 and (later / "file").exists()
+
+    @mac
+    def test_a_link_of_the_user_to_an_open_folder_stays(self, run, repo, tmp_path):
+        for folder in ("big", "elsewhere"):
+            (tmp_path / folder).mkdir()
+        (repo / "data").symlink_to("../big")
+        opened = [str(repo / "data")]
+        assert run("echo x > data/file", writable=opened).returncode == 0 and (tmp_path / "big/file").exists()
+        assert run(f"rm data; ln -sfn '{tmp_path}/elsewhere' data; mv data old", writable=opened).returncode != 0
+        assert os.readlink(repo / "data") == "../big"
+
+    def test_rules_are_only_made_for_folders_in_their_place(self, run, repo, tmp_path):
+        moved = tmp_path / "moved"
+        repo.rename(moved)
+        link(repo, moved)
+        with pytest.raises(sandbox.SandboxUnavailable, match="start xeode again"):
+            run("true")
 
     def test_secret_environment_removed(self, run, monkeypatch):
         monkeypatch.setenv("MY_API_KEY", "leak")

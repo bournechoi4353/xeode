@@ -4,6 +4,7 @@ After a break the cache is gone, so all history would be sent again at the full 
 that moment, and the bulk of it (files read, output, code written) is on disk anyway."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -48,11 +49,15 @@ class Turn:
             args = arguments(call)
         except ValueError:
             return
+        if not isinstance(args, dict):
+            return
         if call["name"] == "run":
             status = re.match(r"exit \S+", output)
             self.ran.append(_command(str(args.get("command", "")), status[0] if status else "exit 0"))
         elif call["name"] == "read" and not output.startswith("error") and (path := str(args.get("path", ""))) not in self.read:
             self.read.append(path)
+        elif call["name"] == "mcp" and args.get("tool") and "arguments" in args:
+            self.ran.append(_command(f"{args.get('server')}: {args['tool']} {json.dumps(args['arguments'], ensure_ascii=False)}", "failed" if output.startswith("error") else "done"))
 
 
 def _cut(text: str, tokens: int) -> str:

@@ -315,6 +315,20 @@ class Process:
         self._job, self._process, self._held, self._place = None, None, [], None
 
 
+def line(args: list[str]) -> str:
+    """The arguments as one text, which is how Windows starts a program. A script, as npx is one, goes through cmd.exe, which takes some marks for its
+    own: quotes are doubled for it, and a % gets something in front that stands for nothing, so that it can't begin the name of a variable."""
+    if not args[0].lower().endswith((".cmd", ".bat")):
+        return subprocess.list2cmdline(args)
+    if any(set(arg) & {"\n", "\r", "\0"} for arg in args):
+        raise ValueError("a script on Windows can't take line breaks in its arguments")
+
+    def quoted(arg: str) -> str:
+        return '"' + re.sub(r'(\\*)(?="|\Z)', r"\1\1", arg).replace('"', '""').replace("%", "%%cd:~,%") + '"'
+    system = os.environ.get("SystemRoot", r"C:\Windows")
+    return rf'"{system}\System32\cmd.exe" /e:ON /v:OFF /d /c "{" ".join([f'"{args[0]}"', *map(quoted, args[1:])])}"'
+
+
 # -- Git's bash ---------------------------------------------------------------------
 
 @functools.cache

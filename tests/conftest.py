@@ -11,7 +11,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from xeode import sandbox, windows
+from xeode import cli, git, sandbox, windows
 from xeode.api import Client
 from xeode.auth import ISSUER, SCOPES, Auth
 from xeode.config import WINDOWS
@@ -26,6 +26,15 @@ def xeode_home(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.environ["PATH"])  # cli.main() changes it
     monkeypatch.setattr(sandbox, "_user_path", "")
     return path
+
+
+@pytest.fixture(autouse=True)
+def no_real_logins(monkeypatch):
+    """macOS asks the user for their password each time that a program it doesn't know reads their Keychain, so no test may get there."""
+    def refuse(*_, **__):
+        raise AssertionError("a test reached for the user's own logins")
+    monkeypatch.setattr(cli, "system_store", refuse)
+    monkeypatch.setattr(git, "_outside", refuse)
 
 
 @pytest.fixture(autouse=True)

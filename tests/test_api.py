@@ -3,7 +3,7 @@ import pytest
 from conftest import FakeAPI, completed, message, signed_in_store, sse
 
 from xeode import usage
-from xeode.api import ApiError, Interrupted
+from xeode.api import ApiError, Interrupted, encoded
 
 BODY = {"model": "m", "input": [{"role": "developer", "content": [
     {"type": "input_text", "text": "x", "prompt_cache_breakpoint": {"mode": "explicit"}}]}],
@@ -83,3 +83,12 @@ def test_usage_log_totals():
     for session in ("a", "a", "b"):
         usage.log(u, session=session, project="p", model="m", kind="turn")
     assert usage.total(usage.read(session="a")) == u + u
+
+
+def test_half_a_character_does_not_stop_a_message():
+    plain = {"x": "é 😀", "n": 1.5, "none": None}
+    assert encoded(plain) == httpx.Request("POST", "https://a.example", json=plain).content
+    api = FakeAPI(completed(message("ok")))
+    said = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "cut \ud83c here, é, 😀"}]}
+    assert api.client().complete(BODY | {"input": [*BODY["input"], said]}).text == "ok"
+    assert api.bodies[0]["input"][-1]["content"][0]["text"] == "cut ? here, é, 😀" and api.requests[0].headers["Content-Type"] == "application/json"

@@ -1,3 +1,4 @@
+import os
 import re
 import time
 
@@ -82,6 +83,25 @@ def test_a_plain_question_can_be_the_last(monkeypatch, capsys):
     assert "stop asking" not in asked[0] and len(asked) == 2
     assert ui.confirm("Edit a.py?", key="edits", auto=True) == (True, "") and ui.auto and "[s]top asking" in asked[2]
     assert ui.confirm("Edit b.py?", key="edits", auto=True) == (True, "") and len(asked) == 3
+
+
+def test_a_plain_question_hides_nothing(monkeypatch, capsys):
+    ui = Terminal(interactive=True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    ui.confirm("Run: rm -r x\x1b[2K\x1b[1Gls", key=None, auto=False)
+    ui.show_diff("+x = 1\u202e # harmless")
+    out = capsys.readouterr().out
+    assert "Run: rm -r x\\u001b[2K\\u001b[1Gls" in out and "+x = 1\\u202e # harmless" in out
+
+
+def test_a_long_plain_question_says_at_its_end_what_it_was(monkeypatch, capsys):
+    ui = Terminal(interactive=True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    monkeypatch.setattr("shutil.get_terminal_size", lambda *_: os.terminal_size((80, 24)))
+    for rest, again in (("\n".join("abc"), 1), ("\n".join(["x"] * 30), 2), ("x" * 3_000, 2)):
+        ui.confirm(f"Use demo: write\ntext: {rest}", key=None, auto=False)
+        out = capsys.readouterr().out
+        assert out.count("Use demo: write") == again and (again == 1 or out.rstrip().endswith("This was all of: Use demo: write"))
 
 
 def test_a_command_is_no_answer_to_a_plain_question(monkeypatch, capsys):

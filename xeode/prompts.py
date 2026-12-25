@@ -92,6 +92,19 @@ TOOLS = _tools(_function("run", "Run a bash command in the project root.", ["com
 SMALL_TOOLS = _tools({"type": "custom", "name": "run", "description": "Run a bash command in the project root. The input is the command itself, "
                       "as plain text. A first line such as `# network=true timeout=600` (seconds) changes how it runs."})
 
+# MCP servers come and go within a chat, so their tool isn't one of those above: it is added to the conversation, where everything before it stays
+# cached. It is one for all servers. The tools of a server, which can be dozens, are only listed when the model asks for them.
+MCP_TOOL = {"type": "additional_tools", "role": "developer", "tools": [{
+    "type": "function", "name": "mcp", "strict": False,
+    "description": "Use a tool of a connected MCP server. Only server: lists its tools. Without arguments: shows what the tool takes.",
+    "parameters": {"type": "object", "properties": {"server": _text, "tool": _text, "arguments": {"type": "object"}}, "required": ["server"]}}]}
+MCP_ON = "MCP servers: {} (use the mcp tool)"
+MCP_OFF = "No MCP servers are connected any more."
+MCP_HOW = """\
+No MCP server is connected here yet. Only the user can do that, by typing /mcp add NAME COMMAND for a program on this computer or \
+/mcp add NAME https://ADDRESS. Then you get a tool for it with their next message."""
+MCP_OFFERED = " The project's .mcp.json suggests {}: /mcp on NAME connects one."
+
 PLAN_ON = """\
 Plan mode is on: project files are read-only, for commands too. Look at what you need, then reply with a short \
 plan: files to change, approach, how it will be checked, and any questions. Don't write the full code."""

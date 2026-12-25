@@ -53,6 +53,8 @@ def pictures(item: dict) -> list[dict]:
 
 
 def item_tokens(item: dict) -> int:
+    if item.get("type") == "additional_tools":
+        return estimate(json.dumps(item["tools"]))
     return estimate(text_of(item)) + 4 + sum(map(images.tokens, pictures(item)))
 
 
@@ -76,6 +78,8 @@ class Entry:
             if self.item["role"] == "user" and not typed(self.item):
                 return "attached"
             return {"user": "your messages", "assistant": "replies"}.get(self.item["role"], "rules and project notes")
+        if kind == "additional_tools":
+            return "tool definitions"
         if kind in CALLS:
             return "tool calls"
         return "tool results" if kind in CALLS.values() else "reasoning"

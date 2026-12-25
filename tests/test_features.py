@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from conftest import completed, contained, message
+from conftest import completed, contained, link, message, signed_in_store
 from prompt_toolkit.document import Document
 from test_agent import BIG, FakeUI, call, make, outputs, patch, root  # noqa: F401
 
@@ -255,6 +255,16 @@ def test_large_images_are_shrunk(root):
     import base64
     sizes = [struct.unpack(">II", base64.b64decode(p["image_url"].split(",")[1])[16:24]) for p in parts[1:]]
     assert sizes == [(1024, 1024), (40, 40)]
+
+
+def test_shrinking_an_image_follows_no_link(root, tmp_path):
+    png(root / "big.png", 1500)
+    (mine := tmp_path / "mine").write_text("precious")
+    agent, _ = make(root, completed(message("ok")))
+    for name in ("image.png", "image.jpeg"):  # what a command may have left where it can write
+        link(agent.session.tmp / name, mine)
+    agent.turn("Look at @big.png")
+    assert mine.read_text() == "precious"
 
 
 def test_a_refused_image_does_not_break_the_session(root):
@@ -609,6 +619,29 @@ def test_a_run_without_a_user_says_what_it_may_not_do(root):  # noqa: F811
     agent, _ = make(root, ui=ui)
     assert "Use read and search" in agent.tools.call(call("run", command="ls")) and ui.missed
     assert "Show the change" in agent.tools.call(patch("*** Add File: b.py\n+x = 1")) and not (root / "b.py").exists()
+
+
+@pytest.mark.parametrize("place, says", [("home", "not in the one with its own files"), ("home/projects/x", "not in the one with its own files"),
+                                         ("user", "not in your home folder"), (".", "not in your home folder or one above it")])
+def test_xeode_starts_in_a_project_only(place, says, tmp_path, monkeypatch):
+    """Commands may write to the folder that it starts in."""
+    (tmp_path / "user").mkdir()
+    (tmp_path / place).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cli, "system_store", signed_in_store)
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path / "user")
+    monkeypatch.chdir(tmp_path / place)
+    with pytest.raises(SystemExit, match=says):
+        cli.main(["-p", "hello", "--model", "gpt-6.2-test"])
+
+
+def test_the_project_is_named_by_where_it_really_is(root, tmp_path, monkeypatch):  # noqa: F811
+    """However git writes that."""
+    link(tmp_path / "way", root)
+    seen = []
+    monkeypatch.setattr(cli, "system_store", MemoryStore)
+    monkeypatch.setattr(cli, "git_root", lambda _: tmp_path / "way")
+    monkeypatch.setattr(cli, "inspect_prompt", lambda client, config, ui, root, text: seen.append(root))
+    assert cli.main(["--inspect-prompt", "hello", "--model", "gpt-6.2-test"]) == 0 and seen == [root]
 
 
 def test_inspect_shows_what_would_be_sent(root, monkeypatch, capsys):  # noqa: F811

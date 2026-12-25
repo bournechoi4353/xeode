@@ -5,6 +5,9 @@ import re
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+HALF = re.compile("[\ud800-\udfff]")  # of a character. Programs that cut a text in the middle of an emoji leave one, and it can't be sent or printed
+UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff9-\ufffb"
+                    "\ud800-\udfff\U000e0000-\U000e007f]")
 CHARS_PER_TOKEN = 3.6  # a cautious guess for code; real counts come from the API
 MAX_LINE = 500
 
@@ -33,7 +36,12 @@ def estimate(text: str) -> int:
 
 def safe(text: str) -> str:
     """Remove escape sequences, so untrusted text can't control the terminal."""
-    return CONTROL.sub("", ANSI.sub("", text))
+    return HALF.sub("\ufffd", CONTROL.sub("", ANSI.sub("", text)))
+
+
+def visible(text: str) -> str:
+    """Text that the user is asked to agree to. What a terminal would obey or not show is written out, so that nothing is missing from a question."""
+    return UNSEEN.sub(lambda one: f"\\u{ord(one[0]):04x}", text.replace("\r\n", "\n"))
 
 
 def overwrite(text: str) -> str:

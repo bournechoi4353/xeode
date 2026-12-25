@@ -1,4 +1,5 @@
 import multiprocessing
+import socket
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -9,6 +10,7 @@ import pytest
 from conftest import JWK, id_token, signed_in_store
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from xeode import auth
 from xeode.auth import PLAN_SCOPE, SCOPES, Auth, AuthError
 from xeode.credentials import MemoryStore
 
@@ -50,6 +52,15 @@ def test_full_login_through_loopback():
     assert record["client_id"] == "oaiapp_1" and seen["client_id"] == "oaiapp_1"
     assert seen["code"] == "C" and seen["code_verifier"] and "client_secret" not in seen
     assert auth.access_token() == "ACCESS2"
+
+
+def test_a_silent_connection_does_not_hold_up_the_sign_in(monkeypatch):
+    """Browsers open some in advance, and say nothing on them until they need one."""
+    monkeypatch.setattr(auth, "PREFERRED_PORT", 0)
+    with auth.Callback("s") as callback, socket.create_connection(("127.0.0.1", urlsplit(callback.uri).port)):
+        time.sleep(0.1)
+        assert httpx.get(callback.uri, params={"state": "s", "code": "c"}, timeout=3).status_code == 200
+        assert callback.wait(1)["code"] == "c"
 
 
 @pytest.mark.parametrize("bad", [
@@ -145,6 +156,23 @@ def test_logout_revokes_and_keeps_registration():
     auth = make(handler, signed_in_store())
     assert auth.logout() is True
     assert auth.account()["client_id"] == "oaiapp_1" and "id_token" not in auth.account()
+
+
+def test_the_sign_in_is_read_again_only_when_it_has_changed():
+    """macOS may ask the user for their password at each read."""
+    store, reads = signed_in_store(), []
+    get = store.get
+    store.get = lambda name: reads.append(name) or get(name)
+    here, there = (make(lambda r: httpx.Response(200, json=tokens()), store) for _ in range(2))
+    assert here.account() and [here.access_token() for _ in range(5)] == ["ACCESS1"] * 5
+    assert reads == ["active", "account:oaiapp_1"]
+    assert there.access_token(rejected="ACCESS1") == "ACCESS2"  # another window renews it
+    reads.clear()
+    assert [here.access_token() for _ in range(5)] == ["ACCESS2"] * 5 and len(reads) == 2
+    there.http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"revocation_endpoint": "https://auth.openai.com/revoke"})))
+    there.logout()
+    with pytest.raises(AuthError, match="Not signed in"):
+        here.access_token()
 
 
 def test_tokens_never_reach_disk_or_errors(xeode_home):

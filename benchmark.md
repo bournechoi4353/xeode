@@ -1,5 +1,20 @@
 # Benchmarks
 
+## DeepSWE v1.1 — 20-task smoke test
+
+Xeode solved **17 of 20 tasks** and Codex solved **16**. Xeode used **20.67% fewer credits** overall and **25.34% fewer credits per solve**, counting the cost of unsuccessful runs too.
+
+| Agent | Solved | Pass rate | Total credits | Credits per solve |
+|---|---:|---:|---:|---:|
+| Xeode | 17/20 | 85% | 729.98 | 42.94 |
+| Codex | 16/20 | 80% | 920.22 | 57.51 |
+
+Both agents used `gpt-6.3-astra` at medium reasoning effort. Each ran once per task in this fresh comparison. [All 40 grades and token counts](benchmarks/results/deepswe/fresh20.jsonl) are included. Both agents solved 14 tasks, only Xeode solved three, only Codex solved two, and neither solved one.
+
+We used these tasks to improve Xeode before this run. The one-task lead is not evidence of an advantage on unseen tasks. This is not the full 113-task benchmark.
+
+## Original Python benchmarks
+
 Does xeode really use less of your ChatGPT plan than OpenAI's own Codex, and is its code as good? Here is everything we measured,
 including what went wrong. To check it yourself, run [one command](benchmarks/README.md).
 

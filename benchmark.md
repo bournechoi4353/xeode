@@ -18,6 +18,8 @@ We used these tasks to improve Xeode before this run. The one-task lead is not e
 Does xeode really use less of your ChatGPT plan than OpenAI's own Codex, and is its code as good? Here is everything we measured,
 including what went wrong. To check it yourself, run [one command](benchmarks/README.md).
 
+For work on existing projects, see the [18-task DeepSWE comparison](#5-deepswe-v11). The five jobs below measure writing new code.
+
 **In short:** On five jobs of writing new code, xeode used about half the credits that Codex used with the same model: 66 instead of 129 for one round of all five, or 49% less. Every single run of xeode was cheaper than every run of Codex on the same job. Both tools passed every hidden check in all of their 15 runs. That is after we had corrected [one check that was wrong](#the-check-we-corrected): before, xeode had 13 of 15.
 
 The smaller the model, the less is saved. With `gpt-6.2-sol` xeode used 25% fewer credits. With the small `gpt-6.1-terra`, at medium thinking, it used 32% fewer credits and
@@ -329,3 +331,44 @@ On the eleven practice jobs this costs about 12% more credits than before. All 3
 
 [offline.py](benchmarks/tuning/offline.py) replays a fixed list of seven steps, among them two test runs and three reads of files, without a model. With xeode's limits, 44,358 tokens
 are sent over all steps. Without them it's 229,159. That is 81% less, for this list. It says nothing about Codex, which has limits of its own.
+
+## 5. DeepSWE v1.1
+
+In an earlier run of [DeepSWE](https://deepswe.datacurve.ai/), both tools received grades on **18 of 113 tasks** using `gpt-6.3-astra` at medium reasoning effort. These are all 18 paired results from that run, not a full-suite score.
+
+| Tool | Solved | Pass rate | Total credits | Credits per solve |
+| --- | ---: | ---: | ---: | ---: |
+| Codex | 15/18 | 83.33% | 899.47 | 59.96 |
+| xeode | 12/18 | 66.67% | 342.00 | 28.50 |
+
+xeode used **61.98% fewer credits** (557.47 fewer) and solved **three fewer tasks**. Its cost per solve was **52.47% lower**, counting credits spent on failed attempts.
+
+We estimated credits from token counts: 200 per million uncached input tokens, 10 per million cached input tokens and 1,000 per million output tokens. These are not measured plan deductions. Totals use unrounded costs.
+
+On the **12 tasks both tools solved**, xeode used **59% fewer credits**. This comparison leaves out tasks where xeode was cheaper but failed.
+
+<details>
+<summary>Every task</summary>
+
+| Round | Task | Codex | xeode | Cheaper by | Solved by |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | true-myth | 17.3 | 16.1 | 7% | both |
+| 1 | testem | 30.2 | 10.5 | 65% | both |
+| 1 | tengo | 30.5 | 12.2 | 60% | both |
+| 1 | adaptix | 25.5 | 13.5 | 47% | both |
+| 1 | igel | 20.6 | 8.5 | 59% | neither |
+| 1 | koota | 56.0 | 42.4 | 24% | neither |
+| 1 | opa | 81.8 | 1.8 | 98% | Codex |
+| 1 | dynamodb conditional | 87.2 | 27.8 | 68% | both |
+| 1 | fd | 20.3 | 8.4 | 59% | both |
+| 1 | eicrud | 37.7 | 10.8 | 71% | Codex |
+| 2 | valibot | 52.1 | 33.2 | 36% | both |
+| 2 | sqlfmt | 57.0 | 28.2 | 50% | neither |
+| 2 | dynamodb lazy schemas | 167.3 | 50.4 | 70% | both |
+| 2 | optique | 100.1 | 27.8 | 72% | Codex |
+| 2 | langchain | 39.5 | 18.6 | 53% | both |
+| 2 | claude-code-by-agents | 15.8 | 6.2 | 61% | both |
+| 2 | kysely | 32.0 | 13.6 | 58% | both |
+| 2 | fastapi | 28.7 | 12.2 | 58% | both |
+
+</details>

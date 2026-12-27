@@ -51,6 +51,49 @@ We gave Codex and xeode the same five jobs, three times each, with the same mode
 - **What it doesn't show:** these are five jobs, all in Python, and we chose them. OpenAI doesn't say whether the limits of a plan are counted like credits. The smaller the model, the less xeode saves: with `gpt-6.2-sol` it used 25% fewer credits, and with the small `gpt-6.1-terra` 32% fewer at medium thinking but no less at all at low. [More on that](benchmark.md#cheaper-models).
 - **Check it yourself** with one command: `python3 benchmarks/run.py`. The jobs, the hidden checks and every run are in [benchmarks](benchmarks/README.md). [benchmark.md](benchmark.md) has all the measurements, also the bad ones.
 
+### DeepSWE v1.1
+
+**Xeode solved 18 of 20 tasks, two more than Codex, using an estimated 37.0% fewer credits.** Both agents used `gpt-6.3-astra` at medium reasoning effort on the same 20 tasks. We compared a fresh Xeode run with the earlier Codex run. All 20 tasks were graded for each agent. No retry results are included.
+
+| Metric | Codex | Xeode |
+|---|---:|---:|
+| Tasks solved | 16/20 (80%) | **18/20 (90%)** |
+| Estimated credits | 920.22 | **579.40** |
+| Credits per task | 46.01 | **28.97** |
+| Credits per solve | 57.51 | **32.19** |
+
+Credits per solve include the cost of failed attempts. On this sample, Xeode used **44.0% fewer credits per solve**. We estimated costs from token counts at Astra rates (200 credits per million uncached input tokens, 10 per million cached input tokens and 1,000 per million output tokens), not from account deductions.
+
+<details>
+<summary>Results by task</summary>
+
+A task passes only if all new and regression tests pass. Xeode missed three new tests across the two Koota tasks and passed all regression tests on both.
+
+| Task | Codex | Xeode | Xeode new tests | Xeode regression tests |
+|---|---|---|---:|---:|
+| `actionlint-action-pinning-lint` | Pass | Pass | 55/55 | 145/145 |
+| `adaptix-name-mapping-aliases` | Pass | Pass | 44/44 | 2738/2738 |
+| `claude-code-by-agents-recursive-delegation` | Pass | Pass | 7/7 | 31/31 |
+| `dynamodb-toolbox-conditional-attribute-requirements` | Pass | Pass | 31/31 | 1267/1267 |
+| `dynamodb-toolbox-lazy-recursive-schemas` | Pass | Pass | 37/37 | 1267/1267 |
+| `eicrud-keyset-pagination-cursor` | Fail | Pass | 14/14 | 168/168 |
+| `fastapi-implicit-head-options` | Pass | Pass | 43/43 | 3134/3134 |
+| `fd-deterministic-multi-key-sorting` | Pass | Pass | 43/43 | 109/109 |
+| `igel-persist-feature-schema` | Fail | Pass | 24/24 | 2/2 |
+| `koota-deferred-mutation-buffer` | Fail | Fail | 70/71 | 128/128 |
+| `koota-query-predicates` | Pass | Fail | 41/43 | 172/172 |
+| `kysely-window-grouping-helpers` | Pass | Pass | 254/254 | 22/22 |
+| `langchain-request-coalescing` | Pass | Pass | 50/50 | 232/232 |
+| `opa-template-string-reconstruction` | Pass | Pass | 5/5 | 4/4 |
+| `optique-conditional-option-dependencies` | Pass | Pass | 36/36 | 2034/2034 |
+| `sqlfmt-create-table-ddl-formatting` | Fail | Pass | 32/32 | 1273/1273 |
+| `tengo-callable-instance-isolation` | Pass | Pass | 23/23 | 122/122 |
+| `testem-per-launcher-reports` | Pass | Pass | 65/65 | 469/469 |
+| `true-myth-iterable-collection-combinators` | Pass | Pass | 96/96 | 561/561 |
+| `valibot-recursive-schema-composition` | Pass | Pass | 10/10 | 209/209 |
+
+</details>
+
 ### How it works
 
 An agent sends the whole conversation again with every step it takes. xeode takes fewer steps and carries less:

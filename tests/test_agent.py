@@ -180,6 +180,22 @@ def test_go_test_chatter_preserves_warnings_and_failures(root):
     assert tools.session.resolve("@out/1").read_text() == raw
     assert "Test12" in tools.trim("exit 1", raw + "\nFAIL", "go test -v")
 
+def test_windows_shell_matches_crlf_without_changing_file_identity(root, monkeypatch):
+    from xeode import observations, windows
+    monkeypatch.setattr(observations, "WINDOWS", True)
+    tools = make(root)[0].tools
+    path = root / "a.py"
+    raw = path.read_text().replace("\n", "\r\n").encode()
+    path.write_bytes(raw)
+    stdout = windows.text(raw)
+    tools.read("a.py", 1, 25)
+    changed = stdout.replace("x15 =", "other =")
+    assert "other =" in tools.trim("exit 0", changed, "cat a.py")
+    assert "1-25 unchanged" in tools.trim("exit 0", stdout, "cat a.py")
+    assert "unchanged" in tools.read("a.py", 26, 50)
+    path.write_bytes(stdout.encode())
+    assert "x15 = 15" in tools.read("a.py", 1, 25)
+
 def test_verified_shell_observation_debt(root):
     tools = make(root, output_show_tokens=40)[0].tools
     source = (root / "a.py").read_text()

@@ -5,6 +5,7 @@ import hashlib
 import re
 import shlex
 
+from .config import WINDOWS
 from .output import MAX_LINE, clip_line, estimate, safe
 
 LOCATION = re.compile(r'^(?:\s*File "([^"]+)", line (\d{1,8})|([^\s:]+):(\d{1,8})(?=[: ]|$))')
@@ -147,7 +148,7 @@ def annotate(tools, output, command):
     return "\n".join(result)
 
 def requests(command):
-    """Only simple, untransformed ranges; corresponding stdout must also match byte for byte."""
+    """Only simple, untransformed ranges; decoded stdout must also match exactly."""
     for step in re.split(r"&&|[;\n]", re.sub(r"(?<=p);(?=\d)", " ", command)):
         words = shlex.split(step)
         if not words:
@@ -193,7 +194,9 @@ def present(tools, command, output):
             if not data:
                 return
             path, text = data
-            lines = text.splitlines(True)
+            # Match windows.text's stdout decoding, but hash the original file
+            # so read, search and patch still agree on the revision.
+            lines = (text.replace("\r\n", "\n") if WINDOWS else text).splitlines(True)
             if any(not s.endswith("\n") for s in lines[:-1]):
                 return  # read and shell must agree on line boundaries
             files[name] = path, hashlib.sha256(text.encode()).hexdigest(), lines

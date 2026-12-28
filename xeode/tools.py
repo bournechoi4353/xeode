@@ -25,7 +25,7 @@ from .config import WINDOWS, Config, home, is_link, log_error, write_atomic
 from .context import arguments, text_of, typed
 from .journal import GIT, Journal, Snapshot, State, git_root
 from .mcp import McpError, Refused
-from .output import MAX_LINE, clean, clip_line, estimate, preview, safe, shows_files, shows_failures
+from .output import MAX_LINE, clean, clip_line, estimate, fold_blocks, preview, quiet_tests, safe, shows_files, shows_failures
 from .servers import Server, Servers
 from .session import Failures, Session
 
@@ -68,6 +68,7 @@ class UI(Protocol):
     def warn(self, text: str) -> None: ...
     def busy(self, label: str) -> ContextManager: ...
     auto: bool  # what stays in the project and the sandbox needs no approval
+    no_sandbox: bool
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]: ...
     def show_design(self, root: Path, folder: Path) -> str: ...
 
@@ -95,6 +96,15 @@ class Toolbox:
         self.servers = servers or Servers(self.root, config.writable_paths)
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
+        self._outputs: set[bytes] = set()
+        self._listings: dict[bytes, tuple[bytes, ...]] = {}
+        self._searches: set[bytes] = set()
+        self.debt = {}
+        self.overlap = 0
+        self.pending = None
+        self.failure_detail = ""
+        self.failed = self.patch_checked = False
+        self.test_result = ""
         self._checkpointed = 0
         self.closing = ""  # what the model wrote for the user in advance, once its check has passed
         self.shown: list[dict] = []  # pictures that go with the latest result
@@ -107,6 +117,10 @@ class Toolbox:
         return bool(self.session.settings.get("plan"))
 
     @property
+    def unrestricted(self) -> bool:
+        return self.ui.no_sandbox and self.ui.auto and not self.planning
+
+    @property
     def designing(self) -> bool:
         """Whether this is work on a 3D design: xeode3d ran in this turn, or in the one before it."""
         last = self.session.settings.get("designed")
@@ -115,9 +129,19 @@ class Toolbox:
     def forget(self) -> None:
         """Call when earlier results leave the context."""
         self.seen.clear()
+        self.debt.clear()
+        self.pending = None
+        self._outputs.clear()
+        self._listings.clear()
+        self._searches.clear()
         self.shrunk.clear()
 
     def call(self, item: dict) -> str:
+        self.overlap = 0
+        self.journal.batch = secrets.token_hex(8)
+        self.failure_detail = ""
+        self.failed = self.patch_checked = False
+        self.test_result = ""
         name, self.shown = item["name"].rsplit(".", 1)[-1], []
         try:
             plain = item["type"] == "custom_tool_call"
@@ -176,7 +200,7 @@ class Toolbox:
         reason = None if self._inside(path) else "outside the project"
         if is_sensitive(path):
             reason = "a file that may hold secrets"
-        if reason and path.exists():
+        if reason and not self.unrestricted and path.exists():
             ok, why = self.ui.confirm(f"Read {path} ({reason})?", key=f"read:{path}", auto=False)
             if not ok:
                 raise self._declined(f"reading {name}", why)
@@ -224,7 +248,7 @@ class Toolbox:
 
     # -- read -------------------------------------------------------------
 
-    def read(self, path: str, start: int = 1, end: int | None = None) -> str:
+    def read(self, path: str, start: int = 1, end: int | None = None, symbol: str = "") -> str:
         target = self._readable(path)
         if target.is_dir():
             return self.search(path=path)
@@ -241,6 +265,25 @@ class Toolbox:
         if lines[-1] == "":
             lines.pop()
         total = len(lines)
+        if symbol:
+            if target.suffix.lower() in (".ts", ".tsx", ".mts", ".cts") and symbol != "*":
+                from .typescript import navigate
+                self.ui.activity(f"references {path}: {symbol}")
+                return navigate(self, target, text, symbol)
+            from .codemap import outline
+            definitions = list(outline(target, text))
+            matches = [(a, b) for name, a, b, _ in definitions if name == symbol or name.endswith("." + symbol)]
+            if symbol != "*" and len(matches) == 1 and matches[0][1]:
+                start, end = matches[0]
+            else:
+                self.ui.activity(f"outline {path}")
+                rows = [f"{a}{'-' + str(b) if b else ''} {name}" + (f": {clip_line(edges, 85)}" if edges else "")
+                        for name, a, b, edges in definitions if start <= a <= (end or total)]
+                if not rows:
+                    return f"{path}: no indexed definitions here; use search or a line range"
+                note = "" if symbol == "*" else "No unique span; read by line. "
+                body, cut = preview("\n".join(rows), min(self.config.read_tokens, 1200))
+                return f"{note}{path} ({total} lines)\n{body}" + ("\n[narrow the outline by line range]" if cut else "")
         start = max(1, start)
         end = min(total, end or total)
         self.ui.activity(f"read {path}:{start}-{end}")
@@ -251,18 +294,31 @@ class Toolbox:
         digest = hashlib.sha256(text.encode()).hexdigest()
         known, ranges = self.seen.get(target, ("", []))
         ranges = ranges if known == digest else []
+        self.overlap += sum(max(0, min(end, b) - max(start, a) + 1) for a, b in ranges)
         if any(a <= start and end <= b for a, b in ranges):
             self.session.saved("not repeated", min(estimate("\n".join(lines[start - 1:end])), self.config.read_tokens))
             return f"{path}:{start}-{end} is unchanged since you read it above"
         shown, budget, width = [], *((DESIGN_TOKENS, DESIGN_LINE) if self.designing else (self.config.read_tokens, MAX_LINE))
-        for line in lines[start - 1:end]:
-            line = clip_line(line, width)
+        skip = {}
+        if not self.designing:
+            for a, b in ranges:
+                a, b = max(start, a), min(end, b)
+                if b >= a and b - a >= 2:
+                    saved = estimate("\n".join(lines[a - 1:b])) - 16
+                    if saved > 0:
+                        skip[a] = b, saved
+        last = start - 1
+        while last < end:
+            stop, saved = skip.get(last + 1, (last + 1, 0))
+            line = f"[lines {last + 1}-{stop} unchanged; see above]" if saved else clip_line(lines[last], width)
             budget -= estimate(line)
             if budget < 0 and shown:
                 break
             shown.append(line)
-        last = start + len(shown) - 1
-        self.seen[target] = (digest, self._merge([*ranges, (start, last)]))
+            last = stop
+            if saved:
+                self.session.saved("not repeated", saved)
+        self.seen[target] = (digest, self._merge([*ranges, *((i, i) for i in range(start, last + 1) if len(lines[i-1]) <= width)]))
         note = "" if last == end else f"\n[stopped at line {last} of {total}; read from {last + 1} for more]"
         where = f"{path}:{start}-{last}" + (f" of {total}" if last < total or start > 1 else "")
         return f"{where}\n" + "\n".join(shown) + note
@@ -378,7 +434,7 @@ class Toolbox:
             if not files:
                 return "no files"
             more = f"\n[{len(files) - MAX_FILES} more; narrow with path or glob]" if len(files) > MAX_FILES else ""
-            return "\n".join(name(f) for f in files[:MAX_FILES]) + more
+            return self._search_preview("\n".join(name(f) for f in files[:MAX_FILES]) + more)
         try:
             regex = re.compile(pattern)
         except re.error as e:
@@ -392,7 +448,8 @@ class Toolbox:
             if base != file and is_sensitive(file):
                 continue
             try:
-                lines = self._lines(self._text(file))
+                text = self._text(file)
+                lines = self._lines(text)
             except (ToolError, OSError):
                 continue
             hits = [i for i, line in enumerate(lines) if regex.search(line)]
@@ -405,14 +462,36 @@ class Toolbox:
             matches += len(keep)
             context = max(0, min(int(context), 10))
             wanted = sorted({j for i in keep for j in range(max(0, i - context), min(len(lines), i + context + 1))})
-            block = [name(file)] + [f"{j + 1}: {clip_line(lines[j], 200)}" for j in wanted]
+            block = [name(file)]
+            # A search result is also a read, but only for lines shown in full.
+            if not self.designing and not is_sensitive(file) and not images.is_image(file):
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                known, ranges = self.seen.get(file, ("", []))
+                seen = list(ranges) if known == digest else []
+                from .observations import search_rows
+                block.extend(search_rows(lines, wanted, keep, seen))
+                seen.extend((j + 1, j + 1) for j in wanted if len(lines[j]) <= 200)
+                self.seen[file] = digest, self._merge(seen)
+            else:
+                block.extend(f"{j + 1}: {clip_line(lines[j], 200)}" for j in wanted)
             if len(hits) > len(keep):
                 block.append(f"[{len(hits) - len(keep)} more in this file]")
             budget -= estimate("\n".join(block))
             out.append("\n".join(block))
         if extra_files:
             out.append(f"[matches in {extra_files} more files; narrow the search]")
-        return "\n".join(out) or "no matches"
+        return self._search_preview("\n".join(out) or "no matches")
+
+    def _search_preview(self, result: str) -> str:
+        if self.designing or len(result) < 600:
+            return result
+        key = hashlib.sha256(result.encode("utf-8", "surrogatepass")).digest()
+        if key not in self._searches:
+            self._searches.add(key)
+            return result
+        note = f"[identical search output above; read {self.session.save_output(result)} for full results]"
+        self.session.saved("not repeated", estimate(result) - estimate(note))
+        return note
 
     # -- patch ------------------------------------------------------------
 
@@ -425,8 +504,25 @@ class Toolbox:
     def _patch_and_check(self, text: str) -> str:
         """Apply a patch, then run the check it ends with. If that passes, its closing message can end the turn."""
         self.closing = ""
+        choices, expected = {}, None
+        pending, self.pending = self.pending, None
+        if pick := re.fullmatch(r"(?:\*\*\* Begin Patch\s+)?\*\*\* Choose: (\d+)(?:\s+\*\*\* End Patch)?", text.strip()):
+            if not pending or pending[0] != self.journal.turn or self.refused:
+                raise ToolError("no pending patch this turn")
+            _, text, choices, expected, key, candidates = pending
+            if int(pick[1]) not in candidates:
+                self.pending = pending
+                raise ToolError("choose a listed candidate line")
+            choices[key] = int(pick[1])
+        original = text
         text, command, message = patches.split_ending(text)
-        done = self.patch(text)
+        try:
+            done = self.patch(text, choices, expected)
+        except patches.Ambiguous as e:
+            if e.snapshot and not self.designing:
+                self.pending = self.journal.turn, original, choices, e.snapshot, e.key, e.candidates
+                raise ToolError(f"{e}. Retry the entire patch including Run/Done with just *** Choose: LINE\n{e.context}") from None
+            raise
         if not command:
             return done
         try:
@@ -436,6 +532,7 @@ class Toolbox:
         if status == "exit 0" and shows_failures(output):
             status = "exit 0, but tests failed"
         passed = status == "exit 0"
+        self.patch_checked = passed
         if passed and message:
             last = clip_line(clean(output).split("\n")[-1], 120)
             self.closing = f"{message}\n\nChecked: `{command}` passed" + (f" ({last})" if last else "")
@@ -457,7 +554,7 @@ class Toolbox:
                                 for g in glob.replace(" ", "").split(","))
         return [f for f in [*self.files(self.root), *new] if fits(self._name(f)) and not is_sensitive(f) and not is_link(f)]
 
-    def patch(self, text: str) -> str:
+    def patch(self, text: str, choices=None, expected=None) -> str:
         if self.planning:
             raise ToolError("plan mode is on, so files can't be changed; describe the change instead")
         plan: dict[Path, tuple[State, str | None]] = {}  # path -> (state before, new text or None to delete)
@@ -473,7 +570,17 @@ class Toolbox:
             texts[path] = new
             plan[path] = (plan[path][0], new)
 
-        for change in patches.parse(patches.expand(text, self._source)):
+        expanded = patches.expand(text, self._source)
+        changes = patches.parse(expanded)
+        snapshot = None
+        if not any(c.kind == "replace" for c in changes) and any(c.kind == "update" for c in changes):
+            for change in changes:
+                for name in filter(None, (change.path, change.move_to)):
+                    current(self._writable(name))
+            snapshot = hashlib.sha256(expanded.encode()).digest(), {p: state for p, (state, _) in plan.items()}
+            if expected and expected != snapshot:
+                raise ToolError("pending patch inputs changed; read them again")
+        for section, change in enumerate(changes):
             if change.kind == "replace":
                 found = False
                 for path in self._matching(change.path, [p for p in texts if not p.exists()]):
@@ -503,7 +610,11 @@ class Toolbox:
             if change.kind == "delete":
                 put(path, None)
                 continue
-            new = patches.apply_hunks(change.path, old, change.hunks)
+            try:
+                new = patches.apply_hunks(change.path, old, change.hunks, section, choices or {})
+            except patches.Ambiguous as e:
+                e.snapshot = snapshot
+                raise
             if change.move_to:
                 target = self._writable(change.move_to)
                 if current(target) is not None:
@@ -516,6 +627,10 @@ class Toolbox:
 
         originals = {p: (self.journal.blobs / b.blob).read_bytes().decode("utf-8", "replace") if b.blob else ""
                      for p, (b, _) in plan.items()}
+        plan = {p: (before, new) for p, (before, new) in plan.items()
+                if new != (originals[p] if before.blob else None)}
+        if not plan:
+            raise ToolError("patch makes no changes; check the current files and correct the patch before finishing")
         diff, counts = [], []
         for path, (_, new) in plan.items():
             lines = list(difflib.unified_diff(
@@ -546,7 +661,34 @@ class Toolbox:
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(path, data, before.mode)
-        return "applied: " + summary
+            known, ranges = self.seen.pop(path, ("", []))
+            if new and not self.designing and not is_sensitive(path):
+                # Only literal lines supplied by the model, never copy expansions or regex results.
+                written = patches.generated(text, self._name(path), new)
+                if ranges and known == before.blob:
+                    # Preserve exact matches at the same coordinates. Never call
+                    # shifted lines unchanged: patch and @copy use absolute numbers.
+                    old_lines = originals[path].split("\n")
+                    new_lines = new.split("\n")
+                    for a, b in ranges:
+                        start = a
+                        stop = min(b, len(old_lines), len(new_lines))
+                        for i in range(a, stop + 1):
+                            if old_lines[i-1] != new_lines[i-1]:
+                                if start < i:
+                                    written.append((start, i - 1))
+                                start = i + 1
+                        if start <= stop:
+                            written.append((start, stop))
+                if written:
+                    self.seen[path] = after.blob, self._merge(written)
+        flow = []
+        if not self.designing and len(plan) <= 5:
+            from .codemap import flow_delta
+            for path, (_, new) in plan.items():
+                if path.suffix == ".py" and (delta := flow_delta(originals[path], new or "")):
+                    flow.append(f"{self._name(path)}: {delta}")
+        return "applied: " + summary + ("\nChanged flow: " + clip_line("; ".join(flow), 350) if flow else "")
 
     # -- run --------------------------------------------------------------
 
@@ -558,6 +700,8 @@ class Toolbox:
             raise ToolError("empty command")
         usual = DESIGN_TIMEOUT if DESIGN.search(command) else self.config.command_timeout
         timeout = max(1, min(int(timeout) or usual, 1800))
+        if self.unrestricted:
+            return self.execute(command, timeout, whole=whole)
         asked, command = command, self._scratch(command)
         loose = self.loose()
         lender = git.Lender(command, self.root) if network and not loose else None
@@ -580,7 +724,7 @@ class Toolbox:
 
     def loose(self) -> bool:
         """Whether commands can't be contained on this computer. Each one needs the user's yes then, also in auto mode."""
-        if not (why := sandbox.missing()):
+        if self.unrestricted or not (why := sandbox.missing()):
             return False
         if self.planning:
             raise ToolError("plan mode is on, and on this computer nothing could keep a command from changing files; use read and search")
@@ -597,14 +741,15 @@ class Toolbox:
         return sandbox.scratch(command, self.session.tmp, self.config.writable_paths)
 
     def execute(self, command: str, timeout: int, network: bool = False, lender: git.Lender | None = None, whole: bool = False) -> tuple[str, str]:
-        """Run in the sandbox and journal what changed. Returns (status, raw output).
+        """Run and journal project changes. Returns (status, raw output).
 
         whole: this is a check, so all of a pipe has to end well. A shell only tells about its last command, and that of `pytest | tail` never fails."""
         # Only a command that uses git may change its settings, and only where all that it starts can be ended before they are checked.
         # On Windows they are checked after every command, because the rules there can't name folders that don't exist yet.
         making, tracked = bool(git.MAKES.search(command)), self.journal.is_git
         changing = making or bool(git.CALL.search(command))
-        mark = sandbox.new_mark() if (changing or WINDOWS) and not self.planning and not sandbox.missing() else ""
+        unrestricted = self.unrestricted
+        mark = sandbox.new_mark() if not unrestricted and (changing or WINDOWS) and not self.planning and not sandbox.missing() else ""
         self.session.make_tmp()
         with ThreadPoolExecutor(1) as beside:  # on Windows, each of the two takes about 80 ms
             before = beside.submit(self.journal.snapshot)
@@ -613,7 +758,8 @@ class Toolbox:
             closed, held = settings.closed(changing, making) if settings else ([], [])
             try:
                 contained = sandbox.command("set -o pipefail\n" * whole + command, self.root, self.session.tmp, private=home(), network=network, writable=self.config.writable_paths, readable=self.config.readable_paths,
-                                            readonly=self.planning, data=own, making=making and bool(mark), ssh=bool(lender and lender.ssh), mark=mark, closed=closed, held=held)
+                                            readonly=self.planning, data=own, making=making and bool(mark), ssh=bool(lender and lender.ssh), mark=mark, closed=closed, held=held,
+                                            unrestricted=unrestricted)
             except sandbox.SandboxUnavailable as e:
                 raise ToolError(str(e))
         before = before.result()
@@ -625,7 +771,10 @@ class Toolbox:
         began, notes = time.monotonic(), []
         try:
             with self.ui.busy(f"Running {clip_line(command, 60)}"):
-                text, status = self._execute(contained, timeout, network, lender)
+                if unrestricted:
+                    text, status = self._watch(contained, timeout, sandbox.user_environment(), None)
+                else:
+                    text, status = self._execute(contained, timeout, network, lender)
         finally:
             if settings:
                 notes = settings.check()  # before the journal, which uses git too
@@ -637,7 +786,7 @@ class Toolbox:
             for line in clean(text).split("\n")[-5:]:
                 self.ui.activity(f"  {line}")
             notes += lender.advice(text) if lender else []
-        if not WINDOWS and TMP_REFUSED.search(text.replace(str(self.root), "")):
+        if not unrestricted and not WINDOWS and TMP_REFUSED.search(text.replace(str(self.root), "")):
             notes.append("that was the sandbox, not the user. Write to $TMPDIR or the project in place of /tmp")
         for note in notes:
             self.ui.activity(f"  {note}")
@@ -655,13 +804,42 @@ class Toolbox:
 
     def trim(self, status: str, text: str, command: str = "") -> str:
         """What the model sees of a command: a preview, with the full text saved to a file."""
+        from .verification import test_result
+        self.test_result = test_result(command, status, text)
         full, failed = clean(text), status != "exit 0"
+        self.failed = failed or shows_failures(text)
+        from . import observations
+        self.failure_detail = full if self.failed else ""
+        source = None
+        if not self.designing and not self.failed and shows_files(command):
+            source = observations.present(self, command, text)
         if self.designing:
             short, cut = (full, False) if estimate(full) <= DESIGN_TOKENS else preview(full, DESIGN_TOKENS)
+        elif source:
+            short, cut = source
+            full = text
         elif shows_files(command):  # code the model wants to read, where a hole in the middle only makes it ask again
             short, cut = preview(full, self.config.output_show_tokens, start=0.5)
         else:
-            short, cut = preview(full, self.config.output_fail_tokens if failed else self.config.output_ok_tokens)
+            folded = fold_blocks(quiet_tests(full) if not self.failed else full)
+            short, cut = preview(folded, self.config.output_fail_tokens if self.failed else self.config.output_ok_tokens)
+            cut |= folded != full
+        if not self.designing and not source and len(short) > 600:
+            key = hashlib.sha256((status + "\0" + full).encode("utf-8", "replace")).digest()
+            if key in self._outputs:
+                short, cut = "[same output and status as above]", True
+            elif not cut and not self.failed and shows_files(command):
+                delta = observations.listing_delta(self._listings, command, short)
+                short, cut = delta, delta != short
+            self._outputs.add(key)
+        if not self.designing and not source:
+            annotated = observations.annotate(self, short, command)
+            if not cut and not self.failed:
+                grouped = observations.grep_rows(self, short, annotated, command)
+                cut = grouped != annotated
+                short = grouped
+            else:
+                short = annotated
         self.session.saved("shortened", min(estimate(text), SAVED_CAP) - estimate(short))
         parts = [status] if failed or not short else []
         if short:

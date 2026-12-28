@@ -69,6 +69,370 @@ def make(root, *replies, ui=None, session=None, **settings):
 def outputs(body):
     return [i["output"] for i in body["input"] if i.get("type") in CALLS.values()]
 
+def test_ts_navigation_links_and_boundaries(root, tmp_path):
+    (root / "api.ts").write_text("export function select<T extends RecordType>(\n v: T\n): T {\n return v\n}\n")
+    (root / "types.ts").write_text("export interface RecordType { value: number }\n")
+    (root / "use.ts").write_text("import { select as pick } from './api'\nconst a = pick(v)\n")
+    (root / "use.spec.ts").write_text("expect(select(v)).toBe(v)\n")
+    (root / "barrel.ts").write_text("export { select } from './api'\n")
+    (root / "other.ts").write_text("selectMore(3)\n// select(5)\n")
+    (root / "node_modules").mkdir()
+    (root / "node_modules/dep.ts").write_text("select(secret)\n")
+    tools = make(root)[0].tools
+    out = tools.read("api.ts", symbol="select")
+    for piece in ("definition api.ts:1", "v: T", "dependency types.ts", "reference use.ts:2",
+                  "test use.spec.ts:1", "link barrel.ts"):
+        assert piece in out
+    assert "secret" not in out and "other.ts" not in out
+    assert "definition api.ts" in tools.read("use.ts", symbol="pick")
+    assert "implementation" in tools.read("types.ts", symbol="RecordType")
+    assert "identifier" in tools.read("api.ts", symbol=".*")
+    assert "1 select" in tools.read("api.ts", symbol="*")
+    (root / "use.ts").write_text("nothing()\n")
+    assert "use.ts:" not in tools.read("api.ts", symbol="select")
+    (tmp_path / "outside.ts").write_text("select(secret)\n")
+    link(root / "outside.ts", tmp_path / "outside.ts")
+    assert "secret" not in tools.read("api.ts", symbol="select")
+
+def test_interaction_review_and_local_metrics(root, monkeypatch):
+    change = patch("*** Add File: api.ts\n+export const foo = 1\n*** Run: vitest\n*** Done: Done.", 3)
+    edit = patch("*** Update File: api.ts\n-export const foo = 1\n+export const foo = 2", 4)
+    agent, api = make(root, completed(call("read", path="a.py", start=1, end=8)),
+                      completed(call("read", 2, path="a.py", start=5, end=10)),
+                      completed(change), completed(edit), completed(message("Checked.")))
+    monkeypatch.setattr(agent.tools, "_run", lambda *a, **kw: ("exit 0", "Tests  3 passed"))
+    assert agent.turn("Add deferred predicates") == "Checked."
+    review = text_of(api.bodies[3]["input"][-1])
+    assert "removal" in review and "nested operation" in review
+    row = json.loads((agent.session.dir / "metrics-1.json").read_text())
+    assert row["overlap_lines"] == 4 and row["overlapping_calls"] == 1
+    assert row["uncached_input_by_step"] == [60] * len(row["input_by_step"])
+    by_step = row["estimated_tool_results_by_step"]
+    assert by_step[0] == {} and list(by_step[1]) == ["read"] and list(by_step[3]) == ["patch"]
+    assert sum(step.get("read", 0) for step in by_step) == row["estimated_tools"]["read"]["result_tokens"]
+    assert row["prior_input_not_cached_by_step"] == [0] + [60] * (len(by_step)-1)
+    assert row["first_pass"] == row["first_edit"] == 3 and row["edit_to_pass_steps"] == 0
+    assert row["post_pass_tokens"]["output"] == 20 and row["post_pass_astra_credits"] > 0
+    assert row["added_lines"] == 2 and row["discarded_lines"] == 1
+    assert row["estimated_tools"]["read"]["calls"] == 2 and row["estimated_tools"]["patch"]["argument_tokens"]
+    assert "api.ts" not in json.dumps(row)
+    assert "unconfirmed" in agent._carry_over("summary", True)
+
+def test_long_edit_adapts_once_and_resets(root):
+    reads = [completed(call("read", i, path="a.py")) for i in range(1, 28)]
+    agent, api = make(root, *reads, completed(message("Which format?")), completed(message("Yes.")), max_steps=40)
+    agent.turn("Update the parser")
+    assert "Complex edit:" not in json.dumps(api.bodies[24])
+    assert json.dumps(api.bodies[-1]).count("Complex edit:") == 1
+    assert "Working state" in agent._carry_over("summary", True)
+    agent.turn("Are you sure?")
+    assert not agent.work.modes and len(agent.work.inputs) == 1
+
+def test_growing_context_and_recovery(root):
+    from xeode.work import Work
+    work = Work()
+    work.inputs = [100] * 11 + [33000]
+    assert "Complex edit" in work.adapt() and not work.adapt()
+    agent, api = make(root, *(completed(call("read", i, path="missing")) for i in range(4)),
+                      completed(message("Which file?")))
+    agent.turn("Fix this file")
+    assert json.dumps(api.bodies[-1]).count("Recovery:") == 1
+    assert agent.work.repeated_failures == 3
+
+def test_search_reuses_context_but_keeps_matches(root):
+    tools = make(root)[0].tools
+    path = root / "a.py"
+    path.write_text("before\n" + "same_long_match()\n"*6 + "after\n")
+    assert "2,3,4,5,6,7: same_long_match()" in tools.search("match")
+    result = tools.search("before", context=7)
+    assert "1: before" in result and "unchanged context" in result and "8: after" in result
+    path.write_text(path.read_text().replace("match", "changed"))
+    assert "same_long_changed" in tools.search("before", context=7)
+
+def test_grep_ledger_only_for_exact_visible_lines(root):
+    tools = make(root)[0].tools
+    name = "long_source_filename_for_matches.py"
+    (root / name).write_text((root / "a.py").read_text())
+    raw = "\n".join(f"{name}:{i+1}:x{i} = {i}" for i in range(15)) + f"\n{name}:16:not exact"
+    out = tools.trim("exit 0", raw, "rg -n x .")
+    assert out.count(name) == 1 and "16:not exact" in out
+    assert tools.session.resolve("@out/1").read_text() == raw
+    assert "unchanged" in tools.read(name, 1, 15) and "x15 =" in tools.read(name, 16, 16)
+    tools.forget()
+    tools.trim("exit 1", raw, "rg -n x .")
+    assert not tools.seen
+
+def test_large_file_first_look_preserves_middle_navigation(root):
+    tools = make(root)[0].tools
+    raw = "".join(f"fn run_{i}() {{\n    let value = some_long_function_call({i});\n}}\n" for i in range(300))
+    (root / "lib.rs").write_text(raw)
+    first = tools.trim("exit 0", raw, "cat lib.rs")
+    assert "declarations in omitted region" in first and estimate(first) < 3100
+    assert tools.session.resolve("@out/1").read_text() == raw
+    assert "some_long_function_call(150)" in tools.read("lib.rs", 451, 453)
+    assert "some_long_function_call(151)" in tools.trim("exit 0", raw, "cat lib.rs")
+
+def test_go_test_chatter_preserves_warnings_and_failures(root):
+    tools = make(root)[0].tools
+    raw = "".join(f"=== RUN   Test{i}\n--- PASS: Test{i} (0.01s)\n" for i in range(50)) + "warning: slow\nok  pkg  0.51s"
+    short = tools.trim("exit 0", raw, "go test -v")
+    assert "Test12" not in short and "warning: slow\nok  pkg" in short
+    assert tools.session.resolve("@out/1").read_text() == raw
+    assert "Test12" in tools.trim("exit 1", raw + "\nFAIL", "go test -v")
+
+def test_verified_shell_observation_debt(root):
+    tools = make(root, output_show_tokens=40)[0].tools
+    source = (root / "a.py").read_text()
+    first = tools.trim("exit 0", source, "cat a.py")
+    assert "left out" in first and tools.session.resolve("@out/1").read_text() == source
+    second = tools.trim("exit 0", source, "cat a.py")
+    assert second.count(" = ") > first.count(" = ")
+    tools.forget()
+    assert tools.trim("exit 0", source, "cat a.py").count(" = ") == first.count(" = ")
+    tools.forget()
+    tools.trim("exit 0", "wrong", "cat a.py")
+    assert "x0 =" in tools.read("a.py", 1, 1)
+
+def test_duplicate_searches_recheck_and_keep_retrievable_results(root):
+    tools = make(root)[0].tools
+    path = root / "a.py"
+    path.write_text("".join(f"value{i} = '{'x' * 80}'\n" for i in range(10)))
+    first = tools.search("value")
+    again = tools.search("^value")
+    assert "identical search" in again and estimate(again) < estimate(first)
+    assert tools.session.resolve("@out/1").read_text() == first
+    path.write_text(path.read_text().replace("value3", "value_new"))
+    changed = tools.search("value")
+    assert "value_new" in changed
+    tools.forget()
+    assert tools.search("value") == changed
+    assert "value_new" in tools.search("value_new")
+    assert "value_new" in tools.search("value_new")
+
+def test_mixed_shell_listing_delta_preserves_edits_and_failure_evidence(root):
+    tools = make(root)[0].tools
+    command = "git status; cat a.py"
+    first = "\n".join(f"item{i} = 'existing value for this item'" for i in range(80))
+    assert tools.trim("exit 0", first, command) == first
+    changed = first.replace("item40 =", "updated =")
+    out = tools.trim("exit 0", changed, command)
+    assert estimate(out) < estimate(changed) // 3
+    assert "item39 =" in out and "updated =" in out and "item41 =" in out
+    assert tools.session.resolve("@out/1").read_text() == changed
+    assert not tools.seen
+    other = changed.replace("item55 =", "another =")
+    assert tools.trim("exit 0", other, "ls; cat a.py") == other
+    assert "item30 =" in tools.trim("exit 1", other, command)
+    tools.forget()
+    assert tools.trim("exit 0", other, command) == other
+
+def test_search_context_reused_without_hiding_clipped_lines(root):
+    tools = make(root)[0].tools
+    path = root / "a.py"
+    path.write_text("".join(f"item{i} = 'some existing value'\n" for i in range(12)) + "x" * 201 + "suffix\n")
+    result = tools.search("item6|suffix", path="a.py", context=4)
+    assert "item2" in result and "suffix" not in result
+    out = tools.read("a.py")
+    assert "item1 =" in out and "lines 3-12 unchanged" in out and "suffix" in out
+    tools.forget()
+    assert "item6" in tools.read("a.py")
+    path.write_text("changed\n")
+    assert "changed" in tools.read("a.py")
+
+def test_patch_reuses_only_verified_same_position_lines(root):
+    tools = make(root)[0].tools
+    tools.read("a.py", 1, 40)
+    assert "applied" in tools.call(patch("*** Update File: a.py\n@@\n-x19 = 19\n+new = 19"))
+    out = tools.read("a.py")
+    assert "lines 1-19 unchanged" in out and "lines 21-40 unchanged" in out
+    assert "new = 19" in out and "x40 = 40" in out
+    assert "applied" in tools.call(patch("*** Update File: a.py\n@@\n-x0 = 0\n+inserted = 1\n+x0 = 0"))
+    assert "x40 = 40" in tools.read("a.py")
+    path = root / "a.py"
+    path.write_text(path.read_text().replace("x40 = 40", "external = 40"))
+    assert "applied" in tools.call(patch("*** Update File: a.py\n@@\n-x1 = 1\n+other = 1"))
+    assert "external = 40" in tools.read("a.py")
+
+@pytest.mark.parametrize("command", ["nl -ba a.py | sed -n '3,40p'", "cat -n a.py"])
+def test_numbered_shell_reuses_source_only_on_exact_match(root, command):
+    tools = make(root)[0].tools
+    lines = (root / "a.py").read_text().splitlines(True)
+    numbered = [f"{i:6}\t{s}" for i, s in enumerate(lines, 1)]
+    raw = "".join(numbered[2:40] if "sed" in command else numbered)
+    altered = raw.replace("x15 =", "other =")
+    assert "other =" in tools.trim("exit 0", altered, command)
+    assert not tools.seen
+    tools.read("a.py", 5, 25)
+    out = tools.trim("exit 0", raw, command)
+    assert "5-25 unchanged" in out and "x15 =" not in out and "26:x25 = 25" in out
+    assert tools.session.resolve("@out/1").read_text() == raw
+    assert "unchanged" in tools.read("a.py", 26, 40)
+    tools.forget()
+    out = tools.trim("exit 0", raw, command)
+    assert "16:x15 = 15" in out and "@out" not in out
+    assert estimate(out) < estimate(raw)
+
+def test_verified_multi_region_overlap_and_change(root):
+    tools = make(root, output_show_tokens=60)[0].tools
+    path = root / "a.py"
+    lines = path.read_text().splitlines(True)
+    out = tools.trim("exit 0", "".join(lines[:12] + lines[16:28] + lines[32:]), "sed -n '1,12p;17,28p;33,50p' a.py")
+    assert all(s in out for s in ("x0 =", "x16 =", "x32 ="))
+    tools.forget()
+    tools.read("a.py", 1, 25)
+    out = tools.trim("exit 0", "".join(lines[3:30]), "sed -n '4,30p' a.py")
+    assert "4-25 unchanged" in out and "x29 =" in out
+    assert "unchanged" in tools.read("a.py", 26, 30)
+    path.write_text("changed\n" + "".join(lines[1:]))
+    assert "changed\n" in tools.trim("exit 0", path.read_text(), "cat a.py")
+
+def test_shell_symbols_and_boundaries(root):
+    tools = make(root)[0].tools
+    code = "class Scope:\n    def work(self):\n        return 2\n"
+    (root / "a.py").write_text(code)
+    (root.parent / "outside.py").write_text(code)
+    assert "Scope.work:2-3" in tools.trim("exit 0", "3:        return 2", "grep -n return a.py")
+    assert "Scope.work" in tools.trim("exit 1", '  File "a.py", line 3', "pytest")
+    assert "Scope.work" not in tools.trim("exit 1", "../outside.py:3:err", "pytest")
+    tools.session.set(designed=tools.journal.turn)
+    assert "Scope.work" not in tools.trim("exit 1", "a.py:3:err", "pytest")
+
+def test_choose_patch_and_generated_ledger(root, monkeypatch):
+    tools = make(root)[0].tools
+    path = root / "a.py"
+    path.write_text("one\nold\ntwo\nold\n")
+    block = "".join(f"line{i} = 'generated line'\n" for i in range(10))
+    body = "*** Update File: a.py\n@@\n-old\n+" + block.rstrip().replace("\n", "\n+") + "\n*** Run: verify\n*** Done: good"
+    assert "*** Choose: LINE" in tools.call(patch(body))
+    assert "listed candidate" in tools.call(patch("*** Choose: 3"))
+    monkeypatch.setattr(tools, "_run", lambda cmd, whole: ("exit 0", cmd))
+    assert "applied" in tools.call(patch("*** Choose: 4"))
+    assert "good" in tools.closing and tools.ui.asked
+    assert path.read_text() == "one\nold\ntwo\n" + block
+    assert "unchanged" in tools.trim("exit 0", path.read_text(), "cat a.py")
+    assert "no pending" in tools.call(patch("*** Choose: 2"))
+
+def test_choose_stale_and_refusal(root):
+    tools = make(root, ui=FakeUI((False, "")))[0].tools
+    path = root / "a.py"
+    path.write_text("a\na\n")
+    change = patch("*** Update File: a.py\n@@\n-a\n+b")
+    assert "Choose" in tools.call(change)
+    path.write_text("a\na\nz\n")
+    assert "changed" in tools.call(patch("*** Choose: 1"))
+    assert "Choose" in tools.call(change)
+    assert "declined" in tools.call(patch("*** Choose: 2"))
+    assert path.read_text() == "a\na\nz\n"
+
+def test_repeat_template_and_guardrails(root):
+    tools = make(root)[0].tools
+    header = "*** Add File: t.py\n+@repeat "
+    for bad in ('1 ["\\n"]\n+{{}}', '2 ["ok"]\n+{{}}', '1 ["@copy a.py 1-2"]\n+{{}}', '1 []\n+{{}}'):
+        assert "error:" in tools.call(patch(header + bad))
+    assert "applied" in tools.call(patch(header + '2 ["a","b"]\n+def test_{{}}():\n+    assert {{}}()'))
+    assert (root / "t.py").read_text() == "def test_a():\n    assert a()\ndef test_b():\n    assert b()\n"
+
+def test_failure_progress():
+    from xeode.verification import failure_key
+    one = failure_key(call("run", command="pytest -q"), "FAILED a::test_x\n1 failed in 2s")
+    assert one == failure_key(call("run", command="python -m pytest"), "FAILED a::test_x\n1 failed in 4s")
+    assert one != failure_key(call("run", command="pytest -q"), "FAILED a::test_y\n1 failed in 2s")
+
+def test_offline_checkpoints(root, monkeypatch):
+    from benchmarks import run
+    import platform
+    tools = make(root)[0].tools
+    tools.call(patch("*** Add File: x\n+1\n*** Add File: y\n+2"))
+    tools.call(patch("*** Delete File: y"))
+    import shutil
+    kept = root.parent / "kept"
+    shutil.copytree(tools.journal.dir, kept / "home/sessions/id")
+    monkeypatch.setattr(run, "CACHE", root.parent)
+    cache = root.parent / f"python-{platform.python_version()}"
+    cache.mkdir()
+    (cache / "ready").touch()
+    monkeypatch.setattr(run, "prepare", lambda job, folder: (folder, None))
+    monkeypatch.setattr(run, "check", lambda job, folder, python: {"files": sorted(p.name for p in folder.iterdir())})
+    assert [e["files"] for e in run.checkpoints("sql", kept)] == [["x", "y"], ["x"]]
+
+def test_selective_flow_and_patch_verification(root):
+    agent, _ = make(root)
+    source = "class A:\n    @staticmethod\n    def run(x):\n        if x: return f(x)\nclass B:\n    def run(self): pass\n"
+    (root / "a.py").write_text(source)
+    outline = agent.tools.call(call("read", path="a.py", symbol="*"))
+    assert "2-4 A.run: if return f()" in outline
+    assert "No unique" in agent.tools.read("a.py", symbol="run")
+    part = agent.tools.read("a.py", symbol="A.run")
+    assert "@staticmethod" in part and "class B" not in part
+    change = agent.tools.call(patch("*** Update File: a.py\n@@\n-        if x: return f(x)\n+        return g(x)"))
+    assert "A.run: return g()" in change
+    (root / "b.ts").write_text("export function main() {}\n")
+    assert "1 main" in agent.tools.read("b.ts", symbol="*")
+    (root / "a.py").write_text("def bad(")
+    assert "use search" in agent.tools.read("a.py", symbol="*")
+
+def test_success_filter_preserves_evidence(root):
+    agent, _ = make(root)
+    log = "\n".join(f"test_x.py::test_{n} PASSED" for n in range(40)) + "\nwarning here\n40 passed in 1s"
+    short = agent.tools.trim("exit 0", log, "pytest -v")
+    assert "test_10" not in short and "warning here\n40 passed" in short
+    assert agent.session.resolve("@out/1").read_text() == log
+    assert "test_10" in agent.tools.trim("exit 1", log, "pytest")
+    assert "test_10" in agent.tools.trim("exit 0", log, "cat log")
+
+def test_lazy_card_round_trip_and_cache_accounting(root):
+    agent, _ = make(root)
+    session, context = agent.session, agent.context
+    original = "exact\n" * 3000
+    for i in range(9):
+        tool = call("read", i, path="a.py")
+        session.add([tool, history.result(tool, original if i < 3 else "ok")])
+    context.measured(20000)
+    first, pinned, last = context.entries[-17], context.entries[-15], context.entries[-11]
+    session.pin(pinned.id, True)
+    assert not context.sweep(False, 50)
+    assert not context.sweep(True, 1)
+    batch = context.sweep(True, 50)
+    assert batch == [first, context.entries[-13]]
+    session.archive(batch)
+    assert context.entries[context.cached] is first and context.tokens([]) < 20000
+    assert text_of(last.item) == "ok" and text_of(pinned.item) == original
+    assert "read @out/1" in text_of(first.item)
+    assert session.resolve("@out/1").read_text() == original
+    resumed = Session(root, session.id)
+    assert resumed.context.items() == context.items() and not resumed.context.unanswered()
+
+def test_lazy_sweep_waits_for_rewrite_payback():
+    context = Context()
+    for i in range(7):
+        tool = call("run", i)
+        context.add([tool, history.result(tool, "x" * 18000 if not i else "ok")])
+    context.measured(5400)
+    assert not context.sweep(False, 40)
+    assert not context.sweep(False, 40)
+    assert context.sweep(False, 40)
+    context.reset([], [])
+    assert not context.sweep(True, 40)
+
+def test_sweep_keeps_expensive_cached_decision_and_current_result():
+    context = Context()
+    tool = call("read", 1, path="a.py")
+    _, ancient = context.add([tool, history.result(tool, "a" * 20000)])
+    decision, = context.add([history.message("assistant", "decision " * 5000)])
+    tool = call("run", 2, command="ls")
+    _, prior = context.add([tool, history.result(tool, "b" * 40000)])
+    context.add([history.message("user", "Continue")], turn=2)
+    tool = call("run", 3, command="ls")
+    _, latest = context.add([tool, history.result(tool, "c" * 1800)])
+    for _ in range(8):
+        context.measured(35000)
+        batch = context.sweep(False, 20)
+        if batch:
+            break
+    assert batch == [prior]
+    assert context.sweep(True, 20) == [ancient, prior]
+    assert decision.item["role"] == "assistant" and latest.item["output"].startswith("c")
+
 
 def test_a_bug_in_a_tool_does_not_end_the_work(root, monkeypatch, xeode_home):
     def broken(self, **_):
@@ -116,6 +480,76 @@ def test_history_only_grows_and_prefix_is_identical(root):
     assert REASONING in api.bodies[-1]["input"]
     assert "instructions" not in api.bodies[0]
 
+
+def test_overlapping_reads_skip_only_known_lines_and_keep_coordinates(root):
+    agent, _ = make(root)
+    read = agent.tools.read
+    read("a.py", 5, 20)
+    read("a.py", 30, 40)
+    result = read("a.py", 3, 45)
+    assert "lines 5-20 unchanged" in result and "lines 30-40 unchanged" in result
+    assert "x10 =" not in result and "x20 = 20" in result and result.endswith("x44 = 44")
+    assert "unchanged" in read("a.py", 4, 42)
+    agent.tools.forget()
+    assert "x10 = 10" in read("a.py", 1, 21)
+    (root / "a.py").write_text("new\n" + (root / "a.py").read_text())
+    assert "unchanged" not in read("a.py", 1, 25)
+
+def test_repeated_blocks_and_outputs_keep_retrievable_originals(root):
+    agent, _ = make(root)
+    tools = agent.tools
+    block = "warning: no source found\n  in module foo\n"
+    full = block * 30 + "FAIL: test_x"
+    result = tools.trim("exit 1", full, "pytest")
+    assert "2 lines repeated 29 more" in result and "FAIL: test_x" in result
+    assert tools.session.resolve("@out/1").read_text() == full
+    source = tools.trim("exit 0", full, "cat log")
+    assert source == full
+    assert "same output" in tools.trim("exit 0", full, "cat log")
+    tools.forget()
+    assert tools.trim("exit 0", full, "cat log") == full
+    assert tools.trim("exit 0", full + "!", "cat log").endswith("!")
+
+def test_adaptive_effort_escalates_on_repeated_failure_then_resets(root):
+    from xeode import usage
+    agent, api = make(root, *(completed(call("read", i, path="absent")) for i in range(3)),
+                      completed(message("No file.")), completed(message("Yes.")), effort="adaptive")
+    agent.turn("Where is it?")
+    agent.turn("Are you sure?")
+    assert [b["reasoning"]["effort"] for b in api.bodies] == ["low", "medium", "high", "high", "low"]
+    assert "repeated failure" in outputs(api.bodies[2])[-1]
+    assert "stop repeating" in outputs(api.bodies[3])[-1]
+    rows = usage.read(session=agent.session.id)
+    assert rows[2]["phase"] == "retry" and rows[2]["estimated_tool_tokens"] > 0
+    assert rows[-1]["effort"] == "low" and rows[-1]["phase"] == "work"
+
+def test_fixed_effort_and_new_edits_do_not_trigger_false_loop(root):
+    agent, api = make(root, completed(call("run", command="exit 1")),
+                      completed(patch("*** Add File: changed\n+ok", 2)),
+                      completed(call("run", 3, command="exit 1")), completed(message("Checked.")), effort="low")
+    agent.turn("Check")
+    assert all(b["reasoning"]["effort"] == "low" for b in api.bodies)
+    assert outputs(api.bodies[-1])[-1] == "exit 1"
+
+def test_review_uses_pending_call_but_new_edits_need_verification(root):
+    agent, api = make(root, completed(patch("*** Add File: b.py\n+x = 2\n*** Run: true")),
+                      completed(message("Verified.")), effort="adaptive")
+    assert agent.turn("Add nested parsing") == "Verified."
+    assert api.bodies[0]["reasoning"]["effort"] == "medium"
+    assert "Review before finishing" in text_of(api.bodies[1]["input"][-1])
+    agent, api = make(root, completed(patch("*** Add File: c.py\n+x = 2\n*** Run: true")),
+                      completed(new_file("more.py", "Changed.", 2)), completed(message("Rechecked.")))
+    assert agent.turn("Add recursive parsing") == "Rechecked."
+    assert "Review before finishing" in text_of(api.bodies[-1]["input"][-1])
+
+def test_stable_rules_breakpoint_and_reuse_detailed_instructions(root):
+    from xeode.prompts import CONTRACTS
+    agent, api = make(root, completed(message("Which file?")), completed(message("Which module?")), optimistic=False)
+    for _ in range(2):
+        agent.turn("Implement " + "a " * 800)
+    first, second = [b["input"] for b in api.bodies]
+    assert first == second[:len(first)] and "prompt_cache_breakpoint" in first[0]["content"][0]
+    assert sum(text_of(item) == CONTRACTS for item in second) == 1
 
 def test_reads(root):
     agent, _ = make(root)
@@ -640,6 +1074,196 @@ def test_a_session_opens_in_one_window_only(root):
 
 # -- endings written in advance, and edits that don't retype code ---------
 
+def test_no_op_patch_cannot_run_or_finish(root):
+    noop = patch("*** Update File: a.py\n-x1 = 1\n+x1 = 1\n*** Run: touch ran\n*** Done: Fixed.")
+    agent, api = make(root, completed(noop), completed(new_file("b.py", "Fixed.", 2)))
+    assert agent.turn("Fix the parser").startswith("Fixed.")
+    assert "makes no changes" in outputs(api.bodies[1])[0]
+    assert not (root / "ran").exists() and agent.journal.net_paths(agent.journal.turn) == {"b.py"}
+
+@pytest.mark.parametrize("request_text,expected", [("Implement this: ", True), ("Explain this: ", False)])
+def test_detailed_edit_gets_contract_checks_before_work(root, request_text, expected):
+    agent, api = make(root, completed(message("Which format?")), optimistic=False)
+    agent.turn(request_text + "details " * 200)
+    items = api.bodies[0]["input"]
+    assert items[-1]["role"] == "user"
+    checks = [text_of(i) for i in items if i.get("role") == "developer" and "derive acceptance cases" in text_of(i)]
+    assert len(checks) == int(expected)
+    if expected:
+        assert all(term in checks[0] for term in ("structured failures", "sync and async", "what remains", "null defaults",
+                                                  "word operators", "format again"))
+
+def test_step_warnings_leave_room_to_finish_without_a_late_review(root):
+    reads = [completed(call("read", i, path="a.py")) for i in range(1, 10)]
+    agent, api = make(root, *reads, completed(new_file("real.py", "Implemented.", 10)), max_steps=12)
+    assert agent.turn("Implement recursive parsing").startswith("Implemented.")
+    warnings = [text_of(item) for item in api.bodies[-1]["input"]
+                if item.get("role") == "developer" and "model calls left" in text_of(item)]
+    assert [s.split()[0] for s in warnings] == ["10", "3"]
+    assert len(api.bodies) == 10
+
+def test_last_step_requests_honest_handoff(root):
+    reads = [completed(call("read", i, path="a.py")) for i in range(1, 12)]
+    agent, api = make(root, *reads, completed(message("Only reviewed a.py.")), max_steps=12)
+    assert agent.turn("Review the project") == "Only reviewed a.py."
+    assert "Last call" in text_of(api.bodies[-1]["input"][-1])
+    assert len(api.bodies) == 12
+
+def test_local_work_is_distinct_from_upstream_submission(root):
+    blocked = "I cannot verify maintainer agreement without network access."
+    agent, api = make(root, completed(message(blocked)), completed(message(blocked)))
+    assert agent.turn("The parser leaks details. Please work on this in a new branch.") == blocked
+    assert len(api.bodies) == 2
+    assert "Respect any explicit approval gate" in text_of(api.bodies[-1]["input"][-1])
+
+def test_upstream_question_is_not_an_edit(root):
+    answer = "Read the contribution guidelines."
+    agent, api = make(root, completed(message(answer)))
+    assert agent.turn("How should I implement this?") == answer
+    assert len(api.bodies) == 1
+
+def test_missing_edit_gets_one_recovery_even_with_dirty_tree(root):
+    agent, api = make(root, completed(call("read", path="a.py")), completed(message("Implemented it.")),
+                      completed(message("Done.")))
+    assert agent.turn("Implement the parser") == "Done."
+    assert len(api.bodies) == 3 and "No net project edit" in text_of(api.bodies[-1]["input"][-1])
+    assert "No net project edit" in agent.ui.shown[-1]
+
+def test_reverted_edit_recovers_with_a_real_patch(root):
+    agent, api = make(root, completed(patch("*** Add File: draft.py\n+x")),
+                      completed(patch("*** Delete File: draft.py\n*** Run: true\n*** Done: Done.", 2)),
+                      completed(new_file("real.py", "Implemented.", 3)))
+    assert agent.turn("Implement the parser").startswith("Implemented.")
+    assert "No net project edit" in text_of(api.bodies[-1]["input"][-1])
+    assert agent.journal.net_paths(agent.journal.turn) == {"real.py"}
+
+@pytest.mark.parametrize("request_text, answer", [
+    ("Explain this method", "Done."), ("Fix the parser", "Which format?"),
+    ("Update the package", "I need your credentials."), ("Can you add syntax support?", "Yes.")])
+def test_no_empty_recovery_for_answers_or_blockers(root, request_text, answer):
+    agent, api = make(root, completed(message(answer)))
+    assert agent.turn(request_text) == answer and len(api.bodies) == 1
+
+@pytest.mark.parametrize("request_text, count", [("Add recursive delegation", 1), ("Update modules", 4),
+                                                 ("Implement " + "a " * 750, 1)])
+def test_complex_edit_review_can_investigate_and_fix_once(root, request_text, count):
+    files = "".join(f"*** Add File: m{i}.py\n+x = 1\n" for i in range(count))
+    agent, api = make(root, completed(patch(files + "*** Run: true\n*** Done: Finished.")),
+                      completed(call("read", 2, path="m0.py")),
+                      completed(new_file("test_flow.py", "Verified.", 3)))
+    assert agent.turn(request_text).startswith("Verified.") and len(api.bodies) == 3
+    review = text_of(api.bodies[1]["input"][-1])
+    assert "each requested behavior" in review and "integration test" in review
+    assert "x = 1" in outputs(api.bodies[2])[-1]
+
+@pytest.mark.parametrize("rules", [RULES, SMALL_RULES])
+def test_edit_guidance(rules):
+    assert "every requested behavior" in rules and "targeted second look" in rules
+    assert "integration test through the public entry point" in rules and "failure paths" in rules
+
+
+def verified_patch(command, n=1):
+    return patch("*** Update File: a.py\n-x1 = 1\n+x1 = 7\n*** Add File: test_a.py\n+import a\n"
+                 "+def test_value():\n+    assert a.x1 == 7\n*** Run: " + command + "\n*** Done: Changed.", n)
+
+def test_optimistic_finish_after_real_test(root):
+    command = f"{PYTHON} -m unittest discover"
+    change = verified_patch(command)
+    change["input"] = change["input"].replace("+def test_value():\n+    assert a.x1 == 7",
+        "+import unittest\n+class Check(unittest.TestCase):\n+    def test_value(self):\n+        self.assertEqual(a.x1, 7)")
+    agent, api = make(root, completed(change), effort="adaptive")
+    assert agent.turn("Implement recursive parsing " + "details " * 200).startswith("Changed.")
+    assert len(api.bodies) == 1 and api.bodies[0]["reasoning"]["effort"] == "medium"
+    assert "derive acceptance cases" not in json.dumps(api.bodies[0])
+
+@pytest.mark.parametrize("summary,reason", [
+    ("0 passed, 2 skipped in 0.01s", "skipped"), ("", "no reliable"),
+    ("1 passed in 0.01s", "public signature")])
+def test_optimistic_escalates_on_weak_evidence(root, monkeypatch, summary, reason):
+    (root / "a.py").write_text("def public(x=1): return x\nx1 = 1\n")
+    change = verified_patch("pytest -q")
+    change["input"] = change["input"].replace("-x1 = 1", "-def public(x=1): return x\n-x1 = 1\n+def public(x=2): return x")
+    agent, api = make(root, completed(change), completed(message("Reviewed.")))
+    monkeypatch.setattr(agent.tools, "_run", lambda *a, **kw: ("exit 0", summary))
+    assert agent.turn("Implement recursive parsing") == "Reviewed."
+    assert reason in text_of(api.bodies[1]["input"][-1])
+    assert "derive acceptance cases" in json.dumps(api.bodies[1])
+
+def test_optimistic_ignores_assertion_in_docstring(root, monkeypatch):
+    change = verified_patch("pytest -q")
+    change["input"] = change["input"].replace("+    assert a.x1 == 7", '+    """\n+    assert a.x1 == 7\n+    """')
+    agent, api = make(root, completed(change), completed(message("Reviewed.")))
+    monkeypatch.setattr(agent.tools, "_run", lambda *a, **kw: ("exit 0", "1 passed in 0.01s"))
+    assert agent.turn("Implement recursive parsing") == "Reviewed."
+    assert "no new test assertion" in text_of(api.bodies[1]["input"][-1])
+
+def test_optimistic_evidence_expires_after_edit(root, monkeypatch):
+    change = verified_patch("pytest -q")
+    change["input"] = change["input"].replace("*** Done: Changed.\n", "")
+    agent, api = make(root, completed(change), completed(new_file("other.py", "Finished.", 2)),
+                      completed(message("Reviewed.")))
+    monkeypatch.setattr(agent.tools, "_run", lambda command, **kw: ("exit 0", "1 passed in 0.01s" if "pytest" in command else ""))
+    assert agent.turn("Implement nested parsing") == "Reviewed."
+    assert "no confirmed test run" in text_of(api.bodies[-1]["input"][-1])
+
+def test_optimistic_retry_keeps_context_and_restores_contracts(root):
+    agent, api = make(root, completed(call("read", path="missing")), completed(message("Which file?")))
+    agent.turn("Implement nested parsing")
+    assert "derive acceptance cases" not in json.dumps(api.bodies[0])
+    assert "derive acceptance cases" in json.dumps(api.bodies[1])
+    assert "missing" in outputs(api.bodies[1])[-1]
+
+@pytest.mark.parametrize("old,new,name", [
+    ("from settings import path as request_csv", "from settings import path", "request_csv"),
+    ("import os.path", "import sys", "os"),
+    ("PORT: int = 1", "ADDRESS = 2", "PORT"),
+    ("a, b = 1, 2", "a = 1", "b"),
+    ("__all__ = ['run']", "__all__ = []", "__all__.run"),
+    ("class C:\n    path = 1", "class C:\n    other = 1", "C.path"),
+    ("class C:\n    def __init__(self): self.path = 1", "class C:\n    def __init__(self): self.file = 1", "C.path"),
+    ("try:\n    import x\nexcept ImportError:\n    pass", "pass", "x"),
+])
+def test_compatibility_review_names_lost_binding(root, old, new, name):
+    (root / "a.py").write_text(old + "\n")
+    change = patch("*** Update File: a.py\n-" + old.replace("\n", "\n-") + "\n+" +
+                   new.replace("\n", "\n+") + "\n*** Run: true\n*** Done: Done.")
+    agent, api = make(root, completed(change), completed(message("Reviewed.")), effort="adaptive")
+    assert agent.turn("Edit a.py") == "Reviewed."
+    review = text_of(api.bodies[-1]["input"][-1])
+    assert f"Removed public names: 'a.py': {name}" in review
+    assert api.bodies[-1]["reasoning"]["effort"] == "medium"
+
+def test_compatibility_review_survives_retry_and_signature_change(root):
+    (root / "a.py").write_text("from config import request_path\ndef predict(x): pass\n")
+    change = patch("*** Update File: a.py\n-from config import request_path\n-def predict(x): pass\n"
+                   "+def predict(data): pass\n*** Run: true", 2)
+    agent, api = make(root, completed(call("read", path="missing")), completed(change), completed(message("Reviewed.")))
+    agent.turn("Implement nested parsing")
+    assert "request_path" in text_of(api.bodies[-1]["input"][-1])
+
+def test_compatibility_ignores_locals_private_names_and_preserved_aliases():
+    import ast
+    from xeode.verification import _bindings
+    old = "import os as api\n_private = 0\ndef f():\n    import local\n    x = 1"
+    assert _bindings(ast.parse(old)) == _bindings(ast.parse("api = 1\ndef f(): pass")) == {"api", "f"}
+
+@pytest.mark.parametrize("effort,expected", [("adaptive", "low"), ("high", "high")])
+def test_checked_followup_effort(root, monkeypatch, effort, expected):
+    change = verified_patch("pytest -q")
+    change["input"] = change["input"].replace("*** Done: Changed.\n", "")
+    agent, api = make(root, completed(change), completed(message("Finished.")), effort=effort)
+    monkeypatch.setattr(agent.tools, "_run", lambda *a, **kw: ("exit 0", "1 passed in 0.01s"))
+    agent.turn("Implement recursive parsing")
+    assert api.bodies[1]["reasoning"]["effort"] == expected
+
+def test_copy_with_literal_substitution(root):
+    from xeode.patch import expand, PatchError
+    source = lambda _: "a.b\naxb a.b a.b\na.b\n"
+    assert expand("+@copy some file.py 1-2 | a.b => c", source) == "+c\n+axb c c"
+    with pytest.raises(PatchError, match="not found"):
+        expand("+@copy a.py 1-1 | axb => c", source)
+    with pytest.raises(PatchError, match="million"):
+        expand("+@copy a.py 1-1 | a => " + "x" * 1100, lambda _: "a" * 1000)
 
 def test_passing_check_ends_the_turn(root):
     agent, api = make(root, completed(patch("*** Update File: a.py\n-x1 = 1\n+x1 = 7\n*** Run: grep x1 a.py | head -1\n*** Done: Set x1 to 7.\nNothing else changed.")))

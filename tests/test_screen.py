@@ -132,6 +132,40 @@ def idle(ui):
     until(lambda: not ui.jobs and not ui.working, "finishing")
 
 
+def test_savings_gauge(root):
+    def steps(ui, press):
+        def sidebar(height):
+            rows = ui._draw_side(32, height)
+            assert len(rows) == height
+            return "\n".join("".join(p[1] for p in row) for row in rows)
+        assert "Saved 0 · est. $0.00" in sidebar(24)
+        assert "Used 0 · est. $0.00" in sidebar(24)
+        assert "░" * 12 + " 0% avoided" in sidebar(24)
+        press("hello\r")
+        until(lambda: ui.stats["total"] == 310_000, "measuring usage")
+        idle(ui)
+        assert "Used 310.0k · est. $1.28" in sidebar(12)
+        ui.sidebar = False
+        narrow = "".join(p[1] for p in ui._draw_hints(40, 1)[0])
+        assert "Used ~$1.28" in narrow and "Saved ~$0.00" in narrow
+        ui.stats.update(saved=200_000, uncached=200_000, fresh=800_000)
+        for height in (13, 24):
+            assert "Used 310.0k · est. $1.28" in sidebar(height)
+            assert "Saved 200.0k · est. $1.00" in sidebar(height)
+            assert "██████░░░░░░ 50% avoided" in sidebar(height)
+        assert "Saved" in sidebar(11)
+        assert "Saved" not in sidebar(10)
+        assert all(width_of(row[0][1]) < 18 for row in ui._gauge(18))
+        ui.stats.update(saved=1, uncached=0)
+        assert "<$0.01" in sidebar(24) and "100% avoided" in sidebar(24)
+        ui.sidebar = False
+        assert "Saved 1" in "".join(p[1] for p in ui._draw_hints(80, 1)[0])
+        ui._gauge(32)[1][0][2]()
+        until(lambda: any("310,000 tokens used (est. $1.28)" in str(b.text) for b in ui.blocks), "opening /cost")
+    use(root, steps, completed(message("ok"), usage={"input_tokens": 300_000, "output_tokens": 10_000,
+                                                     "input_tokens_details": {"cached_tokens": 100_000},
+                                                     "output_tokens_details": {"reasoning_tokens": 5000}}))
+
 def test_a_message_is_answered_and_listed(root):
     def steps(ui, press):
         press("hello there\r")
@@ -402,6 +436,83 @@ def test_a_question_does_not_cut_into_a_message(root, monkeypatch, answer):
     _, _, api = use(root, start, slow, completed(message("OK")))
     assert len(api.bodies) == 2
 
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_side_questions_between_steps(root, failed):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_):
+        started.set()
+        assert release.wait(5)
+        return completed(call("read", path="a.py", start=1, end=2, symbol=""))
+
+    def steps(ui, press):
+        press("inspect a.py\r")
+        assert started.wait(5)
+        press("next task\x14what happened?\r/btw any news?\r")
+        until(lambda: len(ui.jobs) == 3, "submitting questions")
+        assert [k for k, _ in ui.jobs] == ["send", "side", "side"]
+        release.set()
+        until(lambda: ("reply", "next done") in shown(ui), "finishing both tasks")
+        idle(ui)
+        assert shown(ui).index(("reply", "news")) < shown(ui).index(("reply", "main done"))
+        if failed:
+            assert any(k == "warn" and "Side question" in t for k, t in shown(ui))
+        else:
+            assert ("reply", "side answer") in shown(ui)
+
+    first = httpx.Response(400, json={"error": {"message": "refused"}}) if failed else completed(message("side answer"))
+    _, app, api = use(root, steps, slow, first, completed(message("news")),
+                      completed(message("main done")), completed(message("next done")))
+    _, side, second, main, follow = api.bodies
+    for body, question in ((side, "what happened?"), (second, "any news?")):
+        assert body["tool_choice"] == "none" and question in str(body["input"][-1])
+        assert body["input"][:-1] == main["input"]
+        assert body["input"][-2]["type"] == "function_call_output"
+    assert "next task" in str(follow)
+    for text in ("what happened?", "any news?", "side answer"):
+        assert text not in str(follow) and text not in app.agent.session.events.read_text()
+    assert app.agent.spent.requests == 5 - failed
+
+def test_viewer_gets_main_reply_not_side_answer(root):
+    started, release = threading.Event(), threading.Event()
+    answers = []
+
+    def slow(_):
+        started.set()
+        assert release.wait(5)
+        return completed(message("viewer reply"))
+
+    def steps(ui, press):
+        ui.viewers.answered = lambda *args: answers.append(args)
+        ui._queue("ask", "viewer request")
+        assert started.wait(5)
+        assert "side" in ui._placeholder()
+        press("private question?\r")
+        until(lambda: ui.jobs, "asking on the side")
+        release.set()
+        idle(ui)
+        assert ("reply", "private answer") in shown(ui)
+        assert answers == [("viewer request", "viewer reply", True)]
+    use(root, steps, slow, completed(message("private answer")))
+
+def test_regular_message_during_shell_is_still_a_task(root, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(app, line):
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(App, "shell", slow)
+    def steps(ui, press):
+        press("!echo hi\r")
+        assert started.wait(5)
+        press("inspect a.py\r")
+        until(lambda: ui.jobs, "sending next task")
+        release.set()
+        until(lambda: ("reply", "finished") in shown(ui), "answering task")
+    _, _, api = use(root, steps, completed(message("finished")))
+    assert api.bodies[0].get("tool_choice") != "none"
 
 def test_stopping_gives_queued_messages_back(root):
     started = threading.Event()

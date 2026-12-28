@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from . import usage
 from .agent import Agent
+from .config import Config
 from .context import text_of
 from .output import estimate
 from .ui import short
@@ -10,6 +11,21 @@ from .ui import short
 
 def saved(agent: Agent) -> int:
     return sum(agent.session.settings.get("saved", {}).values())
+
+def dollars(tokens: int, cents_per_million: int) -> str:
+    return _usd(tokens * cents_per_million)
+
+def usage_dollars(spent: usage.Usage, config: Config) -> str:
+    """Round once, after pricing cached input and output at their own rates."""
+    return _usd(max(0, spent.input - spent.cached) * config.input_cents_per_million
+                + spent.cached * config.cached_cents_per_million
+                + spent.output * config.output_cents_per_million)
+
+def _usd(value: int) -> str:
+    if 0 < value < 1_000_000:
+        return "<$0.01"
+    cents = (value + 500_000) // 1_000_000
+    return f"${cents // 100:,}.{cents % 100:02}"
 
 
 def saved_line(agent: Agent) -> str:

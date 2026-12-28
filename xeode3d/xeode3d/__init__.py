@@ -1,7 +1,7 @@
 """xeode3d: parametric 3D design from text files. Import names from here in model.py."""
 import importlib
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _WHERE = {
     "shapes": "Shape box cylinder tube cone sphere prism polygon revolved slot text pipe corners grid ring inch",

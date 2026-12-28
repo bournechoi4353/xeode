@@ -36,6 +36,7 @@ class Terminal:
     fullscreen = False
 
     def __init__(self, *, auto: bool = False, interactive: bool | None = None, quiet: bool = False):
+        self.no_sandbox = False
         self.auto, self.quiet = auto, quiet
         self.interactive = sys.stdin.isatty() if interactive is None else interactive
         plain = "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
@@ -139,6 +140,9 @@ class Terminal:
             self._streaming = True
             sys.stdout.write(self._markdown.feed(safe(text)) if self.colour else safe(text))
             sys.stdout.flush()
+
+    def side_questions(self) -> None:
+        """The full-screen UI can take questions between agent steps."""
 
     def end_stream(self) -> None:
         with self._lock:

@@ -43,9 +43,11 @@ class Usage:
                 f"output {self.output:,}, reasoning {self.reasoning:,}")
 
 
-def log(usage: Usage, *, session: str, project: str, model: str, kind: str, turn: int = 0) -> None:
+def log(usage: Usage, *, session: str, project: str, model: str, kind: str, turn: int = 0,
+        effort: str = "", phase: str = "", tool_tokens: int = 0) -> None:
     entry = {"ts": round(time.time()), "session": session, "project": project,
-             "model": model, "kind": kind, "turn": turn} | asdict(usage)
+             "model": model, "kind": kind, "turn": turn, "effort": effort,
+             "phase": phase, "estimated_tool_tokens": tool_tokens} | asdict(usage)
     fd = os.open(home() / "usage.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(entry) + "\n")

@@ -53,6 +53,21 @@ We gave Codex and xeode the same five jobs, three times each, with the same mode
 
 ### DeepSWE v1.1
 
+**Latest 20-task run:** Xeode solved **18/20** tasks versus **16/20** for Codex, using **4.0% less uncached input** and **40.1% fewer estimated credits**. Both used `gpt-6.3-astra` at medium effort. We compared the new Xeode run with the same earlier Codex baseline.
+
+| Metric | Codex | Xeode |
+|---|---:|---:|
+| Uncached input tokens | 1,110,764 | **1,066,514** |
+| Estimated credits | 920.22 | **551.24** |
+| Credits per solve, including failed attempts | 57.51 | **30.62** |
+| Illustrative USD | $23.01 | **$13.78** |
+
+These are token-based estimates, not account charges. We used these tasks during development, so the results describe this sample, not performance on unseen tasks. [Latest results, pricing and raw counts](benchmark.md#deepswe-v11--latest-20-task-run).
+
+**Six-task follow-up:** Xeode solved **6/6** tasks and passed all 2,237 tests. Codex solved **5/6** on earlier runs of the same tasks. Xeode used **29.4% less uncached input** and **48.9% fewer estimated credits** (150.55 vs. 294.80). Both used `gpt-6.3-astra` at medium effort. We selected these tasks to check token savings, so this is not a full-suite score. [Per-task results, pricing and raw counts](benchmark.md#deepswe-v11--six-task-follow-up).
+
+#### Earlier 20-task comparison
+
 **Xeode solved 18 of 20 tasks, two more than Codex, using an estimated 37.0% fewer credits.** Both agents used `gpt-6.3-astra` at medium reasoning effort on the same 20 tasks. We compared a fresh Xeode run with the earlier Codex run. All 20 tasks were graded for each agent. No retry results are included.
 
 | Metric | Codex | Xeode |
@@ -98,10 +113,11 @@ A task passes only if all new and regression tests pass. Xeode missed three new 
 
 An agent sends the whole conversation again with every step it takes. xeode takes fewer steps and carries less:
 
-- **One look, one patch.** The model asks for everything it needs in one step. Then it sends the change, the test command and its closing message together. If the tests pass, the turn is over, without another request.
+- **Fast path for simple edits.** A patch, passing check and closing message can finish in one request. Xeode asks for targeted follow-up when an expected edit is missing and a review for complex changes. It asks the model to check each requirement and test interacting components together.
 - **Trimmed before it's sent.** Test logs and other output are cut to the part that matters, and the full text is saved where the model can search it. Lines it has already read aren't sent twice.
 - **Edits by reference.** To move or rename code, the model says "lines 40 to 95" or "replace this everywhere". Your computer does the rest, so nothing gets written out again.
-- **A short, steady start.** The built-in instructions take about 900 tokens and never change, so OpenAI's cheap cached rate applies. Long chats are shortened, and nothing is lost: the full log stays on your disk.
+- **Selective reads.** Xeode can ask for a numbered outline, read a Python definition by name and compare changed branches and calls after edits. Successful test logs omit repetitive pass lines; the full output stays available.
+- **Cache-aware history.** Large older tool results can become short cards with `@out` links. Xeode batches replacements when estimated repeated reads cover the cache rewrite, or before summarizing a full context. Pinned results stay in context.
 
 Don't take our word for it:
 
@@ -164,9 +180,11 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 | `xeode`, `xeode -c` | open the app, or open it on the latest chat |
 | `xeode -p "fix the test"` | do one thing and exit. Without `--auto` it can only look. Text piped in goes along: `pytest \| xeode -p "why?"` |
 | `xeode --auto` | don't ask before edits in the project and sandboxed commands |
+| `xeode --no-sandbox` | start in auto mode with full shell access for this invocation only |
 | `xeode 3d "a phone stand"` | design something in 3D |
 | `xeode --inspect-prompt "..."` | show what would be sent, without sending it |
 | `xeode --model NAME --effort LEVEL` | another model or thinking level for this run |
+| `xeode --effort adaptive` | start short, straightforward tasks at low effort, use medium for complex or extended work, and escalate to high on repeated failures without edits. Use `/effort adaptive` to remember it. Fixed levels still stay fixed. |
 | `xeode --plain` | a plain scrolling prompt in place of the full-screen app |
 
 ### In the app
@@ -176,9 +194,10 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 | `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or a picture |
 | `!command`, `!!command` | run it yourself; `!!` also shows the output to the model |
 | `/mode` | ask first, auto, or plan (look, but change nothing) |
+| `/access` | choose `full` or `sandbox` and remember it for this project |
 | `/plan`, `/go` | make a plan, then carry it out |
 | `/undo`, `/redo`, `/rewind` | take changes back, or return to an earlier message |
-| `/btw QUESTION` | ask something on the side, without adding it to the chat |
+| `/btw QUESTION` | ask from current context without tools or adding to the chat. While working, plain Enter does the same after the current model step and its tools finish. Work then resumes automatically |
 | `/check pytest -q` | run this after edits; only failures go to the model |
 | `/cost`, `/why`, `/context`, `/budget` | what was used, why, what the model sees now, and a limit |
 | `/github` | whether pushing to GitHub works, and signing in to it |
@@ -192,7 +211,8 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 
 | | |
 |---|---|
-| Enter, Ctrl-J | send, new line. Messages you send while it works wait their turn |
+| Enter, Ctrl-J | send, new line. While working, Enter asks a side question |
+| Ctrl-T | while working, queue a regular follow-up task instead |
 | Esc | stop the work |
 | Shift-Tab | change the mode: ask first, auto, plan |
 | Y, A, N | answer a question: yes, always, no. Or type what to do instead |
@@ -236,14 +256,30 @@ Settings are in `~/.xeode/config.toml`. The ones people change:
 | `mode` | `"ask"` | `"auto"` starts without asking before edits and sandboxed commands |
 | `warn_tokens` | `20000` | ask before a message that sends more new tokens than this |
 | `budget` | `0` | a limit of new tokens for each chat; 0 is none |
+| `input_cents_per_million` | `500` | illustrative USD cents per million uncached input tokens for the savings gauge |
+| `cached_cents_per_million` | `25` | USD cents per million cached input tokens |
+| `output_cents_per_million` | `2500` | USD cents per million output tokens, including reasoning |
+| `optimistic` | `true` | Batch inspection, patch and checks first. For complex edits, skip the extra review only with positive test and change evidence. Set `false` to restore detailed instructions and unconditional complex-edit reviews. |
 | `alerts` | `"bell"` | or `"desktop"`, or `"off"` |
 | `small_models` | `["terra", "luna"]` | parts of model names that get the rules for small models: a big new program one file per step, and commands as plain text |
+
+Optimistic execution keeps your reasoning setting and `/check`. It compares recorded changes, not pre-existing edits. The review shortcut currently requires a Python implementation change, a new test assertion, unchanged existing public signatures and a recognized passing test summary after the last edit. Skips, failures, unclear results or unsupported source languages keep the extra review for complex changes. Removed Python bindings (including imports, attributes and explicit exports) can trigger targeted review even for small edits. Static checks can't see every dynamic export or prove coverage. Small models keep their own workflow.
+
+The sidebar shows **Used** (total input plus output in this chat) and **Saved** (estimated input
+kept out of context). Used prices uncached input, cached input and output separately, counting
+each token once. The dollar amounts are illustrative, not ChatGPT charges.
+The bar shows the share avoided: saved tokens divided by saved plus actual uncached input.
+Click either total or run `/cost` for usage and savings by chat, project and overall.
+Changing the rates revalues past estimates too.
+
+Adaptive effort can use low effort for follow-up after successful checks. To avoid generating repetitive patches, `+@copy src/a.py 40-95 | old => new` copies a range with a literal substitution. During long sessions Xeode estimates the cache rewrite cost of different batches of stale tool results, keeping decisions, patches and pinned entries intact. Archived results remain readable via `@out`.
 
 Standing instructions belong in `AGENTS.md`. Keep it short, because it is part of every request. Your own slash commands are Markdown files in `.xeode/commands/`.
 
 ## Safety
 
 - Commands run in a sandbox — `sandbox-exec` on macOS, Windows' own process containment on Windows 11: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- **Trusted projects only:** `/access full` asks once, switches to auto mode (unless planning), and remembers the project root for future interactive launches. Commands and automatic checks can use your SSH keys, environment and network, or change files anywhere your account can, without asking. `/undo` cannot recover changes outside the project or on remote machines. Ask and plan modes restore containment where available. `/access sandbox` revokes the setting now and for future launches. Already open sessions keep their own access. `--auto` and `--print` ignore saved full access; `--no-sandbox` explicitly enables it for one launch. This does not override OS or parent process restrictions.
 - MCP servers run outside the sandbox, with your rights, and see what the model sends them. Connect only those you trust. `/undo` takes back what one on your computer changed in the project, but not what one on the web did.
 - On Windows the sandbox needs Git for Windows 2.98 or later, because older ones can't start Git Bash inside it. With an older Git, xeode says so and asks before every command instead.
 - `/undo` covers files that git doesn't ignore. Outside a git repository, and in repositories inside your project, it covers edits but not what commands changed.

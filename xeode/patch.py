@@ -19,6 +19,8 @@ mean writing it out. Line numbers are those from before the patch.
 """
 from __future__ import annotations
 
+import json
+import itertools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,6 +28,72 @@ from dataclasses import dataclass, field
 
 class PatchError(Exception):
     pass
+
+class Ambiguous(PatchError):
+    snapshot = None
+
+    def __init__(self, message, key, candidates, lines):
+        super().__init__(message)
+        self.key = key
+        self.candidates = candidates[:12]
+        self.context = "\n".join(f"{n}: " + " / ".join(lines[max(0, i-1):i+2])[:150]
+                                 for n, i in self.candidates)
+        self.candidates = [n for n, _ in self.candidates]
+
+def generated(text, name, new):
+    """Only mark substantial, unique blocks explicitly written for this file."""
+    body = "\n" + _plain(new)[0] + "\n"
+    active = False
+    written = []
+    for addition, group in itertools.groupby(text.split("\n"), key=lambda line: line.startswith("+")):
+        if not addition:
+            for line in group:
+                if line.startswith(("*** Update File:", "*** Add File:", "*** Move to:")):
+                    active = line.split(":", 1)[1].strip() == name
+                elif line.startswith(("*** Delete File:", "*** Replace In:")):
+                    active = False
+        elif active:
+            lines = [line[1:] for line in group]
+            block = "\n" + "\n".join(lines) + "\n"
+            if len(lines) < 3 or len(block) < 120 or any(s.lstrip().startswith(("@copy ", "@repeat ")) for s in lines):
+                continue
+            at = body.find(block)
+            if at >= 0 and body.find(block, at + 1) < 0:
+                start = body.count("\n", 0, at + 1)
+                written.append((start, start + len(lines) - 1))
+    return written
+
+def _repeated(text):
+    """Expand bounded templates into literal added lines, never patch directives."""
+    lines = iter(text.split("\n"))
+    size = 0
+    for line in lines:
+        if not line.startswith("+@repeat "):
+            yield line
+            continue
+        try:
+            _, count, values = line.split(" ", 2)
+            count, values = int(count), json.loads(values)
+            if not 1 <= count <= 100 or not isinstance(values, list) or not 1 <= len(values) <= 100:
+                raise ValueError
+            template = [next(lines, "") for _ in range(count)]
+            if any(not s.startswith("+") or s[1:].lstrip().startswith("@copy ") for s in template):
+                raise ValueError
+            if not any("{{}}" in s for s in template):
+                raise ValueError
+            for value in values:
+                if not isinstance(value, str) or "\n" in value or "\r" in value:
+                    raise ValueError
+                for s in template:
+                    size += len(s) + s.count("{{}}") * len(value)
+                    if size > 1_000_000:
+                        raise ValueError
+                    result = s.replace("{{}}", value)
+                    if result[1:].lstrip().startswith("@copy "):
+                        raise ValueError
+                    yield result
+        except (ValueError, RecursionError):
+            raise PatchError("@repeat: give a line count and JSON strings for {{}} in literal +lines") from None
 
 
 @dataclass
@@ -76,10 +144,11 @@ def expand(text: str, read: Callable[[str], str]) -> str:
     out, path = [], ""
     held: list[str] = []  # the old lines of this change so far
     begin = 0  # the line number of the first one, once a cut tells
-    for line in text.split("\n"):
+    for line in _repeated(text):
         if header := re.match(r"\*\*\* Update File: (.+)", line):
             path = header[1].strip()
-        moved = re.fullmatch(r"\+\s*@copy (?P<path>.+) (?P<a>\d+)-(?P<b>\d+)\s*|-\s*@cut (?P<c>\d+)-(?P<d>\d+)\s*", line)
+        moved = re.fullmatch(r"\+\s*@copy (?P<path>.+?) (?P<a>\d+)-(?P<b>\d+)"
+                             r"(?: \| (?P<old>.+?) => (?P<new>.*))?\s*|-\s*@cut (?P<c>\d+)-(?P<d>\d+)\s*", line)
         if line.startswith(("***", "@@")):
             held, begin = [], 0
         elif moved:
@@ -94,7 +163,15 @@ def expand(text: str, read: Callable[[str], str]) -> str:
                     held, begin = [], first
                 out.append(f"*** At: {first}")  # so it's found by number, not by what it says
                 held += [x.rstrip() for x in lines[first - 1:last]]
-            out += [line[0] + x for x in lines[first - 1:last]]
+            block = lines[first - 1:last]
+            if old := moved["old"]:
+                occurrences = sum(x.count(old) for x in block)
+                if not occurrences:
+                    raise PatchError(f"@copy: {old!r} not found in {source} lines {first}-{last}")
+                if occurrences * (len(moved["new"]) - len(old)) > 1_000_000:
+                    raise PatchError("@copy: substitution adds more than one million characters")
+                block = [x.replace(old, moved["new"]) for x in block]
+            out += [line[0] + x for x in block]
             continue
         elif not line.startswith("+"):
             if begin and [line[1:].rstrip()] != [x.rstrip() for x in _plain(read(path))[0].split("\n")[begin - 1 + len(held):][:1]]:
@@ -243,7 +320,7 @@ def _find_loosely(lines: list[str], hunk: Hunk, start: int) -> list[tuple[int, i
     return found
 
 
-def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
+def apply_hunks(path: str, original: str, hunks: list[Hunk], section=0, choices=None) -> str:
     body, mark, newline = _plain(original)
     ends = body.endswith("\n") or not body
     lines = (body[:-1] if body.endswith("\n") else body).split("\n") if body else []
@@ -251,6 +328,15 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
     numbered = any(hunk.line for hunk in hunks)
     for number, hunk in enumerate(hunks, 1):
         where = f"{path}, change {number}"
+        def choose(spots, message):
+            key = section, number
+            candidates = [(i + 1 + len(before) - len(lines), i) for i in spots]
+            chosen = (choices or {}).get(key)
+            if chosen is None:
+                raise Ambiguous(message, key, candidates, lines)
+            if chosen not in dict(candidates):
+                raise PatchError(f"{where}: candidate no longer matches")
+            return [dict(candidates)[chosen]]
         order = f"{where}: list the changes to a file from top to bottom"
         if not hunk.anchor and not hunk.changes:
             continue
@@ -264,7 +350,7 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
             if not spots and not above:
                 raise PatchError(f"{where}: no line matches '@@ {hunk.anchor[:80]}'")
             if len(spots) > 1 and not hunk.old:
-                raise PatchError(f"{where}: '@@ {hunk.anchor[:80]}' matches {len(spots)} lines")
+                spots = choose(spots, f"{where}: '@@ {hunk.anchor[:80]}' matches {len(spots)} lines")
             if above:  # it can name the function that the change before this one is in, too
                 below = _find(lines, hunk.old, above[-1], False) if hunk.old else []
                 if not below or below[0] < cursor:
@@ -293,7 +379,7 @@ def apply_hunks(path: str, original: str, hunks: list[Hunk]) -> str:
                 end = _room(lines, hunks[number:], cursor)
                 fits = [i for i in spots if i + covered <= end]
                 if len(fits) != 1:
-                    raise PatchError(f"{where}: matches {len(spots)} places; add context lines or an @@ line")
+                    fits = choose(fits or spots, f"{where}: matches {len(spots)} places; add context lines or an @@ line")
                 spots = fits
             at = spots[0]
         else:

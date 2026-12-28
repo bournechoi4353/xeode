@@ -219,12 +219,19 @@ def profile(root: Path, tmp: Path, *, private: Path, network: bool, writable=(),
 
 
 def command(script: str, root: Path, tmp: Path, *, private: Path, network=False, readable: Iterable[str] = (), closed: Iterable[Path] = (),
-            held: Iterable[Path] = (), **rules) -> Command:
+            held: Iterable[Path] = (), unrestricted: bool = False, **rules) -> Command:
     """Only Windows needs these. readable: folders the user opened, where commands don't see much. closed: files and folders of git that the command
     can't change, and held: folders it can't rename, where rules have no patterns."""
     for place in (root, tmp):
         if os.path.normcase(_real(place)) != os.path.normcase(place):
             raise SandboxUnavailable(f"{place} leads to {_real(place)} now. The user has to start xeode again.")
+    if unrestricted and not rules.get("readonly"):
+        if not WINDOWS:
+            return Command(["/bin/bash", "-c", script])
+        if not windows.git_programs():
+            raise SandboxUnavailable("Commands require Git for Windows.")
+        args, env = windows.bash(script, unrestricted=True)
+        return Command(args, env=env)
     if WINDOWS:
         return _on_windows(script, root, tmp, private, network, [*map(_real, readable), *map(str, closed)], [*held], **rules)
     if sys.platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"):

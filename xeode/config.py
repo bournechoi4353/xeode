@@ -119,6 +119,7 @@ def lock(file, wait: bool = False) -> bool:
 class Config:
     model: str = ""  # chosen at first sign-in from the account's own list
     effort: str = "medium"
+    optimistic: bool = True  # batch work first; reserve detailed review for weak evidence
     small_models: list[str] = field(default_factory=lambda: ["terra", "luna"])  # parts of names; these get rules of their own
     mode: str = "ask"  # or "auto": start without asking before edits and sandboxed commands
     verbosity: str = "low"
@@ -145,7 +146,11 @@ class Config:
     alerts: str = "bell"  # or "desktop" or "off"
     alert_after: int = 15  # seconds of work before an alert is worth it
     writable_paths: list[str] = field(default_factory=list)  # extra, for commands
+    full_access_projects: list[str] = field(default_factory=list)  # exact roots approved through /access
     readable_paths: list[str] = field(default_factory=list)  # the same on Windows, where they can read only the project and installed programs
+    input_cents_per_million: int = 500  # illustrative USD rates for usage and savings
+    cached_cents_per_million: int = 25
+    output_cents_per_million: int = 2500
 
     @staticmethod
     def path() -> Path:
@@ -165,6 +170,8 @@ class Config:
                 value, default = raw[f.name], getattr(config, f.name)
                 if type(value) is not type(default):
                     raise SystemExit(f"{cls.path()}: {f.name} should be {type(default).__name__}")
+                if f.name.endswith("_cents_per_million") and value < 0:
+                    raise SystemExit(f"{cls.path()}: {f.name} cannot be negative")
                 setattr(config, f.name, value)
         return config
 

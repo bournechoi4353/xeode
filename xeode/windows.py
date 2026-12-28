@@ -343,10 +343,11 @@ def git_programs() -> Path | None:
     return next((p for p in places if p.is_absolute() and (p.parent / "usr/bin/bash.exe").is_file()), None)
 
 
-def bash(script: str) -> tuple[list[str], dict[str, str]]:
+def bash(script: str, *, unrestricted: bool = False) -> tuple[list[str], dict[str, str]]:
     """How to run a script in Git's bash: the arguments, and variables that hold it. As an argument, quotes and wildcards in it would be read twice.
     Inside the containment, Windows puts its own folders in place of the usual temporary ones. They are gone after the command."""
-    whole = 'unset "${!XEODE_RUN@}"; export TMP="$TMPDIR" TEMP="$TMPDIR" LOCALAPPDATA="$XDG_CACHE_HOME"\n' + script
+    setup = "" if unrestricted else '; export TMP="$TMPDIR" TEMP="$TMPDIR" LOCALAPPDATA="$XDG_CACHE_HOME"'
+    whole = 'unset "${!XEODE_RUN@}"' + setup + "\n" + script
     parts = {f"XEODE_RUN{i}": whole[i:i + 30_000] for i in range(0, len(whole), 30_000)}  # a variable has room for 32,767
     return [str(git_programs().parent / "usr/bin/bash.exe"), "-c", f'eval "{"".join(f"${name}" for name in parts)}"'], parts
 

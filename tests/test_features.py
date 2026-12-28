@@ -308,6 +308,58 @@ def test_expensive_messages_ask_first(root):
     assert "cache is lost" in agent.ui.questions[1]
 
 
+def test_savings_totals(root):
+    agent, _ = make(root, input_cents_per_million=250)
+    app = app_for(agent)
+    assert "all projects: 0 tokens ($0.00)" in run(app, "/cost")
+    agent.session.saved("shortened", 200_000)
+    agent.session.saved("duplicates", 200_000)
+    other = Session(root)
+    other.saved("shortened", 100_000)
+    other.saved("shortened", 500_000)
+    other.set(effort="low")
+    with other.events.open("ab") as events:
+        events.write(b'{"saved":')
+    Session(root.parent, agent.session.id).saved("archived", 1_000_000)
+    text = run(app, "/cost")
+    assert "this session: 400,000 tokens ($1.00)" in text
+    assert "this project: 1,000,000 tokens ($2.50)" in text
+    assert "all projects: 2,000,000 tokens ($5.00)" in text
+    assert "illustrative, not plan savings" in text
+    assert insight.dollars(1, 250) == "<$0.01"
+    assert insight.dollars(4000, 250) == "$0.01"
+    assert insight.dollars(4000, 0) == "$0.00"
+
+def test_used_totals(root):
+    agent, _ = make(root, input_cents_per_million=100, cached_cents_per_million=50, output_cents_per_million=200)
+    app = app_for(agent)
+    agent.spent = cli.usage.Usage(input=6000, cached=2000, output=2500, reasoning=1000)
+    cli.usage.log(agent.spent, session=agent.session.id, project=str(root), model=agent.model, kind="turn")
+    cli.usage.log(cli.usage.Usage(input=20_000, cached=20_000), session="other", project=str(root), model=agent.model, kind="turn")
+    cli.usage.log(cli.usage.Usage(output=5000), session="third", project="elsewhere", model=agent.model, kind="turn")
+    text = run(app, "/cost")
+    assert "this session: 8,500 tokens used (est. $0.01)" in text
+    assert "this project: 28,500 tokens used (est. $0.02)" in text
+    assert "all projects: 33,500 tokens used (est. $0.03)" in text
+
+def test_cost_after_resuming_twice(root):
+    agent, _ = make(root, completed(message("ok"), usage={"input_tokens": 3000, "output_tokens": 200}))
+    agent.turn("hello")
+    agent.session.saved("shortened", 4000)
+    for _ in range(2):
+        resumed, _ = make(root, session=agent.session.id)
+        text = run(app_for(resumed), "/cost")
+        assert text.count("3,200 tokens used (est. $0.02)") == 3
+        assert text.count("4,000 tokens ($0.02)") == 3
+
+@pytest.mark.parametrize("kind", ["input", "cached", "output"])
+@pytest.mark.parametrize("value", ["-1", "true", "2.5"])
+def test_invalid_savings_rate(kind, value):
+    key = f"{kind}_cents_per_million"
+    Config.path().write_text(f"{key} = {value}")
+    with pytest.raises(SystemExit, match=key):
+        Config.load()
+
 def test_why_and_savings(root):
     agent, _ = make(root, completed(call("run", command="seq 1 3000")), completed(
         message("ok"), usage={"input_tokens": 9000, "output_tokens": 8000,

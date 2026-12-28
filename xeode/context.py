@@ -96,8 +96,10 @@ class Context:
         self._next = 1
         self._measured: list[tuple[int, int]] = []  # (tokens, number of entries counted), oldest first
         self.cached = 0  # leading entries the API has probably cached; 0 also means the prefix isn't
+        self._rent = 0
 
     def reset(self, prefix: list[dict], items: list[dict]) -> None:
+        self._rent = 0
         self.prefix, self.entries, self._measured, self.cached = prefix, [], [], 0
         self.add(items)
 
@@ -117,6 +119,56 @@ class Context:
         self.cached = len(self.entries)
         self._measured.append((tokens, self.cached))
 
+    def sweep(self, pressure: bool, remaining: int) -> list[Entry]:
+        """Charge one cached read per stale token. A rewritten suffix costs 19 extra
+        reads per retained token at 20:1. Batch edits; don't rewrite on a short tail."""
+        if remaining < 2 or self.cached == 0:
+            return []
+        entries = self.entries
+        calls = {e.item.get("call_id"): e.item.get("name", "").rsplit(".", 1)[-1]
+                 for e in entries if e.item.get("type") in CALLS}
+        marked, recent, retained, saved = [], 0, 256, 0
+        # The step limit isn't a forecast. Increase the horizon only as a session grows.
+        horizon = min(remaining, 2 + len(self._measured) // 2)
+        best, count = 0, 0
+        previous_turn = any(e.turn for e in entries[self.cached:])
+        for i in range(self.cached - 1, -1, -1):
+            e = entries[i]
+            item = e.item
+            previous_turn |= bool(e.turn)
+            if item.get("type") in CALLS.values():
+                recent += 1
+                if ((previous_turn or recent > 6) and not e.pinned and e.tokens >= 400 and isinstance(item.get("output"), str)
+                        and calls.get(item.get("call_id")) in ("run", "read", "search")
+                        and not item["output"].startswith(("error:", "exit ", "[archived "))):
+                    marked.append(e)
+                    saved += e.tokens - 50
+                    retained += 50
+                    # Evaluate each suffix separately: an older result may invalidate
+                    # a large cached decision or patch that isn't worth rewriting.
+                    price = retained * 19
+                    gain = saved * horizon - price
+                    if saved >= 2000 and (pressure or (gain > best and self._rent >= price)):
+                        best, count = gain, len(marked)
+                    continue
+            retained += e.tokens
+        if saved < 2000:
+            self._rent = 0
+            return []
+        if count:
+            return marked[:count][::-1]
+        self._rent += saved
+        return []
+
+    def archive(self, cards: dict[str, str]) -> None:
+        self._rent = 0
+        for i, entry in enumerate(self.entries):
+            if card := cards.get(str(entry.id)):
+                entry.item = entry.item | {"output": card}
+                entry.tokens = item_tokens(entry.item)
+                self.cached = min(self.cached, i)
+        self._measured = [m for m in self._measured if m[1] <= self.cached]
+
     def items(self) -> list[dict]:
         return self.prefix + [e.item for e in self.entries]
 
@@ -134,6 +186,7 @@ class Context:
 
     def drop(self, entry: Entry) -> None:
         """Blank an item's text but keep its place, so call/result pairs stay valid."""
+        self._rent = 0
         item = dict(entry.item)
         if item.get("type") in CALLS.values():
             item["output"] = DROPPED
@@ -146,6 +199,7 @@ class Context:
 
     def rewind(self, entry: Entry) -> None:
         """Forget this entry and everything after it. What stays is unchanged, so it stays cached."""
+        self._rent = 0
         index = self.entries.index(entry)
         del self.entries[index:]
         self._measured = [m for m in self._measured if m[1] <= index]

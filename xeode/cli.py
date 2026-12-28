@@ -32,26 +32,29 @@ from .output import clip_line, estimate
 from .prompts import TOOLS
 from .render import replay
 from .servers import ACTIONS, Server, Servers, typed
-from .session import DESIGN, Session, project_dir, saved_events
+from .session import DESIGN, Session, project_dir, saved_events, saved_totals
 from .tools import MAX_OUTPUT, ToolError
 from .ui import Terminal, short
 from .usage import USAGE_URL
 from .viewer import designs
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive")
 MODES = {  # in the order that Shift-Tab goes through them
     "ask": ("Ask first", "asks before it edits files or runs commands"),
     "auto": ("Auto", "edits and runs sandboxed commands; asks about the network and MCP servers"),
     "plan": ("Plan", "looks and plans, but changes no files"),
 }
+ACCESS = {"sandbox": "use normal sandbox protections", "full": "allow full shell, SSH and network access in auto mode"}
+FULL_MODE = ("Full access", "runs commands without a sandbox or approval, including network access")
 ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
 COMMANDS = {  # name: (arguments, description)
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
     "compact": ("", "summarize the conversation now"),
-    "cost": ("", "tokens used, by session, project and overall"),
+    "cost": ("", "tokens used and estimated savings by session, project and overall"),
     "budget": ("[N|off]", "limit this session's tokens, e.g. 200k"),
     "why": ("", "what used the tokens last turn, and how to use fewer"),
     "mode": ("[ask|auto|plan]", "what it may do without asking (Shift-Tab)"),
+    "access": ("[sandbox|full]", "choose and remember shell access for this project"),
     "plan": ("[TEXT]", "plan mode on or off: look, but don't change files"),
     "go": ("[NOTE]", "leave plan mode and carry out the plan"),
     "btw": ("QUESTION", "ask something without adding it to the conversation"),
@@ -112,6 +115,7 @@ class App:
     def __init__(self, client: Client, config: Config, ui: Terminal, root: Path):
         self.client, self.config, self.ui, self.root = client, config, ui, root
         self.agent: Agent | None = None
+        self.in_turn = False  # only regular agent turns have side-question checkpoints
         self._lock = None
         self.custom = commands.load(root)
         self.servers = Servers(root, config.writable_paths, lambda: client.auth.store)
@@ -250,9 +254,22 @@ class App:
                 ("this project", usage.total(usage.read(project=str(self.root)))),
                 ("all projects", usage.total(usage.read()))]
         text = [f"{name}: {u.line()}, {u.requests} requests" for name, u in rows]
+        text += [f"  {name}: {u.input + u.output:,} tokens used (est. {insight.usage_dollars(u, self.config)})"
+                 for name, u in rows]
+        text.append("Illustrative USD per million tokens, not a plan charge: "
+                    f"{insight.dollars(1_000_000, self.config.input_cents_per_million)} uncached input, "
+                    f"{insight.dollars(1_000_000, self.config.cached_cents_per_million)} cached input, "
+                    f"{insight.dollars(1_000_000, self.config.output_cents_per_million)} output.")
         summaries = usage.total(usage.read(session=self.agent.session.id, kind="compact"))
         if summaries.requests:
             text.append(f"of which summaries: {summaries.line()}")
+        rate = self.config.input_cents_per_million
+        text.append(f"Estimated input avoided at {insight.dollars(1_000_000, rate)} USD per million uncached tokens "
+                    "(illustrative, not plan savings):")
+        totals = (insight.saved(self.agent), *saved_totals(self.root))
+        for (name, _), tokens in zip(rows, totals):
+            text.append(f"  {name}: {tokens:,} tokens ({insight.dollars(tokens, rate)})")
+        text.append("Gauge: avoided input divided by avoided plus actual uncached input.")
         if line := insight.saved_line(self.agent):
             text.append(line)
         text.append(f"OpenAI doesn't publish how tokens map to plan limits. Manage usage: {USAGE_URL}")
@@ -325,8 +342,38 @@ class App:
         modes = list(MODES)
         self.set_mode(modes[(modes.index(self.mode) + 1) % len(modes)])
 
+    def do_access(self, rest):
+        current = "full" if self.ui.no_sandbox else "sandbox"
+        choice = rest or self.ui.pick("Project access", list(ACCESS.items()), current)
+        if choice is None:
+            self.ui.info(f"Access: {current} in auto mode. Use /access sandbox or /access full.")
+            return
+        if not choice:
+            return
+        if choice not in ACCESS:
+            raise ValueError("Use /access sandbox or /access full.")
+        full = choice == "full"
+        if full and not self.ui.confirm(
+                f"Enable full access now and for future interactive chats in {self.root}? "
+                "Auto mode will run commands and checks with your files, credentials and network without asking. "
+                "Only allow this for a trusted project.", key=None, auto=False)[0]:
+            return
+        saved = Config.load()
+        roots = [p for p in saved.full_access_projects if p != str(self.root)]
+        if full:
+            roots.append(str(self.root))
+        saved.full_access_projects = roots
+        saved.save("full_access_projects")
+        self.config.full_access_projects = roots
+        self.ui.no_sandbox = full
+        if full and not self.agent.tools.planning:
+            self.set_mode("auto")
+        self.agent.refresh_access()
+        self.ui.info(f"Saved for this project: {choice} access in auto mode. Current mode: {self.mode}.")
+
     def do_mode(self, rest):
-        rest = rest or self.ui.pick("Mode", [(mode, about) for mode, (_, about) in MODES.items()], self.mode)
+        modes = MODES | {"auto": FULL_MODE} if self.ui.no_sandbox else MODES
+        rest = rest or self.ui.pick("Mode", [(mode, about) for mode, (_, about) in modes.items()], self.mode)
         if rest == "":
             return
         if rest:
@@ -339,8 +386,8 @@ class App:
                 self.config.mode = mode
                 self.config.save("mode")
             self.set_mode(mode)
-        name, about = MODES[self.mode]
-        if self.mode == "auto" and sandbox.missing():
+        name, about = modes[self.mode]
+        if self.mode == "auto" and not self.ui.no_sandbox and sandbox.missing():
             about = "edits files; there is no sandbox here, so it asks before each command"
         self.ui.info(f"{name}: {about}.")
 
@@ -372,6 +419,8 @@ class App:
             write_atomic(path, rest.encode())
         check = self.agent.check_command
         how = "There is no sandbox here, so xeode asks each time." if sandbox.missing() else "It runs in the sandbox without asking, and without network access."
+        if self.ui.no_sandbox:
+            how = "In auto mode it runs without a sandbox, with your permissions."
         self.ui.info(f"After edits: {check}\n{how}" if check else "No automatic check. Set one with, for example, /check pytest -q")
 
     def do_map(self, rest):
@@ -734,7 +783,7 @@ class App:
             parts[2] += f", budget {agent.spent.fresh * 100 // budget}%"
         width = shutil.get_terminal_size().columns
         if self.mode != "ask":
-            parts.insert(0, f"{self.mode.upper()} MODE")
+            parts.insert(0, "FULL ACCESS" if agent.tools.unrestricted else f"{self.mode.upper()} MODE")
         while len(" " + " | ".join(parts)) > width and len(parts) > 1:
             parts.pop(-2)  # the mode always stays
         return " " + " | ".join(parts)
@@ -743,7 +792,11 @@ class App:
         """Run one turn, then say what it used. Returns whether it finished."""
         before, kept, began = self.agent.spent, insight.saved(self.agent), time.monotonic()
         self.ui.waiting_since = began
-        done = self.ask(text, action)
+        self.in_turn = action is None
+        try:
+            done = self.ask(text, action)
+        finally:
+            self.in_turn = False
         if self.agent.spent.requests > before.requests:
             self.ui.summary(f"{insight.receipt(self.agent, before, kept)}, {time.monotonic() - began:.0f}s")
         if done and not action and self.agent.tools.planning:
@@ -899,8 +952,12 @@ def unfit_for_windows(root: Path, printing: bool) -> str:
     return ""
 
 
+def restore_access(ui: Terminal, config: Config, root: Path) -> None:
+    if ui.interactive and str(root) in config.full_access_projects:
+        ui.no_sandbox = ui.auto = True
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="xeode", description="A token-frugal coding agent for your ChatGPT plan.")
+    parser = argparse.ArgumentParser(prog="xeode", description="A token-frugal coding agent for your ChatGPT plan.", allow_abbrev=False)
     parser.add_argument("action", nargs="?", choices=["3d", "login", "logout", "models", "probe"],
                         help="leave out to start working in this folder; 3d PROMPT designs a 3D model")
     parser.add_argument("text", nargs="*", metavar="PROMPT", help="with 3d: what to design")
@@ -910,6 +967,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--auto", action="store_true",
                         help="don't ask before project edits and sandboxed commands (the network and MCP servers still ask)")
     parser.add_argument("--plain", action="store_true", help="scroll in the terminal instead of filling it")
+    parser.add_argument("--no-sandbox", action="store_true",
+                        help="start in auto mode with your full shell permissions, network and credentials; trusted projects only")
     parser.add_argument("--new", action="store_true", help="with login: add another account")
     parser.add_argument("--model", help="use this model for this run")
     parser.add_argument("--effort", choices=EFFORTS, help="use this effort for this run")
@@ -925,8 +984,9 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.load()
     if config.mode not in ("ask", "auto"):
         parser.error(f"{Config.path()}: mode should be \"ask\" or \"auto\"")
-    auto = args.auto or config.mode == "auto" and not args.print
+    auto = args.no_sandbox or args.auto or config.mode == "auto" and not args.print
     ui = Terminal(auto=auto, interactive=False if args.print else None)
+    ui.no_sandbox = args.no_sandbox
     ui.use_theme(config.theme)
     ui.alerts, ui.alert_after = config.alerts, config.alert_after
     http = httpx.Client(timeout=httpx.Timeout(30, read=300), headers={"User-Agent": f"xeode/{__version__}"})
@@ -970,12 +1030,17 @@ def main(argv: list[str] | None = None) -> int:
         if full:
             from .screen import Screen
             ui = Screen(auto=auto)
+            ui.no_sandbox = args.no_sandbox
             ui.use_theme(config.theme)
             ui.alerts, ui.alert_after = config.alerts, config.alert_after
+        if not args.auto and args.print is None:
+            restore_access(ui, config, root)
         app = started = App(client, config, ui, root)
         app.first = f"/3d {' '.join(args.text)}" if args.text else ""
         recent = Session.recent(root, 1) if args.last else []
         app.open(recent[0][0] if recent else None)
+        if ui.no_sandbox:
+            ui.warn("Sandbox disabled in auto mode. Commands can access your files, credentials and network without asking.")
         if recent and args.model:
             app.agent.set_model(args.model)
         if recent and args.effort:

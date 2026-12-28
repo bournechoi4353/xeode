@@ -3,6 +3,7 @@
     python3 benchmarks/run.py                      every job, three times with each tool
     python3 benchmarks/run.py --jobs sql --runs 1  a small part of it
     python3 benchmarks/run.py --report FILE...     the table of finished runs
+    python3 benchmarks/run.py --checkpoints JOB KEPT_FOLDER   replay a kept xeode run offline
 
 Both tools have to be signed in. The runs use your ChatGPT plan, so it asks before it starts. README.md has the details.
 """
@@ -98,6 +99,41 @@ def check(job: str, project: Path, python: Path) -> dict:
     result["failed"] = [text.replace(f"{project.parent}/", "") for text in result["failed"]]  # where it lay says nothing
     return result
 
+
+def checkpoints(job: str, folder: Path):
+    """Evaluate complete tool edits in fresh projects, never in the live agent or its final checkout."""
+    import hashlib
+    import itertools
+    if job not in JOBS or not (CACHE / f"python-{platform.python_version()}" / "ready").is_file() or (
+            JOBS[job] and not (CACHE / job / "ready").is_file()):
+        raise ValueError("unknown job or missing offline benchmark cache")
+    log, = (folder / "home").glob("**/sessions/*/journal.jsonl")
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    if any(not e.get("batch") or "path" not in e for e in entries):
+        raise ValueError("need a batched journal without undo/redo")
+    states = {}
+    for number, (_, group) in enumerate(itertools.groupby(entries, lambda e: e["batch"]), 1):
+        for entry in group:
+            states[entry["path"]] = entry["after"]
+        with tempfile.TemporaryDirectory() as tmp:
+            project, python = prepare(job, Path(tmp).resolve())
+            for name, state in sorted(states.items(), key=lambda pair: bool(pair[1]["blob"])):
+                path = project / name
+                if not name or Path(name).is_absolute() or any(p in ("..", ".git") for p in Path(name).parts) or path.resolve() != path:
+                    raise ValueError("unsafe checkpoint path")
+                blob = state["blob"]
+                if not blob:
+                    path.unlink(missing_ok=True)
+                    continue
+                if state["mode"] & ~0o777 or len(blob) != 64 or any(c not in "0123456789abcdef" for c in blob):
+                    raise ValueError("unsupported checkpoint state")
+                data = (log.parent / "blobs" / blob).read_bytes()
+                if hashlib.sha256(data).hexdigest() != blob:
+                    raise ValueError("corrupt checkpoint")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(state["mode"])
+            yield {"checkpoint": number, **check(job, project, python)}
 
 def added(project: Path) -> dict:
     """How much text a run added to its project."""
@@ -265,12 +301,17 @@ def main() -> None:
     parser.add_argument("--yes", action="store_true", help="don't ask before starting")
     parser.add_argument("--report", nargs="+", metavar="FILE", help="only show the table of these results")
     parser.add_argument("--check", nargs=2, metavar=("JOB", "FOLDER"), help="only run a job's checks on a project")
+    parser.add_argument("--checkpoints", nargs=2, metavar=("JOB", "KEPT_FOLDER"), help="offline checks after each recorded xeode edit")
     args = parser.parse_args()
     rates = tuple(map(float, args.rates.split(","))) if args.rates else None
     if args.report:
         return print(report([json.loads(line) for file in args.report for line in Path(file).read_text().splitlines()], rates))
     if sys.version_info < (3, 12):
         sys.exit("This needs Python 3.12 or newer.")
+    if args.checkpoints:
+        for result in checkpoints(args.checkpoints[0], Path(args.checkpoints[1])):
+            print(json.dumps(result))
+        return
     if args.check:
         with tempfile.TemporaryDirectory() as folder:
             project, python = prepare(args.check[0], Path(folder).resolve())

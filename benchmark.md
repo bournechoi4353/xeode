@@ -1,6 +1,65 @@
 # Benchmarks
 
+## DeepSWE v1.1 — latest 20-task run
+
+Xeode solved **18/20** tasks versus **16/20** for Codex. Xeode used **4.0% less uncached input**, **40.1% fewer estimated credits** overall and **46.8% fewer credits per solve**, including failed attempts. Most of the credit difference came from sending fewer cached tokens.
+
+| Metric | Codex | Xeode |
+|---|---:|---:|
+| Tasks solved | 16/20 (80%) | 18/20 (90%) |
+| Uncached input tokens | 1,110,764 | 1,066,514 |
+| Cached input tokens | 45,189,797 | 12,091,334 |
+| Output tokens | 246,173 | 217,023 |
+| Estimated credits | 920.22 | 551.24 |
+| Estimated credits per solve | 57.51 | 30.62 |
+| Illustrative USD | $23.01 | $13.78 |
+| Illustrative USD per solve | $1.44 | $0.77 |
+
+Both agents solved 15 tasks. The other five are below. A solve requires passing every new and regression test.
+
+| Task | Codex | Xeode | Xeode new tests | Xeode regression tests |
+|---|---|---|---:|---:|
+| `eicrud-keyset-pagination-cursor` | Fail | Fail | 8/14 | 168/168 |
+| `igel-persist-feature-schema` | Fail | Pass | 24/24 | 2/2 |
+| `koota-deferred-mutation-buffer` | Fail | Pass | 71/71 | 128/128 |
+| `koota-query-predicates` | Pass | Fail | 41/43 | 172/172 |
+| `sqlfmt-create-table-ddl-formatting` | Fail | Pass | 32/32 | 1273/1273 |
+
+We compared [20 new Xeode runs](benchmarks/results/deepswe/full20b.jsonl) with the [20 earlier Codex runs](benchmarks/results/deepswe/fresh20.jsonl) on the same tasks. Both used `gpt-6.3-astra` at medium effort. We used these tasks during development. This is neither a held-out evaluation nor the full 113-task suite.
+
+Per million uncached input, cached input and output tokens, respectively, we estimated 200, 10 and 1,000 credits or an illustrative $5, $0.25 and $25. Neither estimate measures account charges. Percentages use unrounded totals.
+
+## DeepSWE v1.1 — six-task follow-up
+
+Xeode solved **6/6** tasks and Codex solved **5/6**. Xeode used **29.4% less uncached input** and **48.9% fewer estimated credits**. Including the failed Codex attempt, Xeode used **57.4% fewer credits per solve**.
+
+| Metric | Codex | Xeode |
+|---|---:|---:|
+| Uncached input tokens | 338,827 | 239,184 |
+| Cached input tokens | 14,617,166 | 3,569,232 |
+| Output tokens | 80,864 | 67,016 |
+| Estimated credits | 294.80 | 150.55 |
+| Estimated credits per solve | 58.96 | 25.09 |
+| Illustrative USD | $7.37 | $3.76 |
+
+The two input columns below count **uncached tokens**. A task passes only if all new and regression tests pass. Xeode passed 2,237 of 2,237 tests. Codex missed two new tests and two regression tests on `sqlfmt`.
+
+| Task | Codex input | Xeode input | Codex | Xeode |
+|---|---:|---:|---|---|
+| `mnamer-daemon-watch-lifecycle` | 31,163 | 29,601 | Pass | Pass |
+| `ytt-jsonpath-query-api` | 32,472 | 23,451 | Pass | Pass |
+| `boa-hierarchical-evaluation-cancellation` | 66,008 | 45,096 | Pass | Pass |
+| `valibot-recursive-schema-composition` | 67,613 | 54,120 | Pass | Pass |
+| `sqlfmt-create-table-ddl-formatting` | 67,296 | 34,624 | Fail | Pass |
+| `koota-query-predicates` | 74,275 | 52,292 | Pass | Pass |
+
+We compared one new Xeode run per task (`focus63`) with earlier Codex runs (`match63` for the first three rows, `fresh20` for the last three). Both used `gpt-6.3-astra` at medium effort. [All 12 grades and token counts](benchmarks/results/deepswe/focus63.jsonl). We selected these tasks to check token savings. Three overlap with the 20-task sample, so the results should not be pooled or treated as a score on all 113 tasks.
+
+We estimated credits at 200 per million uncached input tokens, 10 per million cached input tokens and 1,000 per million output tokens. The dollar example independently uses the sidebar defaults of $5, $0.25 and $25 per million, respectively. Neither estimate measures account deductions or subscription savings. Percentages use unrounded totals.
+
 ## DeepSWE v1.1 — 20-task smoke test
+
+The [README's 20-task comparison](README.md#earlier-20-task-comparison) uses a later Xeode run (18/20) against the same Codex baseline. The original paired run below is preserved separately.
 
 Xeode solved **17 of 20 tasks** and Codex solved **16**. Xeode used **20.67% fewer credits** overall and **25.34% fewer credits per solve**, counting the cost of unsuccessful runs too.
 

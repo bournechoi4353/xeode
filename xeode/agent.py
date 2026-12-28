@@ -6,7 +6,7 @@ import platform
 import re
 import time
 
-from . import codemap, mentions, record, sandbox, usage, windows
+from . import codemap, mentions, prompts, record, sandbox, usage, verification, windows
 from .api import ApiError, Client
 from .config import WINDOWS, Config
 from .context import AUTO, CALLS, Entry, item_tokens, message, pictures, result, text_of, typed
@@ -18,6 +18,7 @@ from .prompts import (CHECK_OFF, CHECK_ON, DESIGN_RULES, LEFT_OUT, MCP_HOW, MCP_
 from .servers import Servers
 from .session import Failures, Session, project_dir
 from .tools import Toolbox, ToolError
+from .work import Work
 
 CACHE_SECONDS = 30 * 60
 KEEP_USER_TOKENS = 2_000  # user messages carried word for word through a summary
@@ -43,6 +44,14 @@ OUTSIDE = re.compile(r"\b(?:network|offline|internet|declined?|push(?:ed|ing)?|l
 LEFT_OUT_MOST, LEFT_OUT_IDLE, LEFT_OUT_WRITTEN = 4, 3, 8_000
 ASKED = "?"  # in place of the names of MCP servers: the model knows how the user can connect one
 
+EDIT_REQUEST = re.compile(r"^\s*(?:(?:can|could|would) you )?(?:please )?"
+                          r"(?:implement|fix|add|change|update|modify|refactor|build|create|write|remove|replace|migrate|extend|repair)\b", re.I)
+EDIT_CLAIM = re.compile(r"^\s*(?:[-*# ]+)?(?:I(?:['’]ve| have)? )?(?:implemented|fixed|added|changed|updated|modified|refactored|"
+                        r"created|wrote|removed|replaced|patched|done|completed)\b", re.I)
+COMPLEX_EDIT = re.compile(r"\b(?:recursive|nested|concurren\w*|pagination|multi[- ](?:step|stage|level)|cross[- ]\w+|migration)\b", re.I)
+LOCAL_REQUEST = re.compile(r"\b(?:work on this|commit (?:everything|the changes)|implement|fix|modify|refactor)\b", re.I)
+UPSTREAM_GATE = re.compile(r"\b(?:maintainers?|contribut(?:ion|ing)|pull request)\b", re.I)
+
 
 class Stopped(Exception):
     """The turn paused for a reason the user should see."""
@@ -65,14 +74,27 @@ class Agent:
         self._warned = False
         self._mcp_problem = ""  # with the settings of MCP servers, as last shown
         self._checked = 0  # changes this turn that the automatic check has seen
+        self._level, self._phase = "medium", "work"
+        self._failures: dict[bytes, int] = {}
+        self.work = Work()
+        self._optimistic = self._complex = self._escalated = False
+        self._evidence = (-1, "")
         self.doing, self.pieces = "Working", Pieces(self)
         if not self.context.prefix:
             session.reset(self._prefix(), [])
+        else:
+            self.refresh_access()
         if "model" not in session.settings:  # new, or it was cut short while being created
             session.set(model=config.model, effort=config.effort,
                         budget=config.budget, agents=self._agents_hash())
 
     # -- fixed start of the context ---------------------------------------
+
+    def refresh_access(self) -> None:
+        prefix = self.context.prefix
+        old = prompts.SANDBOX_RULE if self.ui.no_sandbox else prompts.HOST_RULE
+        if old in text_of(prefix[0]) or text_of(prefix[0]) != self.rules:
+            self.session.set_prefix([self.kept(message("developer", self.rules)), *prefix[1:]])
 
     def _agents_text(self) -> str:
         try:
@@ -101,6 +123,8 @@ class Agent:
         there = [name for name in ("python", "python3") if (found := sandbox.which(name)) and not windows.is_offer(found)]
         python = ", python3 but no python" if there == ["python3"] else ", python but no python3" if WINDOWS and there == ["python"] else ""  # as on every new Mac, and PC
         shell = "; commands run in Git Bash and can read only this project and installed programs" if WINDOWS else ""
+        if WINDOWS and self.ui.no_sandbox:
+            shell = "; commands run in Git Bash"
         parts = [f"Project: {root.as_posix()}\nSystem: {platform.system()} {platform.machine()}{python}{shell}\n"
                  f"AGENTS.md files: {', '.join(where) or 'none'}" + (" (read one before changing files in its folder)" if others else "")]
         if self.small and all(p.name in (".git", ".DS_Store") for p in root.iterdir()):  # it would spend a step on finding that out
@@ -125,7 +149,7 @@ class Agent:
             parts.append("Approaches that already failed here:\n" + "\n".join(reversed(notes)))
         if self.config.map_tokens and (code := self.code_map(self.config.map_tokens)):
             parts.append("Code map, partial (file: names it defines):\n" + code)
-        return [message("developer", self.rules), self.kept(message("developer", "\n\n".join(parts)))]
+        return [self.kept(message("developer", self.rules)), self.kept(message("developer", "\n\n".join(parts)))]
 
     def kept(self, item: dict) -> dict:
         """Mark where a later context may differ from this one: up to there, it can start from the cache."""
@@ -164,6 +188,14 @@ class Agent:
             self.session.add([message("developer", PLAN_ON if self.tools.planning else PLAN_OFF)])
             self.session.set(plan_told=self.tools.planning)
         self._tell_servers(asked)
+        if (not self._optimistic and len(asked) >= 1500 and not self.tools.planning and not self.tools.designing
+                and (EDIT_REQUEST.match(asked) or LOCAL_REQUEST.search(asked))):
+            self._contracts()
+
+    def _contracts(self) -> None:
+        if not any(e.item.get("role") == "developer" and text_of(e.item) == prompts.CONTRACTS
+                   for e in self.context.entries):
+            self.session.add([message("developer", prompts.CONTRACTS)])
 
     def _tell_servers(self, asked: str) -> None:
         """Without MCP servers nothing is sent about them, unless the user speaks of them."""
@@ -196,7 +228,8 @@ class Agent:
 
     @property
     def rules(self) -> str:
-        return SMALL_RULES if self.small else RULES
+        rules = SMALL_RULES if self.small else RULES if self.config.optimistic else prompts.DETAILED_RULES
+        return rules.replace(prompts.SANDBOX_RULE, prompts.HOST_RULE) if self.ui.no_sandbox else rules
 
     @property
     def offered(self) -> list[dict]:
@@ -222,12 +255,13 @@ class Agent:
             "input": self.context.items(),
             "tools": self.offered,
             "parallel_tool_calls": True,
-            "reasoning": {"effort": settings["effort"]},
+            "reasoning": {"effort": self._level if settings["effort"] == "adaptive" else settings["effort"]},
             "text": {"verbosity": self._verbosity()},
         }
 
     def first_request(self, text: str) -> dict:
         """What a new chat would send for a message."""
+        self._start_work(text)
         self._tell(text)
         self.session.add([message("user", text), *mentions.attach(text, self.tools)], turn=1)
         return self.body()
@@ -236,8 +270,12 @@ class Agent:
         with self.ui.busy("Summarizing" if kind == "compact" else self.doing):
             reply = self.client.complete(body, on_text, self.ui.warn, session=self.session.id)
         usage.log(reply.usage, session=self.session.id, project=str(self.session.root),
-                  model=body["model"], kind=kind, turn=self.journal.turn)
+                  model=body["model"], kind=kind, turn=self.journal.turn,
+                  effort=body["reasoning"]["effort"], phase=self._phase if kind == "turn" else kind,
+                  tool_tokens=sum(e.tokens for e in self.context.entries[self.context.cached:]
+                                  if e.item.get("type") in CALLS.values()))
         self.spent += reply.usage
+        self.work.request(reply.usage, kind)
         return reply
 
     def set_effort(self, effort: str) -> None:
@@ -248,7 +286,7 @@ class Agent:
         before = self.rules
         self.session.set(model=model)
         if self.rules != before:  # this costs nothing, because each model has its own cache
-            self.session.set_prefix([message("developer", self.rules), *self.context.prefix[1:]])
+            self.session.set_prefix([self.kept(message("developer", self.rules)), *self.context.prefix[1:]])
 
     def _check_budget(self) -> None:
         budget = self.session.settings.get("budget") or 0
@@ -282,12 +320,77 @@ class Agent:
             self.tools.forget()  # attached files were read but never sent
             raise Stopped("Not sent. /new starts fresh, /compact shortens this session, /context shows what's large.")
 
+    def _start_work(self, text: str) -> None:
+        self.work = Work(text)
+        self._failures.clear()
+        self._phase = "work"
+        self._complex = bool(len(text) >= 1500 or COMPLEX_EDIT.search(text) or
+                             (self.work.checks and EDIT_REQUEST.match(text)))
+        self._optimistic = (self.config.optimistic and not self.small and not self.tools.designing
+                            and not self.tools.planning)
+        self._evidence = (-1, "")
+        self._escalated = False
+        simple = len(text) < 300 and not self._complex and not self.tools.designing and not self.tools.planning
+        self._level = "low" if simple else "medium"
+
+    def _retry(self) -> None:
+        self._phase = "retry"
+        if self._level == "low":
+            self._level = "medium"
+
+    def _record_test(self, result: str) -> None:
+        if result:
+            changes = self.journal.changes(self.journal.turn)
+            self.work.test(result, changes)
+            self._evidence = (changes, result)
+
+    def _review(self, reason):
+        hints = " ".join(self.work.checks)
+        return f"{prompts.REVIEW_EDIT} Evidence: {reason}." + (
+            f" Check relevant interactions not already covered: {hints}" if hints else "")
+
+    def _state(self):
+        at, result = self._evidence
+        if at != self.journal.changes(self.journal.turn):
+            result = ""
+        return self.work.state(self.journal.net_paths(self.journal.turn), result)
+
+    def _review_reason(self, states, *, required=True) -> str:
+        if not self._optimistic:
+            return "review required" if required else ""
+        changes = self.journal.changes(self.journal.turn)
+        fallback = ""
+        if self.check_command and self._checked != changes:
+            fallback = "configured check not confirmed"
+        elif self._escalated:
+            fallback = "review required"
+        at, result = self._evidence
+        if at != changes:
+            result = ""
+        if not required or fallback:
+            risk = verification.concern(self.journal, states, result, compatibility_only=True)
+            return risk or (fallback if required else "")
+        return verification.concern(self.journal, states, result)
+
+    def _escalate(self) -> None:
+        if self._optimistic and not self._escalated:
+            self._escalated = True
+            if self._complex:
+                self._contracts()
+
     def turn(self, text: str) -> str:
         """Handle one user message. Returns the final reply text."""
         self._check_budget()
         new = [message("user", text), *mentions.attach(text, self.tools)]
         self._confirm_cost(new)
         self.journal.begin_turn()
+        self._start_work(text)
+        try:
+            return self._work(text, new)
+        finally:
+            self.work.save(self.journal)
+
+    def _work(self, text, new):
         self._checked, self.doing, self.tools.refused = 0, "Working", False
         self.pieces.begin()
         if self.cold:
@@ -295,30 +398,111 @@ class Agent:
         self._tell(text)
         self.session.add(new, turn=self.journal.turn)
         question = text.rstrip().endswith("?")  # "I can't" may be the answer to it
+        request = text
+        attempted = external = recovered = reviewed = False
+        review_at = -1
         fixes = steps = asked = idle = there = written = 0
         while steps < max(self.config.max_steps, DESIGN_STEPS if self.tools.designing else 0):
             steps += 1
             self._check_budget()
-            if self.context.tokens(self.offered) > max(self._compact_after, self.compact_at):
+            if self._phase == "retry":
+                self._escalate()
+            remaining = self.config.max_steps - steps + 1
+            limit = max(self._compact_after, self.compact_at)
+            excess = self.context.tokens(self.offered) - limit
+            if not self.tools.designing and (batch := self.context.sweep(excess > 0, remaining)) and (
+                    sum(e.tokens - 100 for e in batch) > excess):
+                self.session.archive(batch)
+                self.tools.forget()
+            if self.context.tokens(self.offered) > limit:
                 self.compact(working=True)
+            if (remaining > 3 and not (self.tools.designing or self.tools.planning or self.tools.refused)
+                    and (attempted or EDIT_REQUEST.match(request) or self.work.first_edit)
+                    and (advice := self.work.adapt())):
+                self._complex = True
+                self.session.add([message("user", f"{AUTO} {advice}\n{self._state()}")])
+            if not self.tools.designing and self.config.max_steps >= 12 and remaining == 1:
+                self.session.add([message("developer", "Last call. Give a final answer now without tools. State what "
+                                          "actually changed, what passed, and any failures or unfinished work.")])
+            elif not self.tools.designing and self.config.max_steps >= 12 and remaining in (10, 3):
+                self.session.add([message("developer", f"{remaining} model calls left including this one. "
+                                          "Prioritize outstanding requirements, batch checks, and reserve a call for "
+                                          "the final answer. Avoid speculative extra work. Report any gaps honestly.")])
             reply = self._request()
             written += reply.usage.output
             calls = [item for item in reply.items if item.get("type") in CALLS]
+            attempted |= any(call.get("name") == "patch" for call in calls)
+            external |= any(call.get("name") == "mcp" for call in calls)
             text = self._run_calls(calls) if calls else reply.text
+            # Only branch from a complete exchange, never from unanswered tool calls.
+            self.ui.side_questions()
             if calls and not text:
+                mechanical = (self._optimistic and self._phase == "work" and not self._escalated
+                              and not self.tools.designing and not self.tools.planning
+                              and (self.tools.patch_checked or self.tools.test_result == "passed"))
+                if mechanical:
+                    self._level = "low"
+                elif self._level == "low" and (steps >= 2 or self.tools.designing or len(calls) >= 4):
+                    self._level = "medium"
+                # Combine review with an already necessary follow-up instead of reopening a finished turn.
+                if ((self._complex or self._optimistic) and review_at < 0 and not self.tools.refused and not self.tools.planning
+                        and not self.tools.designing and len(calls) == 1
+                        and (self.tools.patch_checked or (self._optimistic and not self._complex
+                             and calls[0].get("name") == "patch" and not self.tools.failed))
+                        and steps + 3 < self.config.max_steps
+                        and (reason := self._review_reason(self.journal.net_states(self.journal.turn), required=self._complex))):
+                    self._escalate()
+                    review_at = self.journal.changes(self.journal.turn)
+                    self._phase = "review"
+                    self._level = "medium" if reason.startswith("Removed public names:") else "low"
+                    self.session.add([message("developer", self._review(reason))])
                 if self.pieces.handed(self.context.entries[-len(calls):]):
                     steps = 0
                 continue
             problem = self._auto_check()
             if not problem:
+                left_out = self._left_out(text)
+                if not (self.tools.planning or self.tools.designing or self.tools.refused
+                        or text.rstrip().endswith("?") or left_out):
+                    paths = self.journal.net_states(self.journal.turn)
+                    expected = not external and EDIT_REQUEST.match(request) and not sandbox.wants_tmp(request)
+                    claimed = EDIT_CLAIM.match(text)
+                    upstream = (not external and not question and LOCAL_REQUEST.search(request)
+                                and UPSTREAM_GATE.search(text) and not sandbox.wants_tmp(request))
+                    if not paths and not self.journal.unsaved and (
+                            upstream or (attempted or expected) and claimed or
+                            expected and not (question or OUTSIDE.search(text) or GAVE_UP.search(text))):
+                        if not recovered and steps < self.config.max_steps:
+                            recovered = True
+                            self._retry()
+                            self.ui.activity("checking why no project edit was recorded")
+                            guidance = prompts.LOCAL_WORK if upstream else prompts.EMPTY_EDIT
+                            self.session.add([message("user", f"{AUTO} {guidance}")])
+                            continue
+                        if claimed:
+                            self.ui.warn("No net project edit was recorded. Verify the reported change.")
+                    elif (paths and not reviewed and steps + 3 < self.config.max_steps
+                          and review_at != self.journal.changes(self.journal.turn)
+                          and (reason := self._review_reason(paths, required=(
+                              len(paths) >= 4 or self._complex or self._evidence[1] in (
+                                  "skipped, missing or failed tests", "test failure"))))):
+                        self._escalate()
+                        reviewed = True
+                        self._phase = "review"
+                        if self._level == "low":
+                            self._level = "medium"
+                        self.ui.activity("reviewing the change against the requested behaviors")
+                        self.session.add([message("user", f"{AUTO} {self._review(reason)}")])
+                        continue
                 if calls:
                     self.ui.stream(text)
                     self.ui.end_stream()
                 before, there = there, self.journal.changes(self.journal.turn)
                 idle = 0 if there > before else idle + 1
-                if (there or not question) and self._left_out(text):
+                if (there or not question) and left_out:
                     if asked < LEFT_OUT_MOST and idle <= LEFT_OUT_IDLE and written < LEFT_OUT_WRITTEN:
                         asked += 1
+                        self._retry()
                         self.ui.activity("that isn't all that was asked for, so xeode asks for the rest")
                         if idle and not calls:
                             self._ask_again(reply)
@@ -334,6 +518,7 @@ class Agent:
                 self.ui.warn("The check still fails. Say continue to keep trying.")
                 return text
             fixes += 1
+            self._retry()
             self.session.add([message("user", problem)])
         raise Stopped(f"Paused after {steps} steps. Say continue to keep going.")
 
@@ -384,6 +569,7 @@ class Agent:
             self.ui.warn(f"Couldn't run the check: {e}")
             return ""
         self._checked = self.journal.changes(self.journal.turn)
+        self._record_test(verification.test_result(command, status, output))
         if status in ("exit 0", "exit 141") and not shows_failures(output):  # 141: `| head` had seen enough
             return ""
         return f"{AUTO} The automatic check `{command}` failed. Fix the cause.\n{self.tools.trim(status, output)}"
@@ -440,7 +626,32 @@ class Agent:
                 self.session.add([result(c, "stopped by the user") for c in calls[i:]])
                 raise
             closing = self.tools.closing if len(calls) == 1 else ""
-            self.session.add([result(call, output, self.tools.shown)], **({"closing": closing} if closing else {}))
+            self._record_test(self.tools.test_result)
+            if (call["name"].rsplit(".", 1)[-1] in ("run", "patch", "read", "search")
+                    and not self.tools.refused and not self.tools.designing and not self.tools.planning):
+                if self.tools.failed or output.startswith("error:"):
+                    self._retry()
+                    # A matching command alone is not a loop: tests are expected to run again after edits.
+                    cause = verification.failure_key(call, self.tools.failure_detail or output)
+                    fingerprint = hashlib.sha256(str(cause).encode("utf-8", "replace")).digest()
+                    self.work.repeated_failures += int(bool(self.work.failures[fingerprint]))
+                    self.work.failures[fingerprint] += 1
+                    key = hashlib.sha256(f"{self.journal.changes(self.journal.turn)}:{cause}".encode(
+                        "utf-8", "replace")).digest()
+                    count = self._failures[key] = self._failures.get(key, 0) + 1
+                    if count == 2:
+                        self._level = "high"
+                        output += ("\n[xeode: repeated failure without a project edit. Inspect the first cause or "
+                                   "isolate a smaller failing case before retrying. Respect all access restrictions.]")
+                    elif count >= 3:
+                        output += "\n[xeode: stop repeating this failing action; change approach or report the blocker.]"
+                elif call.get("name") == "patch":
+                    self._failures.clear()
+                    self._level = "medium"
+                    self._phase = "work"
+            response = result(call, output, self.tools.shown)
+            self.work.call(call, response, self.tools)
+            self.session.add([response], **({"closing": closing} if closing else {}))
         return closing
 
     # -- compaction -------------------------------------------------------
@@ -477,7 +688,10 @@ class Agent:
             return False
         before = self.context.tokens(self.offered)
         body = self.body() | {"tool_choice": "none", "reasoning": {"effort": "low"}}
-        body["input"] = body["input"] + [message("user", SUMMARY_REQUEST)]
+        instruction = SUMMARY_REQUEST
+        if working and (self.work.modes or self._complex):
+            instruction += "\nSeparate verified behaviors, unresolved interactions and rejected approaches. Preserve the evidence for each decision."
+        body["input"] = body["input"] + [message("user", instruction)]
         try:
             summary = self._send(body, "compact").text.strip()
         except ApiError as e:
@@ -498,6 +712,8 @@ class Agent:
         return True
 
     def _carry_over(self, summary: str, working: bool) -> str:
+        if working and (self.work.modes or self._complex):
+            summary += "\n" + self._state()
         entries = self.context.entries
         users, budget = [], KEEP_USER_TOKENS
         for entry in reversed(entries):

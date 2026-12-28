@@ -72,6 +72,7 @@ class Journal:
         self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.log = directory / "journal.jsonl"
         self.unsaved: set[str] = set()  # what git couldn't save, so nobody knows whether a command changed it
+        self.batch = ""
         self.look()
         self.turn = max((e["turn"] for e in self._entries()), default=0)
 
@@ -122,7 +123,7 @@ class Journal:
         return State(self.put(path.read_bytes()), path.stat().st_mode & 0o777)
 
     def record(self, path: str, before: State, after: State) -> None:
-        self._append({"turn": self.turn, "path": path, "before": vars(before), "after": vars(after)})
+        self._append({"turn": self.turn, "path": path, "before": vars(before), "after": vars(after), "batch": self.batch})
 
     # -- git --------------------------------------------------------------
     # On Windows a start of git takes about 40 ms, so there are as few as possible around each command.
@@ -287,6 +288,19 @@ class Journal:
 
     def changes(self, turn: int) -> int:
         return sum(1 for e in self._entries() if "path" in e and e["turn"] == turn)
+
+    def net_paths(self, turn: int) -> set[str]:
+        """Compare the first and last recorded states, not the user's pre-existing git diff."""
+        return set(self.net_states(turn))
+
+    def net_states(self, turn: int) -> dict[str, tuple[State, State]]:
+        before, after = {}, {}
+        for entry in self._entries():
+            if "path" in entry and entry["turn"] == turn:
+                path = entry["path"]
+                before.setdefault(path, entry["before"])
+                after[path] = entry["after"]
+        return {path: (State(**before[path]), State(**after[path])) for path in before if before[path] != after[path]}
 
     def changed_since(self, turn: int) -> bool:
         return any(t >= turn for t in self._turns()[0])

@@ -58,7 +58,8 @@ PAUSE = 1.5  # a question waits this long after the last key, so it doesn't cut 
 
 HINTS = "Enter send   / commands   @ files   Shift-Tab mode   Tab chats   Ctrl-N new"
 HELP = """
-Enter          send, or queue the message while xeode is working
+Enter          send, or ask on the side at the next step while xeode is working
+Ctrl-T         send as a regular task after the current work
 Ctrl-J         new line in your message
 Esc, Ctrl-C    stop the current work
 Tab            go to the chat list: type to search, Enter opens, Ctrl-X deletes
@@ -419,6 +420,9 @@ class Screen(Terminal):
             budget = agent.session.settings.get("budget") or 0
             self.stats = {"used": agent.context.tokens(agent.offered), "limit": agent.compact_at,
                           "fresh": agent.spent.fresh, "cached": agent.spent.cached, "saved": insight.saved(agent),
+                          "uncached": max(0, agent.spent.input - agent.spent.cached),
+                          "total": agent.spent.input + agent.spent.output,
+                          "price": insight.usage_dollars(agent.spent, self.app.config),
                           "budget": agent.spent.fresh * 100 // budget if budget else None,
                           "model": agent.model, "effort": agent.session.settings["effort"]}
         self._refresh()
@@ -488,7 +492,13 @@ class Screen(Terminal):
         """Do the next job. Returns False to quit."""
         self.wake.wait(0.5)
         with self._lock:
-            job = self.jobs.popleft() if self.jobs else None
+            # Late side questions still belong to this turn, before any queued
+            # tasks or commands (which might even switch to another chat).
+            job = next((j for j in self.jobs if j[0] == "side"), None)
+            if job:
+                self.jobs.remove(job)
+            elif self.jobs:
+                job = self.jobs.popleft()
             if not self.jobs:
                 self.wake.clear()
         if job is None:
@@ -517,13 +527,17 @@ class Screen(Terminal):
 
     def _do(self, kind: str, value: str) -> bool:
         app = self.app
+        if kind == "side":  # arrived after the last checkpoint
+            self._answer_side(value)
+            return True
         if kind == "send":
             self._add(Block("user", safe(shown(value)).expandtabs(4)))
             return app.handle(value)
         if kind == "ask":  # from the 3D viewer
             self._add(Block("user", safe(value).expandtabs(4)))
             done = app.work(value)
-            said = next((b.text for b in reversed(self.blocks[self._seen:]) if b.kind in ("reply", "warn")), "")
+            said = next((b.text for b in reversed(self.blocks[self._seen:])
+                         if not b.side and b.kind in ("reply", "warn")), "")
             self.viewers.answered(value, said.split("\n\nChecked: `")[0], done)  # the command that was run means little in the page
         if kind == "command":
             self._clicked = True
@@ -545,6 +559,31 @@ class Screen(Terminal):
                 app.delete(value)
                 self.notify("Deleted")
         return True
+
+    def _answer_side(self, text: str) -> None:
+        from .agent import Stopped
+        start = len(self.blocks)
+        self._add(Block("user", "Side question · " + safe(text).expandtabs(4)))
+        try:
+            self.app.agent.side(text)
+        except (Stopped, ApiError, AuthError, OSError) as e:
+            self.warn(f"Side question: {e}")
+        except Exception as e:
+            self.warn(log_error(e))
+        finally:
+            for block in self.blocks[start:]:
+                block.side = True
+
+    def side_questions(self) -> None:
+        # Take only the current batch so more typing can't starve the main turn.
+        with self._lock:
+            batch = [job for job in self.jobs if job[0] == "side"]
+        for job in batch:
+            with self._lock:
+                if job not in self.jobs:  # Esc returned it to the editor
+                    return
+                self.jobs.remove(job)
+            self._answer_side(job[1])
 
     # -- shared -----------------------------------------------------------
 
@@ -582,8 +621,8 @@ class Screen(Terminal):
         return self.app.mode if self.app and self.app.agent else "ask"
 
     def _say_mode(self) -> None:
-        from .cli import MODES
-        name, about = MODES[self.mode]
+        from .cli import FULL_MODE, MODES
+        name, about = FULL_MODE if self.no_sandbox and self.mode == "auto" else MODES[self.mode]
         self.notify(f"{name}: {about}")
 
     def _set_auto(self, auto: bool) -> None:
@@ -608,7 +647,7 @@ class Screen(Terminal):
         if not self.working:
             return
         with self._lock:  # messages waiting their turn go back to the box instead of being sent
-            waiting = [value for kind, value in self.jobs if kind in ("send", "ask")]
+            waiting = [value for kind, value in self.jobs if kind in ("send", "ask", "side")]
             self.jobs.clear()
         if waiting:
             draft = self.question.draft if self.question else self.box.text
@@ -717,6 +756,8 @@ class Screen(Terminal):
         pad, room = self._column()
         labels = {"plan": [" Plan mode: files won't change ", " Plan mode "],
                   "auto": [" Auto mode: edits and sandboxed commands run without asking ", " Auto mode "]}.get(self.mode, [])
+        if self.no_sandbox and self.mode == "auto":
+            labels = [" Full access: commands run without a sandbox ", " Full access "]
         label = next((text for text in labels if len(text) < room - 3), "") if left == "╭" else ""
         return [[("", " " * pad), (self._edge_style, f"{left}─{label}" + "─" * (room - 3 - len(label)) + right)]]
 
@@ -725,6 +766,8 @@ class Screen(Terminal):
             return "Or type what to do instead" if self.question.note else ""
         if self.picking:
             return ""
+        if self.app.in_turn:
+            return "Ask on the side (Enter) or queue a task (Ctrl-T)"
         if self.working:
             return "Type your next message; it's sent when this finishes"
         return "Reply to change the plan, or /go to carry it out" if self.mode == "plan" and self.blocks \
@@ -816,7 +859,9 @@ class Screen(Terminal):
 
     def _draw_status(self, width: int, height: int) -> list:
         pad, room = self._column(width)
-        parts, waiting = [], [v for k, v in list(self.jobs) if k in ("send", "ask")]
+        jobs = list(self.jobs)
+        parts, waiting = [], [v for k, v in jobs if k in ("send", "ask")]
+        sides = [v for k, v in jobs if k == "side"]
         if self.question:
             parts = [("class:warn", "● Waiting for you")]
         elif self.working and not self.picking:
@@ -824,6 +869,8 @@ class Screen(Terminal):
             label = fit(self.label or "Working", max(10, room - 40), pad=False)
             parts = [("class:accent", FRAMES[int(seconds * 10) % len(FRAMES)]), ("class:dim", f" {label} "),
                      ("class:faint", f"{seconds:.0f}s  "), ("class:button", "Ctrl-C stops" if self.app.config.vim else "Esc stops", self.stop)]
+        if sides:
+            parts.append(("class:accent", f"   Side question next: {fit(one_line(sides[0]), 30, pad=False)}"))
         if waiting:
             parts.append(("class:dim", f"   {len(waiting)} queued: {fit(one_line(waiting[0]), 30, pad=False)}"))
         if self.top is not None:
@@ -878,11 +925,21 @@ class Screen(Terminal):
     def _draw_hints(self, width: int, height: int) -> list:
         pad, room = self._column(width)
         stats = self.stats
-        right = "" if self._side() or not stats else f"{short(stats['used'])} context   Using ChatGPT plan"
+        right = ""
+        if not self._side() and stats:
+            totals = f"{self._savings()}   {self._spent()}"
+            context = f"   {short(stats['used'])} context"
+            if len(totals + context) <= room - 2:
+                right = totals + context
+            elif len(totals) <= room - 2:
+                right = totals
+            else:
+                right = fit(f"Used ~{stats['price']}  Saved ~{self._saved_price()}", room - 2, pad=False)
         if self.notice:
             left = [("class:accent", fit(self.notice, room - len(right) - 2))]
         else:
-            hints = ("Type to search   ↑↓ Enter open   Ctrl-X delete   Esc back" if self.listing else HINTS).split("   ")
+            hints = ("Type to search   ↑↓ Enter open   Ctrl-X delete   Esc back" if self.listing else
+                     "Enter ask on side   Ctrl-T queue task" if self.app.in_turn and not self.question else HINTS).split("   ")
             while hints and width_of("   ".join(hints)) > room - len(right) - 2:
                 hints.pop()
             left = [("class:faint", fit("   ".join(hints), max(0, room - len(right) - 2)))]
@@ -918,7 +975,7 @@ class Screen(Terminal):
                 []]
         foot = [[], *self._usage(width)]
         if height < len(head) + len(foot) + 4:
-            foot = []
+            foot = self._gauge(width)[:max(0, height - len(head) - 4)]
         room = max(1, height - len(head) - len(foot))
         found, listed = self._found(), self._side_rows()
         self.cursor = max(0, min(self.cursor, len(found) - 1))
@@ -944,6 +1001,35 @@ class Screen(Terminal):
         rows += [[]] * (room - len(rows))
         return [[*row, ("", " " * (width - sum(width_of(p[1]) for p in row)))] for row in [*head, *rows, *foot]]
 
+    def _spent(self) -> str:
+        return f"Used {short(self.stats['total'])} · est. {self.stats['price']}"
+
+    def _saved_price(self) -> str:
+        return insight.dollars(self.stats["saved"], self.app.config.input_cents_per_million)
+
+    def _savings(self) -> str:
+        return f"Saved {short(self.stats['saved'])} · est. {self._saved_price()}"
+
+    def _gauge(self, width: int) -> list:
+        if not self.stats:
+            return []
+        from .cli import bar
+        saved = self.stats["saved"]
+        total = saved + self.stats["uncached"]
+        percent = saved * 100 // total if total else 0
+        gauge = bar(saved, total, max(0, min(12, width - 17)))
+        def action():
+            self._queue_command("/cost")
+
+        def label(text):
+            if len(text) > width - 3:
+                text = text.replace(" · est. ", " ~")
+            return fit("  " + text, width - 1)
+
+        return [[("class:accent class:strong", label(self._savings()), action)],
+                [("class:strong", label(self._spent()), action)],
+                [("class:accent", fit(f"  {gauge} {percent}% avoided", width - 1), action)]]
+
     def _usage(self, width: int) -> list:
         stats = self.stats
         if not stats:
@@ -956,7 +1042,7 @@ class Screen(Terminal):
                 [("class:dim", fit(spent, width - 1))]]
         if stats["budget"] is not None:
             rows.append([("class:warn" if stats["budget"] >= 80 else "class:dim", f"  {stats['budget']}% of budget")])
-        return [*rows, [("class:dim", "  Using ChatGPT plan  "),
+        return [*rows, *self._gauge(width), [("class:dim", "  Using ChatGPT plan  "),
                         ("class:button", "/cost", lambda: self._queue_command("/cost"))], []]
 
     def _open(self, chat: str) -> None:
@@ -1086,12 +1172,18 @@ class Screen(Terminal):
         if ready:
             self._send()
 
-    def _send(self) -> None:
+    def _send(self, *, task: bool = False) -> None:
         text = self.box.text.strip()
         if text:
             self.box.append_to_history()
             self.box.reset()
             self.items, self.span = [], None
+            if self.app.in_turn and not task:
+                if not text.startswith(("/", "!")):
+                    return self._queue("side", text)
+                words = text.split(None, 1)
+                if words[0] == "/btw" and len(words) == 2:
+                    return self._queue("side", words[1])
             self._queue("send", text)
 
     def _settled(self) -> bool:
@@ -1214,6 +1306,8 @@ class Screen(Terminal):
 
         # The message box
         on("enter", when=~listing)(self._submit)
+        on("c-t", when=~listing & ~picking & Condition(lambda: self.working and not self.question))(
+            lambda: self._send(task=True))
         for name in ("c-j", "escape enter"):
             on(name, when=~listing & ~picking)(lambda: self.box.insert_text("\n"))
 

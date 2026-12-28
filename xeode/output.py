@@ -71,6 +71,44 @@ def clean(text: str) -> str:
     return "\n".join(out).strip("\n")
 
 
+def fold_blocks(text: str) -> str:
+    """Fold adjacent identical multi-line log blocks, without guessing at variable fields."""
+    if len(text) < 400:
+        return text
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        for size in range(2, min(12, (len(lines) - i) // 3) + 1):
+            if lines[i] != lines[i + size]:
+                continue
+            block = lines[i:i + size]
+            end = i + size
+            while lines[end:end + size] == block:
+                end += size
+            if end - i >= 3 * size and len("\n".join(lines[i + size:end])) > 60:
+                out.extend(block)
+                out.append(f"[previous {size} lines repeated {(end - i) // size - 1} more times]")
+                i = end
+                break
+        else:
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out)
+
+
+_PASS = re.compile(r"^(?:\S+::.+ PASSED(?:\s+\[\s*\d+%\])?|[.s]+(?:\s+\[\s*\d+%\])?|test .+ \.\.\. ok|PASS\s+\S+"
+                   r"|\s*--- PASS: \S+ \([\d.]+s\)|\s*=== (?:RUN|PAUSE|CONT)\s+\S+"
+                   r"|\s*[✓✔] .+ \(\d+ ms\)|\s*ok \d+ - .+)$")
+_SUMMARY = re.compile(r"(?:\b\d+ passed\b|^test result: ok\.|^Ran \d+ tests? in |^ok\s+\S+\s+[\d.]+s\b|^# pass [1-9])", re.M)
+
+def quiet_tests(text: str) -> str:
+    """Filter only recognized success chatter; keep warnings, summaries and other commands."""
+    if len(text) < 400 or not _SUMMARY.search(text):
+        return text
+    kept = [line for line in text.split("\n") if not _PASS.fullmatch(line)]
+    short = "\n".join(kept)
+    return short if len(text) - len(short) > 200 else text
+
 def shows_failures(text: str) -> bool:
     """Whether a test run says that tests failed. The exit code doesn't always: `pytest; echo done` ends with 0."""
     return bool(TESTS_FAILED.search(clean(text)))

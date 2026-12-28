@@ -1,0 +1,12 @@
+{"task": "mnamer-daemon-watch-lifecycle", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [51, 51], "p2p": [319, 319], "input": 367387, "cached": 337786, "output": 10761}
+{"task": "ytt-jsonpath-query-api", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [103, 103], "p2p": [1, 1], "input": 224266, "cached": 200815, "output": 9012}
+{"task": "boa-hierarchical-evaluation-cancellation", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [17, 17], "p2p": [7, 7], "input": 696279, "cached": 651183, "output": 10128}
+{"task": "valibot-recursive-schema-composition", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [10, 10], "p2p": [209, 209], "input": 1237274, "cached": 1183154, "output": 16042}
+{"task": "sqlfmt-create-table-ddl-formatting", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [32, 32], "p2p": [1273, 1273], "input": 479142, "cached": 444518, "output": 9614}
+{"task": "koota-query-predicates", "tool": "xeode", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [43, 43], "p2p": [172, 172], "input": 804068, "cached": 751776, "output": 11459}
+{"task": "mnamer-daemon-watch-lifecycle", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [51, 51], "p2p": [319, 319], "input": 999860, "cached": 968697, "output": 9006}
+{"task": "ytt-jsonpath-query-api", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [103, 103], "p2p": [1, 1], "input": 1161292, "cached": 1128820, "output": 11142}
+{"task": "boa-hierarchical-evaluation-cancellation", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [17, 17], "p2p": [7, 7], "input": 3816246, "cached": 3750238, "output": 13808}
+{"task": "koota-query-predicates", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [43, 43], "p2p": [172, 172], "input": 2793475, "cached": 2719200, "output": 14507}
+{"task": "valibot-recursive-schema-composition", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 1, "f2p": [10, 10], "p2p": [209, 209], "input": 4172571, "cached": 4104958, "output": 16478}
+{"task": "sqlfmt-create-table-ddl-formatting", "tool": "codex", "model": "gpt-6.3-astra", "effort": "medium", "solved": 0, "f2p": [30, 32], "p2p": [1271, 1273], "input": 2012549, "cached": 1945253, "output": 15923}

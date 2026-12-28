@@ -283,6 +283,7 @@ class Block:
     open: bool = False  # show all of it
     entry: int = 0  # the first context entry it came from
     _made: tuple = ()
+    side: bool = False  # not part of the response to a viewer
 
     def lines(self, width: int, toggle=None) -> list[Line]:
         key = (width, self.text, len(self.rows), self.open)

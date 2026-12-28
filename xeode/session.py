@@ -43,6 +43,33 @@ def _jsonl(path: Path) -> list[dict]:
 def saved_events(path: Path) -> list[dict]:
     return _jsonl(path)
 
+def saved_totals(root: Path) -> tuple[int, int]:
+    """Project and overall totals for /cost. Each saved event replaces the previous counts."""
+    project = project_dir(root) / "sessions"
+    local = overall = 0
+    for path in (home() / "projects").glob("*/sessions/*/events.jsonl"):
+        count = 0
+        try:
+            with path.open("rb") as events:
+                for line in events:
+                    if b'"saved"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(event, dict) and event.get("e") == "set":
+                        values = event.get("values")
+                        counts = values.get("saved") if isinstance(values, dict) else None
+                        if isinstance(counts, dict) and all(type(n) is int and n >= 0 for n in counts.values()):
+                            count = sum(counts.values())
+        except OSError:
+            continue
+        overall += count
+        if path.parent.parent == project:
+            local += count
+    return local, overall
+
 
 @dataclass
 class Chat:
@@ -128,6 +155,8 @@ class Session:
             if event.get("measured"):
                 context.measured(event["measured"])
                 self.last_reply = event["ts"]
+        elif kind == "archive":
+            context.archive(event["cards"])
         elif kind == "set":
             if event["values"].get("model", self.settings.get("model")) != self.settings.get("model"):
                 context.cached = 0  # each model has its own cache
@@ -178,6 +207,16 @@ class Session:
         if tokens > 0:
             totals = self.settings.get("saved", {})
             self.set(saved=totals | {kind: totals.get(kind, 0) + tokens})
+
+    def archive(self, entries: list[Entry]) -> None:
+        cards = {}
+        before = sum(e.tokens for e in entries)
+        for entry in entries:
+            text = text_of(entry.item)
+            path = self.save_output(text)
+            cards[str(entry.id)] = f"[archived {text.count(chr(10)) + 1} lines; read {path}] {entry.label[:65]}"
+        self._write({"e": "archive", "cards": cards})
+        self.saved("archived", before - sum(e.tokens for e in entries))
 
     # -- saved output -----------------------------------------------------
 

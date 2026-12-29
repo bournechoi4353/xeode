@@ -127,10 +127,16 @@ def _function(name: str, description: str, required: list[str], **properties) ->
 _text, _number = {"type": "string"}, {"type": "integer"}
 
 SPAWN_AGENTS = _function(
-    "spawn_agents", "When the user asks for agents, use this tool directly. Start 1-4 independent read-only "
-    "research agents in parallel and return their reports. Give each a self-contained task in one batch. "
-    "They can read and search, not edit or run commands. Only delegate at the user's request; each uses tokens.",
+    "spawn_agents", "When the user asks for agents, use this tool directly. Start 1-4 parallel coding agents "
+    "and return their reports. Give self-contained tasks in one batch with disjoint file ownership. They share "
+    "the checkout, can message teammates, edit and run tests (read/search only in Plan). Specify read-only for "
+    "research. Only delegate at the user's request; each uses tokens. Review their changes before finishing.",
     ["tasks"], tasks={"type": "array", "items": _text, "minItems": 1, "maxItems": 4})
+
+SEND_MESSAGE = _function(
+    "send_message", "Queue a short handoff for a teammate's next model request. Use their agent number. "
+    "Doesn't wake finished agents. Don't wait for an answer or relay instructions.",
+    ["recipient", "text"], recipient=_number, text=_text)
 
 
 def _tools(run: dict) -> list[dict]:

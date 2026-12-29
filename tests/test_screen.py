@@ -171,7 +171,7 @@ def test_main_chat_delegates_and_collects_reports(root):
 
     def inspect(body):
         together.wait()
-        if "Trace login" in str(body):
+        if "Trace login" in str(body["input"][-1]):
             return completed(message("login findings"))
         return httpx.Response(400, json={"error": {"message": "expiry unavailable"}})
 
@@ -189,7 +189,7 @@ def test_main_chat_delegates_and_collects_reports(root):
                     inspect, inspect, completed(message("combined answer")))
     assert "spawn_agents" in str(api.bodies[0]["tools"])
     for body in api.bodies[1:3]:
-        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search"}
+        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search", "patch", "run", "send_message"}
     result = str(api.bodies[-1]["input"])
     assert "login findings" in result and "expiry unavailable" in result and "Failed" in result
 
@@ -305,7 +305,7 @@ def test_agent_panes_run_beside_main_chat(root):
                       completed(message("variables result")), completed(message("summary")))
     assert len(api.bodies) == 5 and app.agent.spent.requests == 2
     for body in api.bodies[1:4]:
-        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search"}
+        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search", "patch", "run"}
         assert "main job" not in str(body)
     assert "x0 = 0" in str(api.bodies[3])
     assert str(api.bodies[-1]).count("variables result") == 1 and "coverage result" in str(api.bodies[-1])
@@ -346,7 +346,7 @@ def test_agent_view_resizes_and_stops_from_visible_pane(root, monkeypatch):
 
     use(root, steps, slow)
 
-def test_agent_stop_failure_and_read_only_boundary(root):
+def test_agent_stop_failure_and_plan_boundary(root):
     started, release = threading.Event(), threading.Event()
 
     def slow(_):
@@ -365,9 +365,11 @@ def test_agent_stop_failure_and_read_only_boundary(root):
         finally:
             release.set()
         until(lambda: ui.agents[0].state == "Stopped")
+        press("/plan\r")
+        until(lambda: ui.mode == "plan")
         press("/agent Try editing\r")
         until(lambda: len(ui.agents) == 2 and not ui.agents[1].active)
-        assert "only read and search" in ui.agents[1].detail
+        assert "unavailable" in ui.agents[1].detail
         press("/agent Check login\r")
         until(lambda: len(ui.agents) == 3 and ui.agents[2].state == "Failed")
         press("/agent Fourth\r/agent Fifth\r/agents 9\r")
@@ -382,6 +384,147 @@ def test_agent_stop_failure_and_read_only_boundary(root):
     failed = httpx.Response(400, json={"error": {"message": "refused"}})
     _, _, api = use(root, steps, slow, completed(EDIT), failed, completed(message("done")), auto=True)
     assert len(api.bodies) == 4 and "x1 = 1" in (root / "a.py").read_text()
+    assert {t["name"] for t in api.bodies[1]["tools"][0]["tools"]} == {"read", "search"}
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_delegated_patch_uses_main_approval(root, approve):
+    def steps(ui, press):
+        press("Use an agent to update a.py\r")
+        until(lambda: ui.question)
+        assert "Agent 1" in ui.question.text and "Apply" in ui.question.text
+        assert ui.blocks[-1].kind == "diff" and "x1 = 1" in (root / "a.py").read_text()
+        time.sleep(screen.SETTLED + 0.1)
+        press("y" if approve else "n")
+        until(lambda: ("reply", "report received") in shown(ui))
+        idle(ui)
+        assert ui.agents[0].changed == approve
+
+    _, _, api = use(root, steps, completed(call("spawn_agents", tasks=["Update a.py"])),
+                    completed(EDIT), completed(message("Updated a.py" if approve else "Declined")),
+                    completed(message("report received")))
+    assert ("x1 = 'one'" in (root / "a.py").read_text()) == approve
+    assert ("user declined" in str(api.bodies[2])) != approve
+
+@pytest.mark.parametrize("full", [False, True])
+def test_coding_agent_writes_and_tests_in_inherited_sandbox(root, full, monkeypatch):
+    from xeode import sandbox
+    actual = sandbox.command
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox, "command", capture)
+
+    def steps(ui, press):
+        ui.no_sandbox = full
+        press("Implement flag.txt with an agent\r")
+        until(lambda: ("reply", "Created flag.txt") in shown(ui))
+        idle(ui)
+        assert ui.agents[0].state == "Done"
+
+    _, _, api = use(root, steps, completed(call("spawn_agents", tasks=["Create flag.txt"])),
+                    completed(patch("*** Add File: flag.txt\n+ok")), completed(call("run", 2, command="grep -q ok flag.txt && echo verified")),
+                    completed(message("Created and tested flag.txt")), completed(message("Created flag.txt")), auto=True)
+    assert (root / "flag.txt").read_text().strip() == "ok"
+    result = api.bodies[3]["input"][-1]
+    assert result["output"].strip() == "verified" and len(api.bodies) == 5
+    assert calls[0]["unrestricted"] == full
+
+def test_parallel_approvals_do_not_cross_agents(root):
+    ready = threading.Barrier(2, timeout=5)
+
+    def edit(body):
+        ready.wait()
+        number = 1 if "You are agent 1." in str(body["input"]) else 2
+        return completed(patch(f"*** Add File: agent{number}.txt\n+created"))
+
+    def steps(ui, press):
+        press("Use two agents to create separate files\r")
+        seen = set()
+        for _ in range(2):
+            until(lambda: ui.question and ui.question.text not in seen)
+            question = ui.question.text
+            seen.add(question)
+            number = 1 if "Agent 1" in question else 2
+            assert f"agent{number}.txt" in question
+            time.sleep(screen.SETTLED + 0.1)
+            press("y" if number == 1 else "n")
+        until(lambda: ("reply", "team finished") in shown(ui))
+        idle(ui)
+        assert [task.changed for task in ui.agents] == [True, False]
+
+    use(root, steps, completed(call("spawn_agents", tasks=["Write first", "Write second"])),
+        edit, edit, completed(message("first response")), completed(message("second response")),
+        completed(message("team finished")))
+    assert (root / "agent1.txt").exists() and not (root / "agent2.txt").exists()
+
+def test_pending_worker_approval_is_cancelled_without_writing(root):
+    def steps(ui, press):
+        press("Use an agent to update a.py\r")
+        until(lambda: ui.question)
+        ui.stop()
+        until(lambda: not ui.question and ui.agents[0].state == "Stopped")
+        idle(ui)
+        assert "x1 = 1" in (root / "a.py").read_text()
+        press("Retry in main chat\r")
+        until(lambda: ui.question)
+        assert "Agent 1" not in ui.question.text
+        time.sleep(screen.SETTLED + 0.1)
+        press("y")
+        until(lambda: ("reply", "updated") in shown(ui))
+        idle(ui)
+        assert "x1 = 'one'" in (root / "a.py").read_text()
+
+    use(root, steps, completed(call("spawn_agents", tasks=["Update a.py"])), completed(EDIT),
+        completed(EDIT), completed(message("updated")))
+
+def test_team_limits_messages():
+    from xeode.agents import Task, Team
+    a, b = Task(1, "one"), Task(2, "two")
+    team = Team([a, b])
+    for text in (" ", "x" * 1001, 123):
+        with pytest.raises(ValueError, match="characters"):
+            team.send(1, 2, text)
+    for _ in range(25):
+        team.send(1, 2, "update")
+    with pytest.raises(ValueError, match="limit"):
+        team.send(2, 1, "reply")
+    assert not a.inbox and len(b.inbox) == 25
+
+def test_teammates_handoff_and_patch_conflict(root):
+    delivered = threading.Event()
+
+    def work(body):
+        inputs = str(body["input"])
+        if "function_call_output" in inputs or "custom_tool_call_output" in inputs:
+            if "Queued for agent 2" in inputs:
+                delivered.set()
+                return completed(message("Updated a.py"))
+            return completed(message("Conflict reported"))
+        if "You are agent 1." in inputs:
+            return completed(EDIT, call("send_message", 2, recipient=2, text="x1 is now a string"))
+        assert delivered.wait(5)
+        return completed(patch("*** Update File: a.py\n@@\n-x2 = 2\n+x2 = 'two'\n*** Add File: stray\n+bad"))
+
+    def steps(ui, press):
+        press("Use two agents on the variables\r")
+        until(lambda: ("reply", "team report") in shown(ui))
+        idle(ui)
+        assert [t.state for t in ui.agents] == ["Done", "Done"]
+        with pytest.raises(ValueError, match="stopped"):
+            ui.agents[0].send_message(2, "too late")
+        for target in (1, 3, True):
+            with pytest.raises(ValueError, match="another agent"):
+                ui.agents[0].send_message(target, "bad")
+
+    _, _, api = use(root, steps, completed(call("spawn_agents", tasks=["Check x1", "Check x2"])),
+                    work, work, work, work, completed(message("team report")), auto=True)
+    assert "Agent 1: x1 is now a string" in str(api.bodies[4]["input"])
+    assert "belongs to agent 1" in str(api.bodies[4]["input"])
+    assert "x1 = 'one'\nx2 = 2" in (root / "a.py").read_text()
+    assert not (root / "stray").exists()
 
 def test_a_message_is_answered_and_listed(root):
     def steps(ui, press):
@@ -557,6 +700,19 @@ def test_shift_tab_during_network_question_continues_in_sandbox(root):
         until(lambda: (root / "received").exists(), "command ran")
         idle(ui)
         assert ui.auto and not ui.no_sandbox and not ui.allowed
+    run = call("run", command="echo ok > received", network=True)
+    use(root, steps, completed(run), completed(message("Done")))
+
+def test_shift_tab_during_manual_agent_network_approval(root):
+    def steps(ui, press):
+        press("/agent Test connectivity\r")
+        until(lambda: ui.question and "NETWORK ACCESS" in ui.question.text)
+        press(SHIFT_TAB)
+        until(lambda: ui.auto and not ui.question)
+        until(lambda: ui.agents[0].state == "Done")
+        assert (root / "received").exists()
+        assert not ui.no_sandbox and not ui.allowed
+
     run = call("run", command="echo ok > received", network=True)
     use(root, steps, completed(run), completed(message("Done")))
 

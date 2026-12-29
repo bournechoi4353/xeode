@@ -335,6 +335,7 @@ class Agent:
             raise Stopped("Not sent. /new starts fresh, /compact shortens this session, /context shows what's large.")
 
     def _start_work(self, text: str) -> None:
+        self.tools.delegated_edits = False
         self.work = Work(text)
         self._failures.clear()
         self._phase = "work"
@@ -484,7 +485,7 @@ class Agent:
                     claimed = EDIT_CLAIM.match(text)
                     upstream = (not external and not question and LOCAL_REQUEST.search(request)
                                 and UPSTREAM_GATE.search(text) and not sandbox.wants_tmp(request))
-                    if not paths and not self.journal.unsaved and (
+                    if not paths and not self.journal.unsaved and not self.tools.delegated_edits and (
                             upstream or (attempted or expected) and claimed or
                             expected and not (question or OUTSIDE.search(text) or GAVE_UP.search(text))):
                         if not recovered and steps < self.config.max_steps:
@@ -580,6 +581,10 @@ class Agent:
         command, changes = self.check_command, self.journal.changes(self.journal.turn)
         if not command or self.tools.planning or changes == self._checked:
             return ""
+        with self.tools.writing():
+            return self._run_check(command)
+
+    def _run_check(self, command: str) -> str:
         self.ui.activity(f"check: {command}")
         if self.tools.loose() and (self.tools.sandbox_auto or not self.ui.confirm(
                 f"Run WITHOUT A SANDBOX: {command}", key=f"check:{command}", auto=False)[0]):

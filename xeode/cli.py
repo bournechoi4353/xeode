@@ -50,7 +50,7 @@ MODES = {  # in the order that Shift-Tab goes through them
 ACCESS = {"sandbox": "use normal sandbox protections", "full": "allow full shell, SSH and network access in auto mode"}
 ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
 COMMANDS = {  # name: (arguments, description)
-    "agent": ("TASK", "start a read-only sub-agent in a side pane"),
+    "agent": ("TASK", "start a coding agent in a side pane"),
     "agents": ("[N|stop N|clear]", "list agents, share a result, stop one or clear finished panes"),
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
     "compact": ("", "summarize the conversation now"),

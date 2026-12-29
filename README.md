@@ -318,7 +318,11 @@ You can also start agents manually, even while the main agent is working. There 
 /agent Find missing tests for session expiry
 ```
 
-The main chat stays in the center. Each task gets a live pane on the right, or a compact row on narrow screens. Agents can read and search the project, but not edit or run commands. Each starts a separate chat with the current model, effort and its own copy of the session budget. Each uses tokens. Include the context it needs in the task.
+The main chat stays in the center. Each task gets a live pane on the right, or a compact row on narrow screens. Each starts a separate chat with the current model, effort, its own undo history and its own copy of the session budget. Each uses tokens. Include the context it needs in the task.
+
+**Coding together:** Try “Use two agents: one implement validation in `form.py`, one add tests in `test_form.py`. Coordinate the interface.” Agents can create and edit files and run commands. Ask shows approvals labeled with the agent number. Auto uses the sandbox; Full Access extends to agents launched in that mode. Plan restricts them to reading and searching.
+
+Agents in one batch see their teammates' assignments and can queue short handoffs for each other's next request (25 per batch). Messages don't restart agents. Assign separate files: agents share your checkout, not isolated copies. Model requests and reads run in parallel; patches and commands run one at a time. A second agent can't patch a file already patched by a teammate in that batch. Shell commands can still change shared files, so review the combined diff.
 
 Use `/agents` to list tasks. Click a finished pane or type `/agents 1` to show its report and include it in the current chat's next request. `/agents stop 1` stops after the current request; `/agents clear` removes finished panes. Quitting ends background work.
 

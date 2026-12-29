@@ -95,6 +95,8 @@ class Toolbox:
         self.session, self.config, self.ui, self.journal = session, config, ui, journal
         self.root = session.root
         self.deadline = None
+        self.workspace = getattr(ui, "workspace", contextlib.nullcontext())
+        self.delegated_edits = False
         self.servers = servers or Servers(self.root, config.writable_paths)
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
@@ -150,7 +152,22 @@ class Toolbox:
         self._searches.clear()
         self.shrunk.clear()
 
+    @contextlib.contextmanager
+    def writing(self):
+        with self.workspace:
+            if hasattr(self.ui, "check"):
+                self.ui.check()  # a worker may have been stopped while queued
+            yield
+
     def call(self, item: dict) -> str:
+        # A command can change any file. Keep the before/after journal snapshots,
+        # approval and writes together, but never hold this lock while delegating.
+        if item["name"].rsplit(".", 1)[-1] in ("patch", "run", "mcp"):
+            with self.writing():
+                return self._call(item)
+        return self._call(item)
+
+    def _call(self, item: dict) -> str:
         self.overlap = 0
         self.journal.batch = secrets.token_hex(8)
         self.failure_detail = ""
@@ -164,6 +181,8 @@ class Toolbox:
             method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure, "mcp": self.mcp}
             if not plain and hasattr(self.ui, "spawn_agents"):
                 method["spawn_agents"] = self.ui.spawn_agents
+            if not plain and hasattr(self.ui, "send_message"):
+                method["send_message"] = self.ui.send_message
             if name not in method:
                 raise ToolError(f"unknown tool {name}")
             args = arguments(item)
@@ -179,6 +198,8 @@ class Toolbox:
         except subprocess.SubprocessError:
             return "error: git couldn't save a checkpoint, so nothing was changed"
         except Exception as e:  # the work can often go on without this one call
+            if hasattr(self.ui, "check"):
+                self.ui.check()
             self.ui.warn(log_error(e))
             return f"error: {name} failed because of a bug in xeode ({type(e).__name__}); try it another way"
 
@@ -649,6 +670,9 @@ class Toolbox:
                 if new != (originals[p] if before.blob else None)}
         if not plan:
             raise ToolError("patch makes no changes; check the current files and correct the patch before finishing")
+        if hasattr(self.ui, "patch_conflict") and (conflict := self.ui.patch_conflict(plan)):
+            path, owner = conflict
+            raise ToolError(f"{self._name(path)} belongs to agent {owner}; coordinate instead of overwriting it")
         diff, counts = [], []
         for path, (_, new) in plan.items():
             lines = list(difflib.unified_diff(
@@ -669,6 +693,8 @@ class Toolbox:
             if self.journal.state(path).blob != before.blob:
                 raise ToolError(f"{self._name(path)} changed while waiting for approval; read it again")
         self._checkpoint()
+        if hasattr(self.ui, "claimed_paths"):
+            self.ui.claimed_paths.update(plan)
         for path, (before, new) in plan.items():
             data = None if new is None else new.encode("utf-8", "surrogateescape")
             after = State() if data is None else State(self.journal.put(data), before.mode)
@@ -906,6 +932,9 @@ class Toolbox:
             deadline = time.monotonic() + timeout
             heartbeat = time.monotonic() + 300
             while process.poll() is None:
+                if getattr(self.ui, "cancel", None) and self.ui.cancel.is_set():
+                    status = "agent stopped"
+                    break
                 if self.deadline is not None:
                     now = time.monotonic()
                     if now >= self.deadline:

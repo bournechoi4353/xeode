@@ -108,6 +108,39 @@ def login(host: str, path: str = "") -> tuple[str, str] | None:
     return ("x-access-token", found) if host == GITHUB and (found := token()) else None
 
 
+def github_push(command: str, root: Path) -> tuple[str, str] | None:
+    """Only a standalone push to one configured GitHub destination. Never lend to a shell pipeline."""
+    match = re.fullmatch(
+        r"git[ \t]+push(?:[ \t]+(?:-u|--set-upstream|--dry-run|-q|--quiet|--porcelain))*"
+        r"(?:[ \t]+([A-Za-z0-9_][\w.-]*)(?:[ \t]+[A-Za-z0-9_][\w./-]*(?::[A-Za-z0-9_][\w./-]*)?)?)?",
+        command.strip(), re.ASCII)
+    if not match:
+        return None
+    remote = match[1]
+    if not remote:
+        if (_ask("-C", str(root), "remote") or "").splitlines() != ["origin"]:
+            return None
+        remote = "origin"
+    urls = (_ask("-C", str(root), "remote", "get-url", "--push", "--all", remote) or "").splitlines()
+    if len(urls) != 1:
+        return None
+    url = urls[0]
+    prefixes = (f"https://{GITHUB}/", f"git@{GITHUB}:", f"ssh://git@{GITHUB}/")
+    prefix = next((p for p in prefixes if url.startswith(p)), None)
+    if not prefix:
+        return None
+    path = url[len(prefix):].removesuffix("/")
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_][\w.-]*", path, re.ASCII):
+        return None
+    # Do not expose the helper to a project's hooks or silently skip a required check.
+    # _ask itself sets core.hooksPath=/dev/null, so inspect configured paths separately.
+    hooks = _ask("-C", str(root), "config", "--get-all", "core.hooksPath")
+    data = data_of(root)
+    if not data or hooks != "/dev/null\n" or os.access(data / "hooks" / "pre-push", os.X_OK):
+        return None
+    return url, path
+
+
 @dataclass
 class Wish:
     """A login that a running command asks for."""
@@ -121,16 +154,19 @@ class Lender:
     """Lends logins to one approved command, through a socket that ends with it. They are never written down, and what the
     command prints is cleared of them. On Windows the socket is a port of this computer, so whoever asks there has to know a key."""
 
-    def __init__(self, command: str, root: Path):
+    def __init__(self, command: str, root: Path, *, push: tuple[str, str] | None = None):
         self.command, self.key = command, secrets.token_hex(16) if WINDOWS else ""
-        self.named, self.ssh = hosts(command, root)
+        self.push = push
+        self.named, self.ssh = ({GITHUB}, set()) if push else hosts(command, root)
         self.shut = self.ssh if WINDOWS else set()  # there, a command reaches neither the user's keys nor what holds them
         self.ssh = self.ssh - self.shut
-        self.logins = {host: found for host in self.named - self.ssh - self.shut if (found := login(host))}
+        self.logins = {host: found for host in self.named - self.ssh - self.shut if (found := (login(host, push[1]) if push else login(host)))}
         self.token = ""
-        if any(tool == "gh" for tool, _ in CALL.findall(command)):
+        if not push and any(tool == "gh" for tool, _ in CALL.findall(command)):
             self.token = token() or self.logins.get(GITHUB, ("", ""))[1]
         self.missing: set[str] = set()  # hosts that wanted a login where there is none
+        if push and not self.logins:
+            self.missing.add(GITHUB)
         self.wishes: queue.Queue[Wish] = queue.Queue()
         self._over = threading.Event()
 
@@ -185,6 +221,18 @@ class Lender:
                 env["PATH"] = f"{folder}{os.pathsep}{env.get('PATH', '')}"
         if self.ssh and "SSH_AUTH_SOCK" in os.environ:
             env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+        if self.push:
+            url, path = self.push
+            https = f"https://{GITHUB}/{path}"
+            settings = {"credential.useHttpPath": "true", "http.followRedirects": "false",
+                        "core.fsmonitor": "false", "push.recurseSubmodules": "no",
+                        "protocol.allow": "never", "protocol.https.allow": "always"}
+            if url != https:
+                settings[f"url.{https}.insteadOf"] = url
+            for key, value in settings.items():
+                index = int(env["GIT_CONFIG_COUNT"])
+                env |= {f"GIT_CONFIG_KEY_{index}": key, f"GIT_CONFIG_VALUE_{index}": value,
+                        "GIT_CONFIG_COUNT": str(index + 1)}
         return env
 
     def _serve(self) -> None:
@@ -208,6 +256,8 @@ class Lender:
                     return
                 want = dict(row.split("=", 1) for row in asked.decode("utf-8", "replace").splitlines() if "=" in row)
                 host = want.get("host", "")
+                if self.push and (host != GITHUB or want.get("path") != self.push[1]):
+                    return
                 if want.get("protocol") == "gh":
                     line.sendall(self.token.encode())
                 if want.get("protocol") != "https" or not host:

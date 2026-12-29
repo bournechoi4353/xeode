@@ -5,6 +5,7 @@ import datetime
 import http.server
 import os
 import ssl
+import subprocess
 import threading
 import time
 
@@ -241,7 +242,31 @@ def host(tmp_path, monkeypatch):
     sent = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def receive(self, advertise=False):
+            """A real, local smart-HTTP push destination with test credentials."""
+            login = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic ")).decode()
+            sent.append(login)
+            body = b""
+            if login == f"me:{SECRET}":
+                args = ["git", "receive-pack", "--stateless-rpc"]
+                if advertise:
+                    args.append("--advertise-refs")
+                    body = b"001f# service=git-receive-pack\n0000"
+                body += subprocess.check_output([*args, str(tmp_path / "far.git")],
+                                                input=self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            self.send_response(200 if body else 401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Type", "application/x-git-receive-pack-" + ("advertisement" if advertise else "result"))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.receive()
+
         def do_GET(self):
+            if self.path.endswith("?service=git-receive-pack"):
+                return self.receive(advertise=True)
             login = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic ")).decode()
             sent.append(login)
             body = b"" if login != f"me:{SECRET}" else b"0123456789012345678901234567890123456789\trefs/heads/there\n"
@@ -275,6 +300,56 @@ def known(host, monkeypatch):
     asked = []
     monkeypatch.setattr(git, "login", lambda name, path="": asked.append(name) or (("me", SECRET) if name == host[0] else None))
     return asked
+
+
+@pytest.mark.parametrize("scheme", ["https://", "git@"])
+def test_auto_commit_and_github_push(root, host, known, monkeypatch, scheme):
+    from xeode.ui import Terminal
+    name, sent = host
+    monkeypatch.setattr(git, "GITHUB", name)
+    url = f"{scheme}{name}{'/' if scheme == 'https://' else ':'}me/demo.git"
+    sh(f"git remote set-url origin {url}", root)
+    box, _ = toolbox(root)
+    box.ui = Terminal(auto=True, interactive=False)
+    box.run("git commit -qm two --allow-empty")
+    assert sh("git log -1 --format=%s", root).strip() == "two" and not known
+    box.run("git push origin HEAD")
+    assert not sent and not known
+    text = box.run("git push -u origin HEAD", network=True)
+    assert sh("git --git-dir=../far.git rev-parse main", root) == sh("git rev-parse HEAD", root), text
+    assert f"me:{SECRET}" in sent and known == [name] and SECRET not in text
+    assert sh("git remote get-url origin", root).strip() == url
+    box.run("git push", network=True)
+    assert known == [name, name]
+    assert SECRET not in "".join(p.read_text(errors="replace") for p in box.session.dir.rglob("*") if p.is_file())
+
+
+def test_auto_push_login_retry_with_browser_url(root, host, monkeypatch):
+    from xeode.ui import Terminal
+    name, sent = host
+    monkeypatch.setattr(git, "GITHUB", name)
+    sh(f"git remote set-url origin https://{name}/me/demo/ && git commit -qm two --allow-empty", root)
+    box, _ = toolbox(root)
+    box.ui = Terminal(auto=True, interactive=False)
+    monkeypatch.setattr(git, "login", lambda *args: None)
+    assert "/github" in box.run("git push origin HEAD", network=True)
+    assert not any(sent)
+    monkeypatch.setattr(git, "login", lambda *args: ("me", SECRET))
+    text = box.run("git push origin HEAD", network=True)
+    assert sh("git --git-dir=../far.git rev-parse main", root) == sh("git rev-parse HEAD", root), text
+    assert SECRET not in text
+
+def test_auto_push_scope(root):
+    sh("git remote set-url origin git@github.com:me/project.git", root)
+    assert git.github_push("git push", root) == ("git@github.com:me/project.git", "me/project.git")
+    for cmd in ("git push; env", "git push origin HEAD && echo x", "git push --force", "git push origin $(id)",
+                "git push https://github.com/me/project", "gh auth token", "git push other HEAD"):
+        assert not git.github_push(cmd, root)
+    program(root / ".git/hooks/pre-push", "#!/bin/sh\nexit 1\n")
+    assert not git.github_push("git push origin HEAD", root)
+    (root / ".git/hooks/pre-push").unlink()
+    sh("git remote set-url --push origin https://github.com.example/me/project.git", root)
+    assert not git.github_push("git push origin HEAD", root)
 
 
 def test_an_approved_command_gets_the_login_and_the_model_never_sees_it(root, host, known):

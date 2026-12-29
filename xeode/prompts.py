@@ -3,7 +3,8 @@
 Every word is paid for on each request (at the cached rate), so keep it short too.
 """
 
-SANDBOX_RULE = "Commands run in a sandbox: writes only in the project and $TMPDIR, no network or ports unless you set network=true."
+SANDBOX_RULE = ("Commands run in a sandbox: writes only in the project and $TMPDIR, no network or ports unless you set network=true. "
+                "When asked to commit and push to GitHub, commit separately, then run `git push origin HEAD` alone with network=true so Auto can use saved credentials.")
 HOST_RULE = "In auto mode commands run with the user's shell permissions and network access. Ask and plan modes retain the sandbox."
 
 _ALWAYS = """\

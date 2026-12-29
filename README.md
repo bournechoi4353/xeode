@@ -177,7 +177,9 @@ Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's l
 
 Press **Shift-Tab once** from Ask first, type `/mode auto`, or launch `xeode --auto`. Auto can edit project files and run sandboxed commands, including downloads and other network requests, without pausing. Commands start offline unless the agent requests network access. Automatic checks stay offline.
 
-Auto skips protected file reads, unapproved MCP actions and commands that can't be sandboxed instead of waiting. You can share additional folders with `readable_paths` in your config. For Git or SSH login approval use Ask first. Auto doesn't lend credentials. Explicit settings changes, spending warnings and switching to Full access can still require confirmation.
+Auto skips protected file reads, unapproved MCP actions and commands that can't be sandboxed instead of waiting. You can share additional folders with `readable_paths` in your config. Explicit settings changes, spending warnings and switching to Full access can still require confirmation.
+
+**GitHub pushes:** Sign in once with `/github` or use an existing Git credential helper. Ask Xeode to commit and push. Local commits use your Git author identity, not your GitHub login. Auto can use the saved HTTPS login without prompting for a standalone `git push origin HEAD` or `git push -u origin BRANCH` with network enabled. For a single `origin`, plain `git push` works too. GitHub SSH remotes use HTTPS just for this command. No tokens are exported to the shell. For compound commands, custom pre-push hooks, force pushes, or other hosts, switch to Ask first.
 
 **Use Auto with trusted code.** Network-enabled commands can send readable data off your machine or contact local services. The sandbox limits writes; it doesn't prevent disclosure. On macOS commands can read many files outside the project. Keep secrets out of accessible files.
 

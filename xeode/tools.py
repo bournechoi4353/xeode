@@ -723,7 +723,7 @@ class Toolbox:
         loose = self.loose()
         if loose and self.sandbox_auto:
             raise self._refused("Command blocked in Auto: sandbox unavailable. Use read and search instead.")
-        # Auto can use the network, never the user's Git/SSH login broker.
+        # Ordinary network commands in Auto have no login broker.
         lender = git.Lender(command, self.root) if network and not loose and not self.sandbox_auto else None
         access = " WITHOUT A SANDBOX" if loose else " WITH NETWORK ACCESS" if network else ""
         question = f"Run{access}{lender.said if lender else ''}: {command}"
@@ -741,7 +741,8 @@ class Toolbox:
             raise self._declined("this command", why)
         # Shift-Tab can enable Auto while an Ask-mode network question is open.
         if self.sandbox_auto:
-            lender = None
+            push = git.github_push(command, self.root) if network else None
+            lender = git.Lender(command, self.root, push=push) if push else None
         status, text = self.execute(command, timeout, bool(network), lender, whole)
         return status, text if command == asked else _told(text, ["/tmp is closed, so $TMPDIR was used in its place"])
 

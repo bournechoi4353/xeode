@@ -622,7 +622,7 @@ class App:
             name = git.account()
         with self.ui.busy("Asking GitHub"):
             about = git.about(self.root)
-        self.ui.info(f"Connected to GitHub as {name}.\n{about}\nxeode asks before each command that uses this login, and the model never sees it.")
+        self.ui.info(f"Connected to GitHub as {name}.\n{about}\nAuto can use this login for a standalone git push to a configured GitHub remote. Ask first requests approval.")
 
     def _open_github(self, code: str, url: str) -> None:
         self.ui.info(f"Your browser opens {url}\nType this code there: {code}")

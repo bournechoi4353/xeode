@@ -166,6 +166,86 @@ def test_savings_gauge(root):
                                                      "input_tokens_details": {"cached_tokens": 100_000},
                                                      "output_tokens_details": {"reasoning_tokens": 5000}}))
 
+def test_main_chat_delegates_and_collects_reports(root):
+    together = threading.Barrier(2, timeout=5)
+
+    def inspect(body):
+        together.wait()
+        if "Trace login" in str(body):
+            return completed(message("login findings"))
+        return httpx.Response(400, json={"error": {"message": "expiry unavailable"}})
+
+    def steps(ui, press):
+        press("Use two agents to investigate login and expiry\r")
+        until(lambda: ("reply", "combined answer") in shown(ui))
+        idle(ui)
+        assert [t.state for t in ui.agents] == ["Done", "Failed"]
+        assert all(ui.app.agent.session.id in t.shared for t in ui.agents)
+        for bad in ([], "login", ["ok", " "], [1], ["one"] * 5):
+            with pytest.raises(ValueError, match="nonempty"):
+                ui.spawn_agents(bad)
+
+    _, _, api = use(root, steps, completed(call("spawn_agents", tasks=["Trace login", "Check expiry"])),
+                    inspect, inspect, completed(message("combined answer")))
+    assert "spawn_agents" in str(api.bodies[0]["tools"])
+    for body in api.bodies[1:3]:
+        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search"}
+    result = str(api.bodies[-1]["input"])
+    assert "login findings" in result and "expiry unavailable" in result and "Failed" in result
+
+def test_chat_agent_batches_reuse_shared_panes_and_stop_together(root):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_):
+        started.set()
+        assert release.wait(6)
+        return completed(message("late"))
+
+    def steps(ui, press):
+        press("Use four agents to review the project\r")
+        until(lambda: ("reply", "first review") in shown(ui))
+        press("Use another agent to check login\r")
+        try:
+            assert started.wait(4)
+            until(lambda: [t.number for t in ui.agents] == [2, 3, 4, 5])
+            ui.stop()
+            until(lambda: ui.agents[-1].cancel.is_set())
+        finally:
+            release.set()
+        until(lambda: ui.agents[-1].state == "Stopped")
+        idle(ui)
+
+    use(root, steps, completed(call("spawn_agents", tasks=list("abcd"))),
+        *(completed(message("review")) for _ in range(4)), completed(message("first review")),
+        completed(call("spawn_agents", n=2, tasks=["Check login"])), slow)
+
+def test_retry_after_interrupting_a_full_batch(root):
+    release = threading.Event()
+
+    def slow(_):
+        assert release.wait(6)
+        return completed(message("late"))
+
+    def steps(ui, press):
+        press("Use four agents to review login\r")
+        try:
+            until(lambda: sum(t.state == "Done" for t in ui.agents) == 3)
+            ui.stop()
+            until(lambda: any(t.cancel.is_set() for t in ui.agents))
+        finally:
+            release.set()
+        until(lambda: not any(t.active for t in ui.agents))
+        idle(ui)
+        press("Retry with four agents\r")
+        until(lambda: ("reply", "retry complete") in shown(ui))
+        idle(ui)
+        assert [t.number for t in ui.agents] == [5, 6, 7, 8]
+
+    use(root, steps, completed(call("spawn_agents", tasks=list("abcd"))),
+        slow, *(completed(message("early")) for _ in range(3)),
+        completed(call("spawn_agents", n=2, tasks=list("abcd"))),
+        *(completed(message("retried")) for _ in range(4)), completed(message("retry complete")))
+
 def test_agent_panes_run_beside_main_chat(root):
     main, worker, release = threading.Event(), threading.Event(), threading.Event()
 
@@ -294,6 +374,8 @@ def test_agent_stop_failure_and_read_only_boundary(root):
         until(lambda: "panes are occupied" in str(shown(ui)) and "number from /agents" in str(shown(ui)))
         until(lambda: not ui.agents[-1].active)
         assert len(ui.agents) == 4
+        with pytest.raises(ValueError, match="occupied"):
+            ui.spawn_agents(["another"])
         press("/agents clear\r")
         until(lambda: not ui.agents)
 

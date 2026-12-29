@@ -46,8 +46,9 @@ class Researcher(Agent):
 
 class Task(Terminal):
     """One worker owns its session. The renderer only reads immutable strings."""
-    def __init__(self, number, prompt):
+    def __init__(self, number, prompt, *, delegated=False):
         super().__init__(interactive=False, quiet=True)
+        self.delegated = delegated
         self.number, self.title = number, one_line(prompt)
         self.prompt = prompt
         self.state, self.detail = "Running", "Starting…"

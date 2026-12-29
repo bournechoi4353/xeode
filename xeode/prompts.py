@@ -126,6 +126,12 @@ def _function(name: str, description: str, required: list[str], **properties) ->
 
 _text, _number = {"type": "string"}, {"type": "integer"}
 
+SPAWN_AGENTS = _function(
+    "spawn_agents", "When the user asks for agents, use this tool directly. Start 1-4 independent read-only "
+    "research agents in parallel and return their reports. Give each a self-contained task in one batch. "
+    "They can read and search, not edit or run commands. Only delegate at the user's request; each uses tokens.",
+    ["tasks"], tasks={"type": "array", "items": _text, "minItems": 1, "maxItems": 4})
+
 
 def _tools(run: dict) -> list[dict]:
     return [{"type": "namespace", "name": "code", "description": "Tools for working in the user's project.", "tools": [

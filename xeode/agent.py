@@ -237,7 +237,10 @@ class Agent:
     @property
     def offered(self) -> list[dict]:
         """The tools, as this model gets them."""
-        return SMALL_TOOLS if self.small else TOOLS
+        tools = SMALL_TOOLS if self.small else TOOLS
+        if hasattr(self.ui, "spawn_agents"):
+            return [dict(group, tools=[*group["tools"], prompts.SPAWN_AGENTS]) for group in tools]
+        return tools
 
     @property
     def compact_at(self) -> int:

@@ -309,7 +309,9 @@ Your own slash commands are Markdown files in `.xeode/commands/`.
 
 ### Agent view
 
-In the full-screen interface, start up to four independent research agents, even while the main agent is working:
+In the full-screen interface, ask the main chat directly: **“Use two agents to investigate login failures. Have one trace errors to the UI and the other check session expiry tests.”** No slash command is needed. The agents work in parallel, and the main chat waits for their reports and summarizes the findings. Stopping the main request also stops its pending agents after their current requests.
+
+You can also start agents manually, even while the main agent is working. There are up to four panes. New tasks can reuse finished panes from chat requests, including interrupted batches. Manual agents keep their panes until you share or clear them:
 
 ```text
 /agent Trace how login errors reach the UI

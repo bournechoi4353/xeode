@@ -162,6 +162,8 @@ class Toolbox:
             if plain and name == "patch":
                 return self._patch_and_check(item.get("input") or "")
             method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure, "mcp": self.mcp}
+            if not plain and hasattr(self.ui, "spawn_agents"):
+                method["spawn_agents"] = self.ui.spawn_agents
             if name not in method:
                 raise ToolError(f"unknown tool {name}")
             args = arguments(item)

@@ -50,6 +50,8 @@ MODES = {  # in the order that Shift-Tab goes through them
 ACCESS = {"sandbox": "use normal sandbox protections", "full": "allow full shell, SSH and network access in auto mode"}
 ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
 COMMANDS = {  # name: (arguments, description)
+    "agent": ("TASK", "start a read-only sub-agent in a side pane"),
+    "agents": ("[N|stop N|clear]", "list agents, share a result, stop one or clear finished panes"),
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
     "compact": ("", "summarize the conversation now"),
     "cost": ("", "tokens used and estimated savings by session, project and overall"),
@@ -210,6 +212,16 @@ class App:
         else:
             keys = KEYS
         self.ui.info("\n".join([HELP, keys, *mine]))
+
+    def do_agent(self, rest):
+        if not self.ui.fullscreen:
+            raise ValueError("Use /agent in the full-screen interface.")
+        self.ui.start_agent(rest)
+
+    def do_agents(self, rest):
+        if not self.ui.fullscreen:
+            raise ValueError("Use /agents in the full-screen interface.")
+        self.ui.manage_agents(rest)
 
     def do_context(self, rest):
         context = self.agent.context

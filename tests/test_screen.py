@@ -11,7 +11,7 @@ import httpx
 import pytest
 import servers
 from conftest import FakeAPI, completed, message, shell
-from prompt_toolkit.data_structures import Point
+from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.output import DummyOutput
@@ -165,6 +165,141 @@ def test_savings_gauge(root):
     use(root, steps, completed(message("ok"), usage={"input_tokens": 300_000, "output_tokens": 10_000,
                                                      "input_tokens_details": {"cached_tokens": 100_000},
                                                      "output_tokens_details": {"reasoning_tokens": 5000}}))
+
+def test_agent_panes_run_beside_main_chat(root):
+    main, worker, release = threading.Event(), threading.Event(), threading.Event()
+
+    def busy(_):
+        main.set()
+        assert release.wait(6)
+        return completed(message("main done"))
+
+    def inspect(_):
+        worker.set()
+        assert release.wait(6)
+        return completed(call("read", path="a.py", start=1, end=2, symbol=""))
+
+    def steps(ui, press):
+        try:
+            press("main job\r")
+            assert main.wait(4)
+            press("/agent Check variables\r")
+            assert worker.wait(4)
+            press("/agent Test coverage\r")
+            until(lambda: len(ui.agents) == 2 and not ui.agents[1].active)
+            assert ui.working and ui.agents[0].active
+            assert ui.agents[1].state == "Done", ui.agents[1].detail
+            assert "Main ·" in str(ui._draw_header(55, 2))
+            assert ui._agent_width() and ui._column()[1] > ui._agent_width()
+            assert not ui._side()
+            original = ui._size
+            try:
+                ui._size = lambda: SimpleNamespace(columns=150, rows=40)
+                assert ui._side() == 32 and ui._agent_width() == 40
+                assert ui._column()[1] + ui._column()[0] + ui._right() == 78
+                ui._size = lambda: SimpleNamespace(columns=65, rows=25)
+                assert not ui._agent_width() and not ui._side()
+            finally:
+                ui._size = original
+            for w, h in ((26, 24), (60, 2)):
+                rows = ui._draw_agents(w, h)
+                assert len(rows) <= h and all(width_of("".join(p[1] for p in row)) <= w for row in rows)
+                assert "Check variables" in str(rows) and "Test coverage" in str(rows)
+            assert "coverage result" in str(ui._draw_agents(26, 24))
+            assert "coverage result" not in str(shown(ui))
+            ui._draw_agents(26, 24)[13][0][2]()  # defer the second report until the main reply
+            until(lambda: ("command", "/agents 2") in ui.jobs)
+        finally:
+            release.set()
+        until(lambda: not ui.agents[0].active and ("reply", "main done") in shown(ui))
+        assert ui.agents[0].state == "Done", ui.agents[0].detail
+        idle(ui)
+        ui._draw_agents(26, 24)[2][0][2]()  # click first pane
+        until(lambda: "variables result" in str(shown(ui)))
+        press("/agents 1\r/agents clear\rsummarize\r")
+        until(lambda: ("reply", "summary") in shown(ui))
+        idle(ui)
+        assert not ui.agents and not ui._agent_width()
+
+    _, app, api = use(root, steps, busy, inspect, completed(message("coverage result")),
+                      completed(message("variables result")), completed(message("summary")))
+    assert len(api.bodies) == 5 and app.agent.spent.requests == 2
+    for body in api.bodies[1:4]:
+        assert {t["name"] for t in body["tools"][0]["tools"]} == {"read", "search"}
+        assert "main job" not in str(body)
+    assert "x0 = 0" in str(api.bodies[3])
+    assert str(api.bodies[-1]).count("variables result") == 1 and "coverage result" in str(api.bodies[-1])
+    assert "coverage result" not in str(api.bodies[0])
+
+def test_agent_view_resizes_and_stops_from_visible_pane(root, monkeypatch):
+    release = threading.Event()
+
+    def slow(_):
+        assert release.wait(6)
+        return completed(message("done"))
+
+    def steps(ui, press):
+        def visible_agent():
+            for window in ui.view.layout.visible_windows:
+                pane = window.content
+                if getattr(pane, "draw", None) == ui._draw_agents and "Inspect login" in str(pane.rows):
+                    return pane
+
+        try:
+            monkeypatch.setattr(ui.view.output, "get_size", lambda: Size(rows=24, columns=64))
+            press("/agent Inspect login\r")
+            until(lambda: visible_agent() and len(visible_agent().rows) == 1, "compact agent row")
+            monkeypatch.setattr(ui.view.output, "get_size", lambda: Size(rows=30, columns=144))
+            ui.view.invalidate()
+            until(lambda: visible_agent() and " Stop " in str(visible_agent().rows), "right pane")
+            pane = visible_agent()
+            row = next(i for i, parts in enumerate(pane.rows) if " Stop " in str(parts))
+            event = SimpleNamespace(position=Point(36, row), event_type=MouseEventType.MOUSE_UP,
+                                    button=MouseButton.LEFT)
+            ui._later(lambda: pane.mouse_handler(event))
+            until(lambda: ui.agents[0].cancel.is_set(), "clicking Stop")
+        finally:
+            release.set()
+        until(lambda: ui.agents[0].state == "Stopped")
+        press("/agents clear\r")
+        until(lambda: not ui.agents and not visible_agent())
+
+    use(root, steps, slow)
+
+def test_agent_stop_failure_and_read_only_boundary(root):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_):
+        started.set()
+        assert release.wait(5)
+        return completed(call("search", pattern="x0"))
+
+    def steps(ui, press):
+        press("/agent Inspect files\r")
+        try:
+            assert started.wait(4)
+            press("/agents stop 1\r/agents clear\r")
+            until(lambda: ui.agents[0].cancel.is_set())
+            idle(ui)
+            assert ui.agents[0].active
+        finally:
+            release.set()
+        until(lambda: ui.agents[0].state == "Stopped")
+        press("/agent Try editing\r")
+        until(lambda: len(ui.agents) == 2 and not ui.agents[1].active)
+        assert "only read and search" in ui.agents[1].detail
+        press("/agent Check login\r")
+        until(lambda: len(ui.agents) == 3 and ui.agents[2].state == "Failed")
+        press("/agent Fourth\r/agent Fifth\r/agents 9\r")
+        until(lambda: "panes are occupied" in str(shown(ui)) and "number from /agents" in str(shown(ui)))
+        until(lambda: not ui.agents[-1].active)
+        assert len(ui.agents) == 4
+        press("/agents clear\r")
+        until(lambda: not ui.agents)
+
+    failed = httpx.Response(400, json={"error": {"message": "refused"}})
+    _, _, api = use(root, steps, slow, completed(EDIT), failed, completed(message("done")), auto=True)
+    assert len(api.bodies) == 4 and "x1 = 1" in (root / "a.py").read_text()
 
 def test_a_message_is_answered_and_listed(root):
     def steps(ui, press):

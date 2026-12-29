@@ -224,6 +224,7 @@ No extra permissions are granted. Without `--auto` this is read-only; `--auto` s
 | `/mode` | ask first, auto, full access, or plan (look, but change nothing) |
 | `/access` | choose `full` or `sandbox` and remember it for this project |
 | `/plan`, `/go` | make a plan, then carry it out |
+| `/agent TASK`, `/agents` | start and manage parallel research in [Agent view](#agent-view) |
 | `/undo`, `/redo`, `/rewind` | take changes back, or return to an earlier message |
 | `/btw QUESTION` | ask from current context without tools or adding to the chat. While working, plain Enter does the same after the current model step and its tools finish. Work then resumes automatically |
 | `/check pytest -q` | run this after edits; only failures go to the model |
@@ -305,6 +306,19 @@ Adaptive effort can use low effort for follow-up after successful checks. To avo
 Standing instructions belong in `AGENTS.md`. New sessions load the root `AGENTS.md` and `PLAN.md` in full by default. Both count toward the model's context window on every request. To cap either file, set `agents_tokens` or `plan_tokens` to a positive number in `config.toml` (0 means unlimited).
 
 Your own slash commands are Markdown files in `.xeode/commands/`.
+
+### Agent view
+
+In the full-screen interface, start up to four independent research agents, even while the main agent is working:
+
+```text
+/agent Trace how login errors reach the UI
+/agent Find missing tests for session expiry
+```
+
+The main chat stays in the center. Each task gets a live pane on the right, or a compact row on narrow screens. Agents can read and search the project, but not edit or run commands. Each starts a separate chat with the current model, effort and its own copy of the session budget. Each uses tokens. Include the context it needs in the task.
+
+Use `/agents` to list tasks. Click a finished pane or type `/agents 1` to show its report and include it in the current chat's next request. `/agents stop 1` stops after the current request; `/agents clear` removes finished panes. Quitting ends background work.
 
 ## Safety
 

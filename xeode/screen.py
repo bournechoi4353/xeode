@@ -421,8 +421,7 @@ class Screen(Terminal):
     def _list(self) -> None:
         """Bring the chat list, title and file names up to date."""
         agent = self.app.agent
-        busy = {t.session_id for t in self.agents if t.active}
-        self.chats = [c for c in Session.chats(self.app.root) if c.id not in busy]
+        self.chats = Session.chats(self.app.root)
         self.title = Session.title(agent.session.dir)
         self._measure()
         self._later(lambda: self.view.output.set_title(f"{self.title or 'New chat'} - xeode"))

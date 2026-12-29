@@ -204,6 +204,14 @@ def test_chat_agent_batches_reuse_shared_panes_and_stop_together(root):
     def steps(ui, press):
         press("Use four agents to review the project\r")
         until(lambda: ("reply", "first review") in shown(ui))
+        idle(ui)
+        parent = ui.app.agent.session.id
+        until(lambda: [chat.id for chat in ui.chats] == [parent], "listing just the main chat")
+        assert Session.recent(root) == [(parent, "Use four agents to review the project")]
+        for task in ui.agents:
+            saved = Session(root, task.session_id)
+            assert saved.settings["parent_chat"] == parent
+            assert saved.context.entries
         press("Use another agent to check login\r")
         try:
             assert started.wait(4)
@@ -214,6 +222,7 @@ def test_chat_agent_batches_reuse_shared_panes_and_stop_together(root):
             release.set()
         until(lambda: ui.agents[-1].state == "Stopped")
         idle(ui)
+        assert [chat.id for chat in Session.chats(root)] == [parent]
 
     use(root, steps, completed(call("spawn_agents", tasks=list("abcd"))),
         *(completed(message("review")) for _ in range(4)), completed(message("first review")),
@@ -268,6 +277,7 @@ def test_agent_panes_run_beside_main_chat(root):
             press("/agent Test coverage\r")
             until(lambda: len(ui.agents) == 2 and not ui.agents[1].active)
             assert ui.working and ui.agents[0].active
+            assert [chat.id for chat in Session.chats(root)] == [ui.app.agent.session.id]
             assert ui.agents[1].state == "Done", ui.agents[1].detail
             assert "Main ·" in str(ui._draw_header(55, 2))
             assert ui._agent_width() and ui._column()[1] > ui._agent_width()
@@ -970,6 +980,43 @@ def make_chats(root, *titles):
         ids.append(session.id)
     return ids
 
+
+def test_legacy_workers_are_not_chats_even_when_renamed(root):
+    research = "You are a read-only research agent. Inspect the project with read and search."
+    coding = "Rules\nYou are agent 12. Work only on your assignment in the shared checkout."
+    normal, = make_chats(root, research)
+    for i, rules in enumerate((research, coding)):
+        worker = Session(root, f"worker-{i}")
+        if i:
+            worker.set(plan=False)
+        worker.reset([{"type": "message", "role": "developer", "content": rules}], [])
+        worker.add([{"type": "message", "role": "user", "content": "Check login"}], turn=1)
+        if i:
+            worker.rename("Old worker")
+    assert Session.recent(root) == [(normal, research[:70])]
+    assert Session.title(worker.dir) == "Old worker"
+
+def test_resume_skips_newer_worker_even_after_rename_and_restart(root):
+    parent, = make_chats(root, "Main task")
+    worker = Session(root)
+    worker.set(parent_chat=parent, plan=False)
+    worker.reset([{"type": "message", "role": "developer", "content": "rules"}], [])
+    worker.add([{"type": "message", "role": "user", "content": "Check login"}], turn=1)
+    worker.rename("Investigate login")
+
+    def steps(ui, press):
+        until(lambda: ui.chats)
+        assert [chat.id for chat in ui.chats] == [parent]
+        press(f"/resume {worker.id}\r")
+        until(lambda: "No such chat" in str(shown(ui)))
+        assert ui.current != worker.id
+        press("/resume 1\r")
+        until(lambda: ui.current == parent)
+        idle(ui)
+        assert Session.recent(root, 1) == [(parent, "Main task")]
+
+    use(root, steps)
+    assert Session.title(worker.dir) == "Investigate login"
 
 def test_opening_searching_renaming_and_deleting_chats(root):
     ids = make_chats(root, "fix the login", "write some tests")

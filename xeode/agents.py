@@ -145,6 +145,7 @@ class Task(Terminal):
 
     def start(self, app, team=None):
         main = app.agent
+        self.parent_chat = main.session.id
         self.screen, self.team = app.ui, team or Team([self])
         self.workspace, self.allowed = app.ui.workspace, app.ui.allowed
         self.plan, self.full = main.tools.planning, main.tools.unrestricted
@@ -159,7 +160,7 @@ class Task(Terminal):
             self.session_id = session.id
             with app._claim(session.dir):
                 self.check()
-                session.set(plan=self.plan)
+                session.set(plan=self.plan, parent_chat=self.parent_chat)
                 agent = Researcher(app.client, config, session, self)
                 try:
                     agent.tools.deadline = self.deadline

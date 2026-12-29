@@ -318,7 +318,7 @@ You can also start agents manually, even while the main agent is working. There 
 /agent Find missing tests for session expiry
 ```
 
-The main chat stays in the center. Each task gets a live pane on the right, or a compact row on narrow screens. Each starts a separate chat with the current model, effort, its own undo history and its own copy of the session budget. Each uses tokens. Include the context it needs in the task.
+The main chat stays in the center. Each task gets a live pane on the right, or a compact row on narrow screens. Only the main chat appears in history and `/resume`. Each agent uses the current model and effort, with its own context, undo history and copy of the session budget. Each uses tokens. Include the context it needs in the task.
 
 **Coding together:** Try “Use two agents: one implement validation in `form.py`, one add tests in `test_form.py`. Coordinate the interface.” Agents can create and edit files and run commands. Ask shows approvals labeled with the agent number. Auto uses the sandbox; Full Access extends to agents launched in that mode. Plan restricts them to reading and searching.
 

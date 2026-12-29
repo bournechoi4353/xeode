@@ -237,24 +237,44 @@ class Session:
     @staticmethod
     def title(folder: Path) -> str:
         """The name the user gave a session, or its first message. Empty if there's neither."""
+        return Session._title(folder, listing=False)
+
+    @staticmethod
+    def _title(folder: Path, *, listing: bool) -> str:
         try:
-            return read(folder / "title").decode("utf-8", "replace").strip()
+            named = read(folder / "title").decode("utf-8", "replace").strip()
         except OSError:
-            pass
+            named = None
+        if named is not None and not listing:
+            return named
         try:
             with open(folder / "events.jsonl", encoding="utf-8", errors="replace") as events:
                 for line in events:  # the first message is near the start, so this rarely reads far
-                    if '"user"' not in line:
+                    if '"user"' not in line and not (listing and ('"parent_chat"' in line or '"reset"' in line)):
                         continue
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if listing and event["e"] == "set" and event["values"].get("parent_chat"):
+                        return ""
+                    if listing and event["e"] == "reset":
+                        # Older workers lack parent metadata. Only match their initial
+                        # developer rules, never project notes, task titles or user text.
+                        prefix = event["prefix"]
+                        if prefix and prefix[0].get("role") == "developer":
+                            rules = text_of(prefix[0])
+                            if rules.startswith("You are a read-only research agent. Inspect the project with read and search.") or re.search(
+                                    r"\nYou are agent \d+\. Work only on your assignment in the shared checkout\.", rules):
+                                return ""
+                        listing = False
+                    if named is not None:
+                        return named
                     if event["e"] == "add" and (text := next((text_of(i) for i in event["items"] if typed(i)), "")):
                         return " ".join(safe(text.removeprefix(DESIGN)).split())[:TITLE]
         except OSError:
             pass
-        return ""
+        return named or ""
 
     def rename(self, title: str) -> None:
         write_atomic(self.dir / "title", " ".join(safe(title).split())[:TITLE].encode())
@@ -269,7 +289,7 @@ class Session:
             except OSError:
                 continue  # deleted by another window
         return [Chat(folder.name, title, when) for when, folder in sorted(found, reverse=True)
-                if (title := Session.title(folder))]
+                if (title := Session._title(folder, listing=True))]
 
     @staticmethod
     def recent(root: Path, limit: int = 10) -> list[tuple[str, str]]:

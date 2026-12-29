@@ -68,6 +68,7 @@ class Agent:
         self.journal = Journal(session.root, session.dir, session.id)
         self.journal.turn = max(self.journal.turn, session.turn)
         self.tools = Toolbox(session, config, ui, self.journal, servers)
+        self.watch = None
         self.context = session.context
         self.spent = usage.total(usage.read(session=session.id))
         self._compact_after = config.compact_at
@@ -250,9 +251,12 @@ class Agent:
 
     def body(self) -> dict:
         settings = self.session.settings
+        items = self.context.items()
+        if self.watch:
+            items = [items[0], message("developer", self.watch.rules), *items[1:]]
         return {
             "model": settings["model"],
-            "input": self.context.items(),
+            "input": items,
             "tools": self.offered,
             "parallel_tool_calls": True,
             "reasoning": {"effort": self._level if settings["effort"] == "adaptive" else settings["effort"]},
@@ -267,8 +271,11 @@ class Agent:
         return self.body()
 
     def _send(self, body: dict, kind: str, on_text=lambda _: None):
+        def send():
+            return self.client.complete(body, on_text, self.ui.warn, session=self.session.id)
+
         with self.ui.busy("Summarizing" if kind == "compact" else self.doing):
-            reply = self.client.complete(body, on_text, self.ui.warn, session=self.session.id)
+            reply = self.watch.request(send) if self.watch else send()
         usage.log(reply.usage, session=self.session.id, project=str(self.session.root),
                   model=body["model"], kind=kind, turn=self.journal.turn,
                   effort=body["reasoning"]["effort"], phase=self._phase if kind == "turn" else kind,
@@ -289,6 +296,8 @@ class Agent:
             self.session.set_prefix([self.kept(message("developer", self.rules)), *self.context.prefix[1:]])
 
     def _check_budget(self) -> None:
+        if self.watch:
+            self.watch.check()
         budget = self.session.settings.get("budget") or 0
         if not budget:
             return
@@ -461,7 +470,8 @@ class Agent:
                 continue
             problem = self._auto_check()
             if not problem:
-                left_out = self._left_out(text)
+                checkpoint = self.watch and text.rstrip().split("\n")[-1].startswith("WATCH ")
+                left_out = not checkpoint and self._left_out(text)
                 if not (self.tools.planning or self.tools.designing or self.tools.refused
                         or text.rstrip().endswith("?") or left_out):
                     paths = self.journal.net_states(self.journal.turn)
@@ -515,11 +525,16 @@ class Agent:
                     continue
                 return text
             if fixes == self.config.check_retries:
+                if self.watch:
+                    raise Stopped("The configured check still fails after retries. Inspect the failure before resuming.")
                 self.ui.warn("The check still fails. Say continue to keep trying.")
                 return text
             fixes += 1
             self._retry()
             self.session.add([message("user", problem)])
+        if self.watch and steps:
+            self.watch.report(f"Reached {steps} steps; carrying progress into the next turn")
+            return "WATCH NEXT"
         raise Stopped(f"Paused after {steps} steps. Say continue to keep going.")
 
     def _request(self):
@@ -620,6 +635,9 @@ class Agent:
         """Returns the closing message if the model wrote one in advance and its check passed."""
         self.tools.closing = ""
         for i, call in enumerate(calls):
+            if self.watch and time.monotonic() >= self.watch.deadline:
+                self.session.add([result(c, "watch time limit reached") for c in calls[i:]])
+                self.watch.check()
             try:
                 output = self.tools.call(call)
             except KeyboardInterrupt:

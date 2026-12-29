@@ -173,6 +173,20 @@ When the whole design stands, xeode goes through it once more piece by piece, wi
 
 Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's limits.
 
+### Unattended work and benchmark monitoring
+
+For an **already running** benchmark, keep xeode checking on it for up to two days:
+
+```sh
+xeode --auto --watch 48 --watch-budget 200k --watch-file results.jsonl -p "Monitor the benchmark. Check progress every 15 minutes. Investigate failures while it runs, then summarize all results. Don't restart jobs or launch paid runs."
+```
+
+The agent can continue across turns, wait without making model calls, and wake early on a change to the optional file (metadata checked every 15 seconds during waits). `--watch-file` is relative to the launch directory. The agent gets the filename, not automatic access to the contents. Each check-in costs tokens. The fresh-token limit is additional to any session budget and checked between requests, not a hard billing cap. Status goes to stderr; checkpoints are in the chat. Temporary server errors get longer retries, not a replay of the job.
+
+Keep the machine awake and xeode running, e.g. in `tmux`. This isn't a daemon. For concurrent monitoring, start the job separately: shell commands run in the foreground and their children are stopped on exit. Watch mode allows explicit command timeouts up to the remaining watch time. Time limits don't interrupt in-flight API requests. Use a quiet results file rather than a constantly changing log.
+
+No extra permissions are granted. Without `--auto` this is read-only; `--auto` still denies requests that need approval when nobody is present. The agent is instructed to do independent work first. It exits successfully on reported completion, or stops with a nonzero status on a blocker, error or limit. Check the last checkpoint and use `-c` with a new watch and a continuation prompt to resume the latest session. Verify job state before restarting anything.
+
 ### Command line
 
 | | |

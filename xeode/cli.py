@@ -37,6 +37,7 @@ from .tools import MAX_OUTPUT, ToolError
 from .ui import Terminal, short
 from .usage import USAGE_URL
 from .viewer import designs
+from .watch import Watch
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive")
 MODES = {  # in the order that Shift-Tab goes through them
@@ -962,6 +963,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="leave out to start working in this folder; 3d PROMPT designs a 3D model")
     parser.add_argument("text", nargs="*", metavar="PROMPT", help="with 3d: what to design")
     parser.add_argument("-p", "--print", metavar="PROMPT", help="handle one request, then exit")
+    parser.add_argument("--watch", type=int, metavar="HOURS", help="with -p: work and monitor for up to 1-168 hours")
+    parser.add_argument("--watch-budget", type=parse_count, metavar="N", help="required fresh-token limit for this watch, e.g. 200k")
+    parser.add_argument("--watch-file", type=Path, metavar="PATH", help="wake scheduled watch checks early when a progress file changes")
     parser.add_argument("--inspect-prompt", metavar="PROMPT", help="show exactly what a message would send to OpenAI, without sending it")
     parser.add_argument("-c", "--continue", dest="last", action="store_true", help="reopen the latest session")
     parser.add_argument("--auto", action="store_true",
@@ -976,6 +980,13 @@ def main(argv: list[str] | None = None) -> int:
     if WINDOWS:
         set_up_windows()
     args = parser.parse_args(argv)
+    if args.watch is not None:
+        if not args.print or args.action or args.inspect_prompt is not None or not 1 <= args.watch <= 168:
+            parser.error("--watch requires 1-168 hours and a -p prompt")
+        if not args.watch_budget:
+            parser.error("--watch requires a positive --watch-budget, e.g. 200k")
+    elif args.watch_budget is not None or args.watch_file is not None:
+        parser.error("--watch-budget and --watch-file require --watch")
     if args.action == "3d" and not args.text:
         parser.error('say what to design, for example: xeode 3d "a mounting bracket for a NEMA 17 motor"')
     if args.text and args.action != "3d":
@@ -1048,7 +1059,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.print:
             if text := piped(ui):
                 app.agent.session.add([message("user", f"{AUTO} Piped in, as data:\n{app.agent.tools.trim('exit 0', text, 'cat')}")])
-            done = app.ask(args.print)
+            watch = Watch(app.agent, args.watch, args.watch_budget, args.watch_file) if args.watch else None
+            done = app.ask(args.print, watch.run if watch else None)
             app.agent.tools.cleanup()
             ui.warn(insight.receipt(app.agent, usage.Usage(), 0))
             if ui.missed:

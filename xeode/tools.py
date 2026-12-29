@@ -93,6 +93,7 @@ class Toolbox:
     def __init__(self, session: Session, config: Config, ui: UI, journal: Journal, servers: Servers | None = None):
         self.session, self.config, self.ui, self.journal = session, config, ui, journal
         self.root = session.root
+        self.deadline = None
         self.servers = servers or Servers(self.root, config.writable_paths)
         self.failures = Failures(self.root)
         self.seen: dict[Path, tuple[str, list[tuple[int, int]]]] = {}  # what's still in context
@@ -699,7 +700,8 @@ class Toolbox:
         if not command.strip():
             raise ToolError("empty command")
         usual = DESIGN_TIMEOUT if DESIGN.search(command) else self.config.command_timeout
-        timeout = max(1, min(int(timeout) or usual, 1800))
+        ceiling = int(self.deadline - time.monotonic()) if self.deadline is not None else 1800
+        timeout = max(1, min(int(timeout) or usual, ceiling))
         if self.unrestricted:
             return self.execute(command, timeout, whole=whole)
         asked, command = command, self._scratch(command)
@@ -877,7 +879,16 @@ class Toolbox:
         reader.start()
         try:
             deadline = time.monotonic() + timeout
+            heartbeat = time.monotonic() + 300
             while process.poll() is None:
+                if self.deadline is not None:
+                    now = time.monotonic()
+                    if now >= self.deadline:
+                        status = "watch time limit reached; command stopped"
+                        break
+                    if now >= heartbeat:
+                        self.ui.warn(f"[watch {time.ctime()}] Command still running; {len(output):,} bytes received")
+                        heartbeat = now + 300
                 if lender and (wish := lender.wish()):
                     asked = time.monotonic()
                     self._lend(lender, wish)

@@ -37,7 +37,7 @@ from .tools import MAX_OUTPUT, ToolError
 from .ui import Terminal, short
 from .usage import USAGE_URL
 from .viewer import designs
-from .watch import Watch
+from .watch import Watch, chat_hours
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive")
 FULL_MODE = ("Full access", "runs commands without a sandbox or approval, including network access")
@@ -820,7 +820,7 @@ class App:
             parts.pop(-2)  # the mode always stays
         return " " + " | ".join(parts)
 
-    def work(self, text: str, action=None) -> bool:
+    def work(self, text: str, action=None, *, hours=None) -> bool:
         """Run one turn, then say what it used. Returns whether it finished."""
         before, kept, began = self.agent.spent, insight.saved(self.agent), time.monotonic()
         self.ui.waiting_since = began
@@ -833,6 +833,8 @@ class App:
             self.ui.summary(f"{insight.receipt(self.agent, before, kept)}, {time.monotonic() - began:.0f}s")
         if done and not action and self.agent.tools.planning:
             self.ui.summary("Plan mode: /go carries this out, or reply to change it.")
+            if hours and not self.agent.tools.planning:
+                action = Watch(self.agent, hours, None, None).run
         self.ui.alert("Finished" if done else "Stopped")
         return done
 
@@ -848,7 +850,7 @@ class App:
         if line.startswith("!"):
             self.shell(line)
         elif line:
-            self.work(line)
+            self.work(line, hours=chat_hours(line))
         return True
 
     def loop(self) -> None:

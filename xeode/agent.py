@@ -646,7 +646,7 @@ class Agent:
         """Returns the closing message if the model wrote one in advance and its check passed."""
         self.tools.closing = ""
         for i, call in enumerate(calls):
-            if self.watch and time.monotonic() >= self.watch.deadline:
+            if self.watch and self.watch.expired():
                 self.session.add([result(c, "watch time limit reached") for c in calls[i:]])
                 self.watch.check()
             try:

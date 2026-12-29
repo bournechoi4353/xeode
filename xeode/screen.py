@@ -360,7 +360,8 @@ class Screen(Terminal):
         self._later(show)
         self.viewers.tell("waiting")
         try:
-            self._wait(question.done, worker)
+            if not self._wait(question.done, worker):
+                return "n", "chat deadline reached"
         finally:
             self._later(lambda: self._asked(question))
             self.viewers.tell("working")
@@ -400,8 +401,13 @@ class Screen(Terminal):
         self.picking.done.set()
         self.picking, self.items = None, []
 
-    def _wait(self, done: threading.Event, worker=None) -> None:
-        while not done.wait(0.1):
+    def _wait(self, done: threading.Event, worker=None) -> bool:
+        while True:
+            answered = done.wait(0.1)
+            if not worker and self.app.agent.watch and self.app.agent.watch.expired():
+                return False
+            if answered:
+                return True
             if worker:
                 worker.check()
             if self.closed.is_set():

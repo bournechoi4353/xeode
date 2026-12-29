@@ -131,6 +131,24 @@ def shown(ui):
 def idle(ui):
     until(lambda: not ui.jobs and not ui.working, "finishing")
 
+def test_chat_long_work_continues_then_restores_normal_turns(root):
+    def steps(ui, press):
+        ui.app.agent.config.max_steps = 1
+        press("Keep working until 2:00pm. Inspect a.py\r")
+        until(lambda: "WATCH DONE" in str(shown(ui)))
+        idle(ui)
+        assert ui.app.agent.watch is ui.app.agent.tools.deadline is None
+        press("hello\r")
+        until(lambda: "regular reply" in str(shown(ui)))
+        idle(ui)
+
+    ui, app, api = use(root, steps, completed(call("read", path="a.py")),
+                       completed(message("Verified\nWATCH DONE")), completed(message("regular reply")))
+    assert len(api.bodies) == 3
+    assert "Long-running chat" in json.dumps(api.bodies[0])
+    assert "x49 = 49" in json.dumps(api.bodies[1])
+    assert "Long-running chat" not in json.dumps(api.bodies[2])
+
 
 def test_savings_gauge(root):
     def steps(ui, press):
@@ -556,6 +574,23 @@ def test_an_edit_waits_for_an_answer(root):
         until(lambda: ui.question, "the question")
         assert "x1 = 1" in (root / "a.py").read_text() and ui.blocks[-1].kind == "diff" and ui.blocks[-1].open
         press("y")  # too soon: this could be the end of something being typed
+def test_long_chat_expires_while_waiting_for_edit_approval(root):
+    def steps(ui, press):
+        press("Continue until midnight. Change a.py\r")
+        until(lambda: ui.question, "edit approval")
+        ui.app.agent.watch.ends = 0
+        until(lambda: not ui.question, "approval timeout")
+        idle(ui)
+        assert "Chat deadline reached" in str(shown(ui))
+        assert ui.app.agent.watch is ui.app.agent.tools.deadline is None
+        press("hello\r")
+        until(lambda: "normal reply" in str(shown(ui)))
+        idle(ui)
+
+    _, _, api = use(root, steps, completed(EDIT), completed(message("normal reply")))
+    assert len(api.bodies) == 2
+    assert "x1 = 1" in (root / "a.py").read_text()
+
         time.sleep(screen.SETTLED + 0.1)
         assert ui.question and ui.box.text == "y"
         press("\x7f")

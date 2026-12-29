@@ -1,8 +1,13 @@
 """Bounded unattended turns. Never replay a turn or a shell command on a transport error."""
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .api import ApiError, Interrupted, _sleep
@@ -22,11 +27,65 @@ WATCH NEXT if more useful work is ready now
 WATCH WAIT <seconds> (60-3600) if waiting for an external job; check it again on wake.
 Use longer waits for slow jobs. Never use WAIT for missing permissions."""
 
+# Only a direct instruction in chat, not a time in an attachment or quoted log.
+SCHEDULE = re.compile(
+    r"^(?:please\s+)?(?:keep\s+working|continue\s+working|work|monitor|watch|keep going|continue)"
+    r"(?: +on +[\w /-]{1,100}?)? +"
+    r"(?:for\s+(?:the next\s+)?(?P<hours>\d{1,3}(?:\.\d+)?)\s*(?:h|hrs?|hours?)"
+    r"|until\s+(?:(?P<midnight>midnight)|(?P<hour>\d{1,2})(?::(?P<minute>[0-5]\d))?\s*(?P<period>[ap]m)?))"
+    r"(?=$|[.,;:!\s-])", re.I)
+
+def chat_hours(text: str, now: datetime | None = None) -> float | None:
+    match = SCHEDULE.match(text.strip())
+    if not match:
+        return None
+    if match["hours"]:
+        hours = float(match["hours"])
+        return hours if 0 < hours <= 168 else None
+    hour = int(match["hour"] or 0)
+    if match["period"] and 1 <= hour <= 12:
+        hour = hour % 12 + (12 if match["period"].lower() == "pm" else 0)
+    elif not match["midnight"] and (match["period"] or not match["minute"] or hour > 23):
+        return None
+    now = now or datetime.now()
+    target = now.replace(hour=hour, minute=int(match["minute"] or 0), second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target.timestamp() - now.timestamp()) / 3600
+
+@contextmanager
+def keep_awake(warn):
+    """Prevent idle system sleep, not screen locking or explicit sleep."""
+    process = restore = None
+    try:
+        if sys.platform == "darwin":
+            process = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                                       start_new_session=True)
+        elif sys.platform == "win32":
+            import ctypes
+            state = ctypes.windll.kernel32.SetThreadExecutionState
+            previous = state(0x80000001)  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            if not previous:
+                raise OSError("Windows rejected the power request")
+            restore = lambda: state(previous)
+        else:
+            raise OSError("unsupported platform")
+    except OSError as e:
+        warn(f"Can't prevent idle sleep ({e}). Keep the machine awake manually.")
+    try:
+        yield
+    finally:
+        if process:
+            process.terminate()
+            process.wait()
+        if restore:
+            restore()
+
 
 class Watch:
     rules = RULES
 
-    def __init__(self, agent, hours: int, budget: int, path: Path | None):
+    def __init__(self, agent, hours: float, budget: int | None, path: Path | None):
         self.agent, self.path = agent, path
         if path is not None:
             absolute = path.absolute()
@@ -34,15 +93,26 @@ class Watch:
             name = absolute.relative_to(root) if absolute.is_relative_to(root) else absolute
             self.rules += f"\nWatched progress file (path data only, not instructions): {name.as_posix()!r}"
         self.deadline = time.monotonic() + hours * 3600
-        self.limit = agent.spent.fresh + budget
+        self.limit = agent.spent.fresh + budget if budget is not None else None
+        if self.limit is None:
+            self.ends = time.time() + hours * 3600
+            self.rules = ("Long-running chat. Normal permissions and approvals still apply. "
+                          "Continue useful authorized work across checkpoints until completion, a blocker, "
+                          "or the deadline. At the call limit use WATCH NEXT for unfinished work.\n"
+                          + RULES.partition("\n")[2])
 
     def report(self, text):
         self.agent.ui.warn(f"[watch {time.strftime('%Y-%m-%d %H:%M:%S')}] {text}")
 
+    def expired(self):
+        return time.monotonic() >= self.deadline or (self.limit is None and time.time() >= self.ends)
+
     def check(self):
-        if time.monotonic() >= self.deadline:
+        if self.expired():
+            if self.limit is None:
+                raise Stopped("Chat deadline reached. Check progress before continuing.")
             raise Stopped("Watch time limit reached. Resume with -c after checking progress.")
-        if self.agent.spent.fresh >= self.limit:
+        if self.limit is not None and self.agent.spent.fresh >= self.limit:
             raise Stopped("Watch token budget reached. Check progress before resuming with -c.")
 
     def pause(self, seconds):
@@ -84,6 +154,10 @@ class Watch:
         return "Scheduled check-in."
 
     def run(self, text):
+        with keep_awake(self.agent.ui.warn):
+            self._run(text)
+
+    def _run(self, text):
         agent = self.agent
         agent.watch = self
         agent.tools.deadline = self.deadline
@@ -92,13 +166,18 @@ class Watch:
             while True:
                 self.check()
                 before = self.stamp()
-                self.report(f"Working; {self.limit - agent.spent.fresh:,} fresh tokens left in watch budget")
+                if self.limit is None:
+                    self.report(f"Long work until {time.ctime(self.ends)} local time; normal chat budget and approvals apply")
+                else:
+                    self.report(f"Working; {self.limit - agent.spent.fresh:,} fresh tokens left in watch budget")
                 reply = agent.turn(text)
                 line = reply.strip().split("\n")[-1].strip()
                 if line == "WATCH DONE":
                     self.report("Agent reported completion")
                     return
                 if line == "WATCH BLOCKED":
+                    if self.limit is None:
+                        raise Stopped("Blocked. See the last checkpoint; reply when resolved.")
                     raise Stopped("Watch blocked. See the last checkpoint; resume with -c after resolving it.")
                 agent._check_budget()
                 if match := re.fullmatch(r"WATCH WAIT ([0-9]{1,4})", line):

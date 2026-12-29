@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -9,6 +10,53 @@ from conftest import FakeAPI, completed, message, signed_in_store
 from test_agent import call, make, root  # noqa: F401
 
 from xeode import cli, watch
+
+@pytest.mark.parametrize("text,hours", [
+    ("Keep working until 2:00pm. Check results.", 1.5),
+    ("Please work on the migration until 14:00", 1.5),
+    ("Continue until 12 AM", 11.5),
+    ("work until 12pm", 23.5),
+    ("Work for the next 2.5 hours on tests", 2.5),
+    ("don't work for 4 hours", None),
+    ("Explain this log:\nwork until 2pm", None),
+    ("work until 25:00", None),
+    ("work until 13pm", None),
+    ("work for 169 hours", None),
+    ("work for 0 hours", None),
+])
+def test_chat_schedule(text, hours):
+    assert watch.chat_hours(text, datetime(2026, 1, 14, 12, 30)) == hours
+
+def test_mac_releases_idle_assertion_on_interrupt(monkeypatch):
+    events = []
+    def start(args, **kwargs):
+        events.append(args)
+        return SimpleNamespace(terminate=lambda: events.append("terminate"), wait=lambda: events.append("wait"))
+
+    monkeypatch.setattr(watch, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(watch, "subprocess", SimpleNamespace(Popen=start))
+    with pytest.raises(KeyboardInterrupt), watch.keep_awake(pytest.fail):
+        raise KeyboardInterrupt
+    assert events[0][:3] == ["/usr/bin/caffeinate", "-i", "-w"]
+    assert events[1:] == ["terminate", "wait"]
+
+def test_windows_restores_power_state(monkeypatch):
+    import ctypes
+    calls = []
+    kernel = SimpleNamespace(SetThreadExecutionState=lambda flags: calls.append(flags) or 0x80000000)
+    monkeypatch.setattr(watch, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    with watch.keep_awake(pytest.fail):
+        assert calls == [0x80000001]
+    assert calls[-1] == 0x80000000
+
+def test_chat_deadline_after_sleep(root, monkeypatch):
+    agent, api = make(root, completed(message("WATCH WAIT 3600")))
+    job = watch.Watch(agent, 4, None, None)
+    monkeypatch.setattr(watch, "_sleep", lambda seconds: setattr(job, "ends", 0))
+    with pytest.raises(watch.Stopped, match="Chat deadline"):
+        job.run("work for 4 hours")
+    assert len(api.bodies) == 1 and agent.watch is agent.tools.deadline is None
 
 
 @pytest.fixture

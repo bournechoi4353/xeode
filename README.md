@@ -173,6 +173,18 @@ When the whole design stands, xeode goes through it once more piece by piece, wi
 
 Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's limits.
 
+### Auto without permission prompts
+
+Press **Shift-Tab once** from Ask first, type `/mode auto`, or launch `xeode --auto`. Auto can edit project files and run sandboxed commands, including downloads and other network requests, without pausing. Commands start offline unless the agent requests network access. Automatic checks stay offline.
+
+Auto skips protected file reads, unapproved MCP actions and commands that can't be sandboxed instead of waiting. You can share additional folders with `readable_paths` in your config. For Git or SSH login approval use Ask first. Auto doesn't lend credentials. Explicit settings changes, spending warnings and switching to Full access can still require confirmation.
+
+**Use Auto with trusted code.** Network-enabled commands can send readable data off your machine or contact local services. The sandbox limits writes; it doesn't prevent disclosure. On macOS commands can read many files outside the project. Keep secrets out of accessible files.
+
+### Full access for this run
+
+While idle, press **Shift-Tab twice** from Ask first, or type `/mode full`. Confirm with `y` only in a trusted project: commands and checks can use your files, credentials and network without asking. Shift-Tab again switches to Plan; `/mode auto` returns directly to normal Auto. These changes don't overwrite the project's saved `/access` preference.
+
 ### Unattended work and benchmark monitoring
 
 For an **already running** benchmark, keep xeode checking on it for up to two days:
@@ -193,7 +205,7 @@ No extra permissions are granted. Without `--auto` this is read-only; `--auto` s
 |---|---|
 | `xeode`, `xeode -c` | open the app, or open it on the latest chat |
 | `xeode -p "fix the test"` | do one thing and exit. Without `--auto` it can only look. Text piped in goes along: `pytest \| xeode -p "why?"` |
-| `xeode --auto` | don't ask before edits in the project and sandboxed commands |
+| `xeode --auto` | allow project edits and sandboxed commands, including internet access, without asking |
 | `xeode --no-sandbox` | start in auto mode with full shell access for this invocation only |
 | `xeode 3d "a phone stand"` | design something in 3D |
 | `xeode --inspect-prompt "..."` | show what would be sent, without sending it |
@@ -207,7 +219,7 @@ No extra permissions are granted. Without `--auto` this is read-only; `--auto` s
 |---|---|
 | `@src/a.py`, `@src/a.py#20-45`, `@shot.png` | attach a file, some lines, or a picture |
 | `!command`, `!!command` | run it yourself; `!!` also shows the output to the model |
-| `/mode` | ask first, auto, or plan (look, but change nothing) |
+| `/mode` | ask first, auto, full access, or plan (look, but change nothing) |
 | `/access` | choose `full` or `sandbox` and remember it for this project |
 | `/plan`, `/go` | make a plan, then carry it out |
 | `/undo`, `/redo`, `/rewind` | take changes back, or return to an earlier message |
@@ -228,7 +240,7 @@ No extra permissions are granted. Without `--auto` this is read-only; `--auto` s
 | Enter, Ctrl-J | send, new line. While working, Enter asks a side question |
 | Ctrl-T | while working, queue a regular follow-up task instead |
 | Esc | stop the work |
-| Shift-Tab | change the mode: ask first, auto, plan |
+| Shift-Tab | while idle: Ask first → Auto → Full access (confirm with `y`, or skip to Plan with `n`) → Plan → Ask first |
 | Y, A, N | answer a question: yes, always, no. Or type what to do instead |
 | Tab | the list of chats: type to search, Enter to open, Ctrl-X to delete |
 | Ctrl-N, Ctrl-B, Ctrl-Q | new chat, hide the list, quit |
@@ -255,7 +267,7 @@ After `/mcp add` you can also paste what a server's page shows for other program
 | `/mcp off NAME`, `/mcp on NAME`, `/mcp remove NAME` | stop using it, use it again, forget it |
 
 - **It costs few tokens.** The model gets the names of your servers, about 190 tokens in a chat, and looks up a server's tools when it needs them. For the official servers for files, GitHub and the browser, 69 tools in all, we estimate that list at 2,800 tokens. As JSON, the way it is usually sent, it would be 15,600.
-- **It asks before each use,** in auto mode too, until you allow a tool or a server.
+- In Ask first it asks before each use until you allow a tool or server. Auto skips unapproved tools. Use `/mcp allow NAME` only for a trusted server.
 - **A key in what you add** goes to the Keychain or the Credential Manager, not into a file. xeode knows it by its name and its looks, and shows `[hidden]` in its place. It reads your keys only for a server that has one.
 - **A program starts in a folder of its own.** Add `--cwd .` after the name if it has to start in your project. xeode then asks before each start, because commands can change what is there.
 - **If your project has a `.mcp.json`,** xeode shows what is in there and uses none of it until you type `/mcp on NAME`.
@@ -292,13 +304,13 @@ Standing instructions belong in `AGENTS.md`. Keep it short, because it is part o
 
 ## Safety
 
-- Commands run in a sandbox — `sandbox-exec` on macOS, Windows' own process containment on Windows 11: they can write only in your project and a temporary folder, and have no network unless you allow it. `!command` is your own shell and isn't sandboxed.
+- Commands run in a sandbox — `sandbox-exec` on macOS, Windows' own process containment on Windows 11. Writes are limited to the project, a temporary folder and configured writable paths. Auto allows network requests without prompting. `!command` is your own shell and isn't sandboxed.
 - **Trusted projects only:** `/access full` asks once, switches to auto mode (unless planning), and remembers the project root for future interactive launches. Commands and automatic checks can use your SSH keys, environment and network, or change files anywhere your account can, without asking. `/undo` cannot recover changes outside the project or on remote machines. Ask and plan modes restore containment where available. `/access sandbox` revokes the setting now and for future launches. Already open sessions keep their own access. `--auto` and `--print` ignore saved full access; `--no-sandbox` explicitly enables it for one launch. This does not override OS or parent process restrictions.
 - MCP servers run outside the sandbox, with your rights, and see what the model sends them. Connect only those you trust. `/undo` takes back what one on your computer changed in the project, but not what one on the web did.
-- On Windows the sandbox needs Git for Windows 2.98 or later, because older ones can't start Git Bash inside it. With an older Git, xeode says so and asks before every command instead.
+- On Windows the sandbox needs Git for Windows 2.98 or later, because older ones can't start Git Bash inside it. With an older Git, Ask first asks before every command and Auto skips commands.
 - `/undo` covers files that git doesn't ignore. Outside a git repository, and in repositories inside your project, it covers edits but not what commands changed.
 - Checkpoints are kept in your repository as `refs/xeode/*`. A normal `git push` doesn't send them.
-- Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI, and to nobody else unless the model uses an MCP server that you connected.
+- Chats are stored in `~/.xeode`, readable only by you. Your prompts and the files the model reads go to OpenAI. Network commands and MCP tools can also send data elsewhere.
 - OpenAI offers no way to read what is left of your plan. Look at <https://chatgpt.com/settings/usage>.
 
 xeode isn't made or endorsed by OpenAI.

@@ -330,6 +330,11 @@ def environment(tmp: Path, network: bool = False) -> dict[str, str]:
             f"GIT_CONFIG_KEY_{n + 1}": "core.safecrlf", f"GIT_CONFIG_VALUE_{n + 1}": "false",  # no word about each file with other line endings
             "GIT_CONFIG_COUNT": str(n + 2)}
     env |= windows.environment(tmp, user_path()) if WINDOWS else {"TMPDIR": f"{tmp}/", "BASH_FUNC_mktemp%%": MKTEMP}
+    if network:
+        # Public network access must not invoke a host credential helper. An
+        # explicitly approved Lender can still append its own temporary helper.
+        env |= {"GIT_CONFIG_COUNT": str(n + 3), f"GIT_CONFIG_KEY_{n + 2}": "credential.helper",
+                f"GIT_CONFIG_VALUE_{n + 2}": "", "GIT_ASKPASS": "", "SSH_ASKPASS": "", "GH_PROMPT_DISABLED": "1"}
     if not network:  # trying again only takes time
         env |= {"npm_config_fetch_retries": "0", "PIP_RETRIES": "0"}
     return env | {

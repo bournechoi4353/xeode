@@ -717,14 +717,17 @@ def test_without_a_user_only_allowed_servers_are_used(app):
     assert ask(app, {"server": "demo", "tool": "add", "arguments": {"a": 2, "b": 3}}) == ["5"]
 
 
-def test_one_yes_covers_a_tool_or_in_auto_mode_the_server(app):
+def test_auto_skips_unapproved_tools_without_asking(app):
     keys = []
     app.ui.confirm = lambda question, *, key, auto: (keys.append((key, auto)), (True, ""))[1]
     do(app, f"/mcp add demo {ADD}")
     ask(app, {"server": "demo", "tool": "add", "arguments": {"a": 2, "b": 3}})
     app.ui.auto = True
-    ask(app, {"server": "demo", "tool": "add", "arguments": {"a": 2, "b": 3}})
-    assert keys == [("mcp:demo:add", False), ("mcp:demo", False)]  # False: auto mode by itself doesn't answer this
+    use = {"server": "demo", "tool": "add", "arguments": {"a": 2, "b": 3}}
+    assert "Blocked in Auto" in ask(app, use)[0]
+    app.ui.allowed.add("mcp:demo:add")
+    assert "5" in ask(app, use)[0]
+    assert keys == [("mcp:demo:add", False)]
 
 
 def test_a_server_on_this_computer_is_known_as_one(monkeypatch):

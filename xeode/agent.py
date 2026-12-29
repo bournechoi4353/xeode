@@ -576,7 +576,8 @@ class Agent:
         if not command or self.tools.planning or changes == self._checked:
             return ""
         self.ui.activity(f"check: {command}")
-        if self.tools.loose() and not self.ui.confirm(f"Run WITHOUT A SANDBOX: {command}", key=f"check:{command}", auto=False)[0]:
+        if self.tools.loose() and (self.tools.sandbox_auto or not self.ui.confirm(
+                f"Run WITHOUT A SANDBOX: {command}", key=f"check:{command}", auto=False)[0]):
             return ""
         try:
             status, output = self.tools.execute(command, self.config.command_timeout, whole=True)

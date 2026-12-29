@@ -317,7 +317,7 @@ def test_nothing_runs_uncontained_unless_somebody_allows_it(root, monkeypatch):
     monkeypatch.setattr(sandbox, "missing", lambda: "this Windows is too old")
     agent, _ = make(root, ui=Terminal(auto=True, interactive=False))
     run = call("run", command="touch made", network=True)
-    assert "nobody is here to allow commands" in agent.tools.call(run)
+    assert "sandbox unavailable" in agent.tools.call(run)
     agent.session.set(plan=True)
     assert "nothing could keep a command from changing files" in agent.tools.call(run)
     assert not (root / "made").exists()

@@ -367,6 +367,16 @@ CONNECT = f"{PYTHON} -c 'import socket; socket.create_connection((\"127.0.0.1\",
 
 @contained
 class TestSandbox:
+    def test_auto_can_connect_without_prompting(self, repo, port):
+        from test_agent import call, make
+        from xeode.ui import Terminal
+        agent, _ = make(repo, ui=Terminal(auto=True, interactive=False))
+        connect = CONNECT.replace("PORT", str(port[0]))
+        agent.tools.call(call("run", command=connect))
+        assert not port[1]
+        agent.tools.call(call("run", command=connect, network=True))
+        assert len(port[1]) == 1
+
     def test_allowed(self, run):
         assert run("echo hi > made && cat made").stdout == "hi\n"
         assert run('echo t > "$TMPDIR/x" && cat "$TMPDIR/x"').stdout == "t\n"

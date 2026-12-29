@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.cursor_shapes import CursorShape, DynamicCursorShapeConfig, ModalCursorShapeConfig
 from prompt_toolkit.enums import EditingMode
@@ -85,8 +86,11 @@ def build(app) -> PromptSession:
         event.current_buffer.insert_text("\n")
 
     @keys.add("s-tab", filter=~has_completions)
-    def _(event):
-        app.next_mode()
+    async def _(event):
+        if app.selected_mode == "auto":
+            await run_in_terminal(app.next_mode)
+        else:
+            app.next_mode()
         event.app.invalidate()
 
     return PromptSession(

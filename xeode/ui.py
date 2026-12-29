@@ -244,6 +244,11 @@ class Terminal:
             if answer in ("y", "yes", "n", "no"):
                 return answer[0] == "y"
 
+    def confirm_full(self, question: str, cycling: bool) -> bool:
+        if cycling:
+            question += " Say no to skip to Plan."
+        return self.confirm(question, key=None, auto=False)[0]
+
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]:
         """Ask before acting. Returns (allowed, note for the model)."""
         if (auto and self.auto) or key in self.allowed:

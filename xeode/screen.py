@@ -65,7 +65,7 @@ Esc, Ctrl-C    stop the current work
 Tab            go to the chat list: type to search, Enter opens, Ctrl-X deletes
 Ctrl-N         new chat
 Ctrl-B         show or hide the chat list
-Shift-Tab      next mode: ask first, auto (stops asking), plan (changes nothing)
+Shift-Tab      next mode: ask first, auto, full access (confirm), plan
 PgUp, PgDn     scroll, or use the mouse wheel
 Ctrl-Q         quit (chats save themselves)
 Drag over text to copy it. Click a chat, a button or the model name to use it."""
@@ -302,11 +302,15 @@ class Screen(Terminal):
     def ask(self, question: str) -> bool:
         return self.auto or self._question(question, [("y", "Yes"), ("n", "No")])[0] == "y"
 
+    def confirm_full(self, question: str, cycling: bool) -> bool:
+        skip = "Skip to Plan" if cycling else "Cancel"
+        return self._question(question, [("n", skip), ("y", "Enable full access")])[0] == "y"
+
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]:
         command = question.startswith("Run")
         if not ((auto and self.auto) or key in self.allowed):
             self.alert("Waiting for your approval")
-            always = {"edits": "Always allow edits", "run": "Always allow this command", "network": "Always allow network",
+            always = {"edits": "Always allow edits", "run": "Always allow this command",
                       "read": "Always allow this file", "mcp": f"Always allow this {'tool' if (key or '').count(':') > 1 else 'server'}",
                       "mcp-start": "Always start it"}.get((key or "").split(":")[0])
             choices = [("y", "Yes"), *([("a", always)] if always else []), *([("s", "Stop asking")] if auto else []), ("n", "No")]
@@ -550,7 +554,7 @@ class Screen(Terminal):
         elif kind == "open" and value != self.current:
             app.switch(value)
         elif kind == "mode":
-            app.set_mode(value)
+            app.next_mode()
             self._say_mode()
         elif kind == "delete":
             title = next((c.title for c in self.chats if c.id == value), "this chat")
@@ -631,7 +635,8 @@ class Screen(Terminal):
 
     def next_mode(self) -> None:
         """Shift-Tab. While xeode works, asking can be switched at once, but not planning: the model was told which it is."""
-        from .cli import MODES
+        if self.question and ("y", "Enable full access") in self.question.choices:
+            return self._answer("n")
         if self.working and self.mode == "plan":
             return self.notify("xeode is still planning. You can change the mode when it finishes.")
         if self.working:
@@ -639,8 +644,7 @@ class Screen(Terminal):
             if self.auto and self.question and self.question.auto:
                 self._answer("y")
             return
-        modes = list(MODES)
-        self._queue("mode", modes[(modes.index(self.mode) + 1) % len(modes)])
+        self._queue("mode")
 
     def stop(self) -> None:
         """Interrupt the work on the main thread, as Ctrl-C would."""
@@ -755,7 +759,7 @@ class Screen(Terminal):
     def _edge(self, left: str, right: str) -> list:
         pad, room = self._column()
         labels = {"plan": [" Plan mode: files won't change ", " Plan mode "],
-                  "auto": [" Auto mode: edits and sandboxed commands run without asking ", " Auto mode "]}.get(self.mode, [])
+                  "auto": [" Auto mode: project edits and sandboxed internet access ", " Auto mode "]}.get(self.mode, [])
         if self.no_sandbox and self.mode == "auto":
             labels = [" Full access: commands run without a sandbox ", " Full access "]
         label = next((text for text in labels if len(text) < room - 3), "") if left == "╭" else ""
@@ -780,7 +784,8 @@ class Screen(Terminal):
             left = [("class:button", "☰ ", self.toggle_sidebar)]
         from .cli import MODES
         right = []
-        for label, action in ((MODES[self.mode][0], self._pick_mode), (stats.get("model", ""), lambda: self._queue_command("/model")),
+        selected = "full" if self.no_sandbox and self.mode == "auto" else self.mode
+        for label, action in ((MODES[selected][0], self._pick_mode), (stats.get("model", ""), lambda: self._queue_command("/model")),
                               (stats.get("effort", ""), lambda: self._queue_command("/effort"))):
             right += [("", "  "), ("class:button", f"{label} ▾", action)]
         used = sum(width_of(p[1]) for p in left)

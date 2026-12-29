@@ -232,19 +232,64 @@ SHIFT_TAB = "\x1b[Z"
 
 def test_shift_tab_goes_through_the_modes(root):
     def steps(ui, press):
-        for mode, says in (("auto", "asks about the network"), ("plan", "changes no files"), ("ask", "asks before")):
+        for mode, says in (("auto", "sandboxed internet"), ("plan", "changes no files"), ("ask", "asks before")):
             press(SHIFT_TAB)
+            if mode == "plan":
+                until(lambda: ui.question, "full access confirmation")
+                assert not ui.app.agent.tools.unrestricted
+                press(SHIFT_TAB)
             until(lambda: ui.mode == mode, mode)
             idle(ui)
             assert says in ui.notice and ui.app.mode == mode
             edge = "".join(p[1] for p in ui._edge("╭", "╮")[0])
             assert (mode.capitalize() in edge) == (mode != "ask")
         press("/mode\r")
-        until(lambda: ui.picking and len(ui.items) == 3, "the choices")
+        until(lambda: ui.picking and [i.value for i in ui.items] == ["ask", "auto", "full", "plan"], "the choices")
         press("\x1b[B\r")
         until(lambda: ui.mode == "auto", "choosing")
     use(root, steps)
 
+
+def test_project_access_picker_tracks_saved_access_not_temporary_mode(root):
+    def steps(ui, press):
+        press("/access full\r")
+        until(lambda: ui.question, "confirm saved access")
+        time.sleep(screen.SETTLED + 0.1)
+        press("y")
+        until(lambda: ui.app.agent.tools.unrestricted, "saved full access")
+        idle(ui)
+        press(SHIFT_TAB)
+        until(lambda: ui.mode == "plan", "leaving full access")
+        idle(ui)
+        press("/access\r")
+        until(lambda: ui.picking, "saved access picker")
+        assert ui.items[ui.index].value == "full"
+        press("\x1b[A\r")
+        until(lambda: not ui.app.config.full_access_projects, "revoke saved access")
+        idle(ui)
+        assert not Config.load().full_access_projects and not ui.no_sandbox
+    use(root, steps)
+
+def test_shift_tab_full_access_requires_confirmation_and_can_be_left(root):
+    def steps(ui, press):
+        press(SHIFT_TAB)
+        until(lambda: ui.question, "full access confirmation")
+        assert "credentials" in ui.question.text and ui.question.choices[0][0] == "n"
+        time.sleep(screen.SETTLED + 0.1)
+        press("y")
+        until(lambda: ui.app.agent.tools.unrestricted, "full access")
+        idle(ui)
+        assert "Full access" in ui.notice
+        assert "Full access" in "".join(p[1] for p in ui._draw_header(120, 1)[0])
+        assert not Config.load().full_access_projects
+        press(SHIFT_TAB)
+        until(lambda: ui.mode == "plan", "leaving full access")
+        idle(ui)
+        assert not ui.no_sandbox and not ui.app.agent.tools.unrestricted
+        press("/mode auto\r")
+        until(lambda: ui.mode == "auto", "sandboxed auto")
+        assert not ui.app.agent.tools.unrestricted
+    use(root, steps, auto=True)
 
 def test_vim_keys_work_as_soon_as_they_are_on(root):
     def steps(ui, press):
@@ -285,23 +330,29 @@ def test_asking_can_be_switched_off_at_a_question(root):
         assert "x1 = 'one'" in (root / "a.py").read_text()
 
 
-def test_the_network_still_asks_in_auto_mode_until_allowed(root):
+def test_shift_tab_during_network_question_continues_in_sandbox(root):
+    def steps(ui, press):
+        press("fetch\r")
+        until(lambda: ui.question, "network approval")
+        assert "NETWORK ACCESS" in ui.question.text
+        press(SHIFT_TAB)
+        until(lambda: not ui.question, "switch to Auto without a second approval")
+        until(lambda: (root / "received").exists(), "command ran")
+        idle(ui)
+        assert ui.auto and not ui.no_sandbox and not ui.allowed
+    run = call("run", command="echo ok > received", network=True)
+    use(root, steps, completed(run), completed(message("Done")))
+
+def test_auto_network_does_not_prompt_or_persist_in_ask(root):
     def steps(ui, press):
         press("go\r")
-        until(lambda: ui.question, "the first question")
-        assert ui.question.choices == [("y", "Yes"), ("a", "Always allow network"), ("n", "No")]
-        press(SHIFT_TAB)  # asking first again, which doesn't answer it
-        until(lambda: not ui.auto, "switching")
-        assert ui.question
+        until(lambda: any(b.text == "Done" for b in ui.blocks), "two commands without asking")
+        assert not ui.question and not ui.allowed
+        idle(ui)
         press(SHIFT_TAB)
-        until(lambda: ui.auto, "switching back")
-        assert ui.question
+        until(lambda: ui.question, "full access confirmation")
         time.sleep(screen.SETTLED + 0.1)
-        press("a")
-        idle(ui)
-        until(lambda: any(b.text == "Done" for b in ui.blocks), "the end")  # the second command didn't ask
-        idle(ui)
-        press(SHIFT_TAB)  # plan
+        press("n")  # skip to plan
         until(lambda: ui.mode == "plan", "planning")
         idle(ui)
         press(SHIFT_TAB)
@@ -352,10 +403,8 @@ def test_mcp_servers_can_be_allowed_at_a_question(root):
         until(lambda: ui.auto, "switching")
         ui.allowed.clear()
         press("go on\r")
-        allow(ui, press, "Always start it")
-        until(lambda: ui.question and "Start" not in ui.question.text, "the next question")
-        allow(ui, press, "Always allow this server")
         until(lambda: any(b.text == "Done" for b in ui.blocks), "the end")
+        assert not ui.question and not ui.app.servers.get("demo").ready
         idle(ui)
     use(root, steps, add(1), add(2), completed(message("Two sums")), add(3), completed(message("Done")))
 

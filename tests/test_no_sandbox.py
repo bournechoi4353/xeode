@@ -35,12 +35,17 @@ def test_permission_is_not_saved(root):
     assert prompts.SANDBOX_RULE in text_of(normal.context.prefix[0])
 
 
-def test_normal_auto_still_requires_approval(root, tmp_path):
+def test_normal_auto_network_stays_sandboxed(root, tmp_path, monkeypatch):
     agent, _ = make(root, ui=Terminal(auto=True, interactive=False))
     outside = tmp_path / "outside"
     outside.write_text("private")
-    assert "declined" in agent.tools.call(call("read", path=str(outside)))
-    assert "without network=true" in agent.tools.call(call("run", command="echo hi", network=True))
+    assert "Blocked in Auto" in agent.tools.call(call("read", path=str(outside)))
+    monkeypatch.setenv("GH_TOKEN", "private")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "private")
+    monkeypatch.setattr(cli.git, "Lender", lambda *a: (_ for _ in ()).throw(AssertionError("borrowed login")))
+    assert agent.tools.call(call("run", command='echo "hi$GH_TOKEN$SSH_AUTH_SOCK"', network=True)) == "hi"
+    agent.tools.call(call("run", command="echo changed > ../outside", network=True))
+    assert outside.read_text() == "private"
 
 
 def test_windows_host_shell_preserves_user_folders(root, monkeypatch):
@@ -48,6 +53,23 @@ def test_windows_host_shell_preserves_user_folders(root, monkeypatch):
     _, env = windows.bash("echo ok", unrestricted=True)
     assert "LOCALAPPDATA=" not in env["XEODE_RUN0"]
 
+
+def test_mode_full_is_temporary_and_explicit(root):
+    agent, _ = make(root)
+    app = cli.App(agent.client, agent.config, agent.ui, root)
+    app.agent = agent
+    app.ui.answer = False, ""
+    app.command("/mode full")
+    assert app.ui.asked and not agent.tools.unrestricted
+    app.ui.answer = True, ""
+    app.command("/mode full always")
+    assert not agent.tools.unrestricted
+    app.command("/mode full")
+    assert agent.tools.unrestricted and prompts.HOST_RULE in text_of(agent.context.prefix[0])
+    app.command("/mode auto")
+    assert app.ui.auto and not agent.tools.unrestricted
+    assert prompts.SANDBOX_RULE in text_of(agent.context.prefix[0])
+    assert not Config.load().full_access_projects
 
 def test_access_picker_remembers_only_this_project(root, monkeypatch):
     agent, _ = make(root)

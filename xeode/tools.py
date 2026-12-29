@@ -69,6 +69,7 @@ class UI(Protocol):
     def busy(self, label: str) -> ContextManager: ...
     auto: bool  # what stays in the project and the sandbox needs no approval
     no_sandbox: bool
+    allowed: set[str]
     def confirm(self, question: str, *, key: str | None, auto: bool) -> tuple[bool, str]: ...
     def show_design(self, root: Path, folder: Path) -> str: ...
 
@@ -120,6 +121,18 @@ class Toolbox:
     @property
     def unrestricted(self) -> bool:
         return self.ui.no_sandbox and self.ui.auto and not self.planning
+
+    @property
+    def sandbox_auto(self) -> bool:
+        return self.ui.auto and not self.ui.no_sandbox and not self.planning
+
+    def _protected(self, question: str, key: str, hint: str) -> tuple[bool, str]:
+        """Auto skips protected actions rather than waiting for someone to approve them."""
+        if self.sandbox_auto:
+            if key in self.ui.allowed:
+                return True, ""
+            raise self._refused(f"Blocked in Auto: {hint}. Continue with other work; don't bypass the restriction.")
+        return self.ui.confirm(question, key=key, auto=False)
 
     @property
     def designing(self) -> bool:
@@ -198,11 +211,13 @@ class Toolbox:
         path = Path(os.path.realpath(self._path(name)))
         if (home() / "mcp").resolve() not in path.parents:  # that one has what MCP servers wrote
             self._keep_out(path)
-        reason = None if self._inside(path) else "outside the project"
+        shared = self.sandbox_auto and any(sandbox.holds(os.path.expanduser(p), str(path))
+                                           for p in (*self.config.readable_paths, *self.config.writable_paths) if p)
+        reason = None if self._inside(path) or shared else "outside the project"
         if is_sensitive(path):
             reason = "a file that may hold secrets"
         if reason and not self.unrestricted and path.exists():
-            ok, why = self.ui.confirm(f"Read {path} ({reason})?", key=f"read:{path}", auto=False)
+            ok, why = self._protected(f"Read {path} ({reason})?", f"read:{path}", reason)
             if not ok:
                 raise self._declined(f"reading {name}", why)
         return path
@@ -706,33 +721,40 @@ class Toolbox:
             return self.execute(command, timeout, whole=whole)
         asked, command = command, self._scratch(command)
         loose = self.loose()
-        lender = git.Lender(command, self.root) if network and not loose else None
-        question = f"Run{f' WITH NETWORK ACCESS{lender.said}' if lender else ' WITHOUT A SANDBOX' if loose else ''}: {command}"
+        if loose and self.sandbox_auto:
+            raise self._refused("Command blocked in Auto: sandbox unavailable. Use read and search instead.")
+        # Auto can use the network, never the user's Git/SSH login broker.
+        lender = git.Lender(command, self.root) if network and not loose and not self.sandbox_auto else None
+        access = " WITHOUT A SANDBOX" if loose else " WITH NETWORK ACCESS" if network else ""
+        question = f"Run{access}{lender.said if lender else ''}: {command}"
         if self.planning:
             question += "\n(plan mode: it can't change project files)"
         elif not self.journal.is_git:
             question += "\n(not a git repo, so /undo can't reverse what commands change)"
-        # In auto mode the user can allow the network as a whole, but not for a command that gets a login.
-        key = "network" if lender and not lender.said and self.ui.auto else f"run:{network}:{self.planning}:{command}"
-        ok, why = self.ui.confirm(question, key=key, auto=not network and not loose)
+        key = f"run:{network}:{self.planning}:{command}"
+        ok, why = self.ui.confirm(question, key=key, auto=not loose and not (network and self.planning))
         if not ok and why == ABSENT:  # nobody said no, so this shouldn't end the work
             raise self._refused("not run: nobody is here to allow " + (
                 "the network. Do the work without network=true, and say at the end what that left unchecked" if self.ui.auto and not loose
                 else "commands. Use read and search to look at files"))
         if not ok:
             raise self._declined("this command", why)
+        # Shift-Tab can enable Auto while an Ask-mode network question is open.
+        if self.sandbox_auto:
+            lender = None
         status, text = self.execute(command, timeout, bool(network), lender, whole)
         return status, text if command == asked else _told(text, ["/tmp is closed, so $TMPDIR was used in its place"])
 
     def loose(self) -> bool:
-        """Whether commands can't be contained on this computer. Each one needs the user's yes then, also in auto mode."""
+        """Whether commands can't be contained. Ask requires approval; Auto won't run them."""
         if self.unrestricted or not (why := sandbox.missing()):
             return False
         if self.planning:
             raise ToolError("plan mode is on, and on this computer nothing could keep a command from changing files; use read and search")
         if not self._said:
             self._said = True
-            self.ui.warn(f"Commands can't run in a sandbox here, so xeode asks before each one: {why}.")
+            action = "Auto skips them" if self.sandbox_auto else "xeode asks before each one"
+            self.ui.warn(f"Commands can't run in a sandbox here, so {action}: {why}.")
         return True
 
     def _scratch(self, command: str) -> str:
@@ -853,7 +875,7 @@ class Toolbox:
     def _lend(self, lender: git.Lender, wish: git.Wish) -> None:
         """A command that didn't say so wants a login, such as an install that takes something from a private repository."""
         found = git.login(wish.host, wish.path)
-        if found and not self.ui.confirm(f"This command asks for your {git.called(wish.host)} login. Lend it?", key=f"login:{wish.host}", auto=False)[0]:
+        if found and (self.sandbox_auto or not self.ui.confirm(f"This command asks for your {git.called(wish.host)} login. Lend it?", key=f"login:{wish.host}", auto=False)[0]):
             found = None
         lender.grant(wish, found)
 
@@ -917,8 +939,8 @@ class Toolbox:
         if server.ready:
             return
         if not sure and not server.entry.get("start") and (what := server.inside()):
-            ok, why = self.ui.confirm(f"Start the MCP server {server.name}? It runs outside the sandbox and uses {what}, which commands can change.\n{server.command}{server.details}",
-                                      key=f"mcp-start:{server.name}", auto=False)
+            ok, why = self._protected(f"Start the MCP server {server.name}? It runs outside the sandbox and uses {what}, which commands can change.\n{server.command}{server.details}",
+                                      f"mcp-start:{server.name}", f"server startup requires /mcp allow {server.name}")
             if not ok and why == ABSENT:
                 raise self._refused(f"{server.name} wasn't started: it uses files that commands can change, and nobody is here to allow that. The user can allow it for good with /mcp allow {server.name}")
             if not ok:
@@ -972,8 +994,8 @@ class Toolbox:
         doubt = self.planning and not _only_reads(tool)
         if doubt or not server.allowed:
             question = f"Use {server.name}: {name}" + (f"\n{shown}" if shown else "") + ("\n(plan mode: the server doesn't say that this only reads)" if doubt else "")
-            key = f"mcp:{server.name}" + ("" if self.ui.auto and not doubt else f":{name}{':plan' * doubt}")
-            ok, why = self.ui.confirm(question, key=key, auto=False)
+            key = f"mcp:{server.name}" + ("" if self.unrestricted else f":{name}{':plan' * doubt}")
+            ok, why = self._protected(question, key, f"tool requires approval or /mcp allow {server.name}")
             if not ok and why == ABSENT:
                 raise self._refused(f"not used: nobody is here to allow it. The user can allow this server for good with /mcp allow {server.name}")
             if not ok:

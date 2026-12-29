@@ -40,13 +40,14 @@ from .viewer import designs
 from .watch import Watch
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive")
+FULL_MODE = ("Full access", "runs commands without a sandbox or approval, including network access")
 MODES = {  # in the order that Shift-Tab goes through them
     "ask": ("Ask first", "asks before it edits files or runs commands"),
-    "auto": ("Auto", "edits and runs sandboxed commands; asks about the network and MCP servers"),
+    "auto": ("Auto", "project edits and sandboxed internet access without asking; skips protected actions"),
+    "full": FULL_MODE,
     "plan": ("Plan", "looks and plans, but changes no files"),
 }
 ACCESS = {"sandbox": "use normal sandbox protections", "full": "allow full shell, SSH and network access in auto mode"}
-FULL_MODE = ("Full access", "runs commands without a sandbox or approval, including network access")
 ALERTS = {"off": "do nothing", "bell": "ring the terminal's bell"} | ({"desktop": "show a notification"} if sys.platform == "darwin" else {})
 COMMANDS = {  # name: (arguments, description)
     "context": ("[show|pin|unpin|drop N]", "what's using space"),
@@ -54,7 +55,7 @@ COMMANDS = {  # name: (arguments, description)
     "cost": ("", "tokens used and estimated savings by session, project and overall"),
     "budget": ("[N|off]", "limit this session's tokens, e.g. 200k"),
     "why": ("", "what used the tokens last turn, and how to use fewer"),
-    "mode": ("[ask|auto|plan]", "what it may do without asking (Shift-Tab)"),
+    "mode": ("[ask|auto|full|plan]", "what it may do without asking (Shift-Tab)"),
     "access": ("[sandbox|full]", "choose and remember shell access for this project"),
     "plan": ("[TEXT]", "plan mode on or off: look, but don't change files"),
     "go": ("[NOTE]", "leave plan mode and carry out the plan"),
@@ -339,15 +340,34 @@ class App:
         self.agent.session.set(plan=mode == "plan")
         self.ui.auto = mode == "auto"  # so /go asks, unless the user says otherwise
 
+    @property
+    def selected_mode(self) -> str:
+        return "full" if self.agent.tools.unrestricted else self.mode
+
+    def select_mode(self, mode: str, *, cycling=False) -> None:
+        full = mode == "full"
+        if full and not self.ui.no_sandbox:
+            question = ("Enable full access for this run? Commands and checks can use your files, "
+                        "credentials and network without a sandbox or approval.")
+            if not self.ui.confirm_full(question, cycling):
+                if cycling:
+                    self.set_mode("plan")
+                return
+        self.set_mode("auto" if full else mode)
+        if self.ui.no_sandbox != full:
+            self.ui.no_sandbox = full
+            self.agent.refresh_access()
+
     def next_mode(self) -> None:
         modes = list(MODES)
-        self.set_mode(modes[(modes.index(self.mode) + 1) % len(modes)])
+        self.select_mode(modes[(modes.index(self.selected_mode) + 1) % len(modes)], cycling=True)
 
     def do_access(self, rest):
-        current = "full" if self.ui.no_sandbox else "sandbox"
-        choice = rest or self.ui.pick("Project access", list(ACCESS.items()), current)
+        saved_access = "full" if str(self.root) in self.config.full_access_projects else "sandbox"
+        choice = rest or self.ui.pick("Saved project access", list(ACCESS.items()), saved_access)
         if choice is None:
-            self.ui.info(f"Access: {current} in auto mode. Use /access sandbox or /access full.")
+            current = "full" if self.ui.no_sandbox else "sandbox"
+            self.ui.info(f"Access: {current} in auto mode. Saved: {saved_access}. Use /access sandbox or /access full.")
             return
         if not choice:
             return
@@ -373,23 +393,22 @@ class App:
         self.ui.info(f"Saved for this project: {choice} access in auto mode. Current mode: {self.mode}.")
 
     def do_mode(self, rest):
-        modes = MODES | {"auto": FULL_MODE} if self.ui.no_sandbox else MODES
-        rest = rest or self.ui.pick("Mode", [(mode, about) for mode, (_, about) in modes.items()], self.mode)
+        rest = rest or self.ui.pick("Mode", [(mode, about) for mode, (_, about) in MODES.items()], self.selected_mode)
         if rest == "":
             return
         if rest:
             mode, _, always = rest.partition(" ")
             if mode not in MODES or always not in ("", "always"):
-                raise ValueError("Use /mode ask, /mode auto or /mode plan. /mode auto always starts every chat that way.")
+                raise ValueError("Use /mode ask, /mode auto, /mode full or /mode plan. /mode auto always starts every chat that way.")
             if always:
-                if mode == "plan":
+                if mode not in ("ask", "auto"):
                     raise ValueError("Only ask and auto can be the mode that chats start in.")
                 self.config.mode = mode
                 self.config.save("mode")
-            self.set_mode(mode)
-        name, about = modes[self.mode]
+            self.select_mode(mode)
+        name, about = MODES[self.selected_mode]
         if self.mode == "auto" and not self.ui.no_sandbox and sandbox.missing():
-            about = "edits files; there is no sandbox here, so it asks before each command"
+            about = "edits files; there is no sandbox here, so it skips commands"
         self.ui.info(f"{name}: {about}.")
 
     def do_plan(self, rest):
@@ -419,7 +438,7 @@ class App:
         elif rest:
             write_atomic(path, rest.encode())
         check = self.agent.check_command
-        how = "There is no sandbox here, so xeode asks each time." if sandbox.missing() else "It runs in the sandbox without asking, and without network access."
+        how = "There is no sandbox here, so Ask prompts and Auto skips checks." if sandbox.missing() else "It runs in the sandbox without asking, and without network access."
         if self.ui.no_sandbox:
             how = "In auto mode it runs without a sandbox, with your permissions."
         self.ui.info(f"After edits: {check}\n{how}" if check else "No automatic check. Set one with, for example, /check pytest -q")
@@ -969,7 +988,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inspect-prompt", metavar="PROMPT", help="show exactly what a message would send to OpenAI, without sending it")
     parser.add_argument("-c", "--continue", dest="last", action="store_true", help="reopen the latest session")
     parser.add_argument("--auto", action="store_true",
-                        help="don't ask before project edits and sandboxed commands (the network and MCP servers still ask)")
+                        help="allow project edits and sandboxed commands with internet access; skip protected actions")
     parser.add_argument("--plain", action="store_true", help="scroll in the terminal instead of filling it")
     parser.add_argument("--no-sandbox", action="store_true",
                         help="start in auto mode with your full shell permissions, network and credentials; trusted projects only")

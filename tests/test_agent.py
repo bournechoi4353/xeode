@@ -642,16 +642,20 @@ def test_file_changed_during_approval(root):
     assert (root / "a.py").read_text() == "user edit\n"
 
 
-def test_auto_mode_still_guards_network_and_outside_reads(root, tmp_path):
+def test_auto_network_and_scoped_reads(root, tmp_path, monkeypatch):
     (tmp_path / "outside.txt").write_text("x")
     (root / ".env").write_text("K=1")
-    agent, _ = make(root, ui=Terminal(auto=True, interactive=False))
+    ui = Terminal(auto=True, interactive=True)
+    monkeypatch.setattr(ui, "_input", lambda *args: pytest.fail("Auto waited for approval"))
+    agent, _ = make(root, ui=ui)
     assert agent.tools.call(call("run", command="echo hi")) == "hi"
     said = agent.tools.call(call("run", command="echo hi", network=True))
-    assert "without network=true" in said and "declined" not in said  # or the model would drop the whole job
-    assert "declined" in agent.tools.call(call("read", path=str(tmp_path / "outside.txt")))
+    assert said == "hi"
+    assert "Blocked in Auto" in agent.tools.call(call("read", path=str(tmp_path / "outside.txt")))
+    agent.config.readable_paths = [str(tmp_path)]
+    assert "x" in agent.tools.call(call("read", path=str(tmp_path / "outside.txt")))
     said = agent.tools.call(call("read", path=".env"))
-    assert "declined" in said and "ask for it again" not in said  # nobody is here who could
+    assert "Blocked in Auto" in said and "K=1" not in said
 
 
 def test_run_output_is_shortened_and_retrievable(root):

@@ -107,6 +107,8 @@ class Agent:
         return hashlib.sha256(self._agents_text().encode()).hexdigest()
 
     def _limited(self, name: str, text: str, tokens: int) -> str:
+        if tokens <= 0:
+            return text
         short, cut = preview(text, tokens)
         if cut:
             self.ui.warn(f"{name} is over its {tokens:,}-token limit, so only part of it is loaded.")

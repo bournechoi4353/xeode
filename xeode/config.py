@@ -130,8 +130,8 @@ class Config:
     output_ok_tokens: int = 1_000  # preview size for commands that succeed
     output_fail_tokens: int = 2_500  # preview size for commands that fail
     output_show_tokens: int = 10_000  # preview size for commands that only show files
-    agents_tokens: int = 4_000
-    plan_tokens: int = 1_500
+    agents_tokens: int = 0  # load the full project instructions by default
+    plan_tokens: int = 0  # load the full project plan by default
     failures_tokens: int = 500
     max_steps: int = 50  # model calls per user message
     budget: int = 0  # fresh tokens per session; 0 means no limit

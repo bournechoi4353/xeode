@@ -900,23 +900,36 @@ def test_resume_after_a_crash(root):
     assert api.bodies[0]["input"][:2] == agent.context.prefix
 
 
-def test_memory_files_are_loaded_with_limits(root):
+def test_memory_files_are_sent_in_full_by_default(root):
+    agents = "Use tabs.\n" + "filler words here\n" * 1500 + "Final rule."
+    plan = "- [ ] step one\n" * 600 + "- [ ] final step"
+    (root / "AGENTS.md").write_text(agents)
+    (root / "PLAN.md").write_text(plan)
+    agent, api = make(root, completed(message("ok")))
+    agent.turn("one")
+    sent = text_of(api.bodies[0]["input"][1])
+    assert agents in sent and plan in sent
+    assert not any("token limit" in s for s in agent.ui.shown)
+
+def test_memory_files_respect_explicit_limits(root):
     (root / "AGENTS.md").write_text("Use tabs.\n" + "filler words here\n" * 3000)
-    (root / "PLAN.md").write_text("- [ ] step one")
+    (root / "PLAN.md").write_text("- [ ] step one\n" * 600)
     Failures(root).add("Tried X; fails because Y")
-    agent, _ = make(root)
+    agent, _ = make(root, agents_tokens=4000, plan_tokens=1500)
     text = json.dumps(agent.context.prefix)
     assert "Use tabs." in text and "step one" in text and "Tried X" in text
+    assert "[shortened; read PLAN.md for the rest]" in text
     assert any("AGENTS.md is over" in s for s in agent.ui.shown) and agent.context.prefix_tokens() < 7000
 
 
 def test_changed_agents_file_is_appended_not_rewritten(root):
     agent, api = make(root, completed(message("a")), completed(message("b")))
     agent.turn("one")
-    (root / "AGENTS.md").write_text("New rule.")
+    rule = "New rule.\n" * 2000 + "Last instruction."
+    (root / "AGENTS.md").write_text(rule)
     agent.turn("two")
     assert api.bodies[1]["input"][:2] == api.bodies[0]["input"][:2]
-    assert "New rule." in json.dumps(api.bodies[1]["input"][3:])
+    assert any(rule in text_of(item) for item in api.bodies[1]["input"][3:])
 
 
 BIG = {"input_tokens": 90_000, "output_tokens": 10}
@@ -930,12 +943,14 @@ def test_compaction_keeps_what_matters(root):
     agent.turn("first request: keep the API stable")
     pinned = next(e for e in agent.context.entries if "first request" in e.label)
     agent.session.pin(pinned.id, True)
-    (root / "PLAN.md").write_text("- [x] step")
+    plan = "- [x] step\n" * 600 + "Final milestone."
+    (root / "PLAN.md").write_text(plan)
     assert agent.turn("second request") == "done"
     ask, after = api.bodies[3], api.bodies[4]
     assert json.dumps(ask["input"]).startswith(json.dumps(api.bodies[2]["input"])[:-1])  # reuses the cache
     assert ask["tool_choice"] == "none" and ask["tools"] == after["tools"]
     text = json.dumps(after["input"])
+    assert plan in text_of(after["input"][1])
     for needed in ("You are xeode", "Use tabs.", "Z breaks the build", "- [x] step", "SUMMARY",
                    "first request: keep the API stable", "second request", "still in progress"):
         assert needed in text

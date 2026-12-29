@@ -302,7 +302,9 @@ Changing the rates revalues past estimates too.
 
 Adaptive effort can use low effort for follow-up after successful checks. To avoid generating repetitive patches, `+@copy src/a.py 40-95 | old => new` copies a range with a literal substitution. During long sessions Xeode estimates the cache rewrite cost of different batches of stale tool results, keeping decisions, patches and pinned entries intact. Archived results remain readable via `@out`.
 
-Standing instructions belong in `AGENTS.md`. Keep it short, because it is part of every request. Your own slash commands are Markdown files in `.xeode/commands/`.
+Standing instructions belong in `AGENTS.md`. New sessions load the root `AGENTS.md` and `PLAN.md` in full by default. Both count toward the model's context window on every request. To cap either file, set `agents_tokens` or `plan_tokens` to a positive number in `config.toml` (0 means unlimited).
+
+Your own slash commands are Markdown files in `.xeode/commands/`.
 
 ## Safety
 

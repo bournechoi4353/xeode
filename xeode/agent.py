@@ -69,6 +69,7 @@ class Agent:
         self.journal.turn = max(self.journal.turn, session.turn)
         self.tools = Toolbox(session, config, ui, self.journal, servers)
         self.watch = None
+        self.chat_tool = self.pending_command = None
         self.context = session.context
         self.spent = usage.total(usage.read(session=session.id))
         self._compact_after = config.compact_at
@@ -238,8 +239,15 @@ class Agent:
     def offered(self) -> list[dict]:
         """The tools, as this model gets them."""
         tools = SMALL_TOOLS if self.small else TOOLS
+        extra = []
+        if self.chat_tool and not self.watch:
+            extra.append(self.chat_tool)
         if hasattr(self.ui, "spawn_agents"):
-            return [dict(group, tools=[*group["tools"], prompts.SPAWN_AGENTS]) for group in tools]
+            extra.append(prompts.SPAWN_AGENTS)
+        if self.tools.long_work and not self.watch and not self.tools.planning:
+            extra.append(prompts.LONG_WORK)
+        if extra:
+            return [dict(group, tools=[*group["tools"], *extra]) for group in tools]
         return tools
 
     @property
@@ -414,6 +422,7 @@ class Agent:
         self.session.add(new, turn=self.journal.turn)
         question = text.rstrip().endswith("?")  # "I can't" may be the answer to it
         request = text
+        first_response = True
         attempted = external = recovered = reviewed = False
         review_at = -1
         fixes = steps = asked = idle = there = written = 0
@@ -446,6 +455,17 @@ class Agent:
             reply = self._request()
             written += reply.usage.output
             calls = [item for item in reply.items if item.get("type") in CALLS]
+            if self.chat_tool and any(c["name"].rsplit(".", 1)[-1] == "chat_command" for c in calls):
+                if not first_response or self.watch or len(calls) != 1 or calls[0]["type"] != "function_call":
+                    self.session.add([result(c, "Rejected: a chat command must be the only call in the first response.")
+                                      for c in calls])
+                    raise Stopped("Chat command rejected. Ask for it separately.")
+                # Switch sessions, undo or start another turn only after this journal is saved.
+                self.pending_command = calls[0]
+                self.session.add([result(calls[0], "Sent to the UI for validation. Do not assume it ran.")],
+                                 routed=True)
+                return ""
+            first_response = False
             attempted |= any(call.get("name") == "patch" for call in calls)
             external |= any(call.get("name") == "mcp" for call in calls)
             text = self._run_calls(calls) if calls else reply.text
@@ -651,6 +671,8 @@ class Agent:
                 self.watch.check()
             try:
                 output = self.tools.call(call)
+                # Close the opt-in window without changing the cached tool schema.
+                self.tools.first_chat_call = False
             except KeyboardInterrupt:
                 self.session.add([result(c, "stopped by the user") for c in calls[i:]])
                 raise

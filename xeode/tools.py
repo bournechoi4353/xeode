@@ -95,6 +95,8 @@ class Toolbox:
         self.session, self.config, self.ui, self.journal = session, config, ui, journal
         self.root = session.root
         self.deadline = None
+        self.long_work = None
+        self.first_chat_call = False
         self.workspace = getattr(ui, "workspace", contextlib.nullcontext())
         self.delegated_edits = False
         self.servers = servers or Servers(self.root, config.writable_paths)
@@ -179,6 +181,8 @@ class Toolbox:
             if plain and name == "patch":
                 return self._patch_and_check(item.get("input") or "")
             method = {"run": self.run} if plain else {"read": self.read, "search": self.search, "run": self.run, "note_failure": self.note_failure, "mcp": self.mcp}
+            if not plain and self.long_work and self.first_chat_call and not self.planning:
+                method["long_work"] = self.long_work
             if not plain and hasattr(self.ui, "spawn_agents"):
                 method["spawn_agents"] = self.ui.spawn_agents
             if not plain and hasattr(self.ui, "send_message"):

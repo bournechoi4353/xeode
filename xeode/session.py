@@ -122,6 +122,7 @@ class Session:
         self.settings: dict = {}
         self.last_reply = 0.0
         self.turn = 0
+        self.routed_turns = set()
         self.asked: list[tuple[int, list[Entry]]] = []  # each message from the user with what came with it, by turn
         self._load()
 
@@ -152,6 +153,8 @@ class Session:
             if turn:
                 self.turn = max(self.turn, turn)
                 self.asked.append((turn, added))
+            if event.get("routed"):
+                self.routed_turns.add(self.turn)
             if event.get("measured"):
                 context.measured(event["measured"])
                 self.last_reply = event["ts"]

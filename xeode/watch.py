@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -80,6 +80,40 @@ def keep_awake(warn):
             process.wait()
         if restore:
             restore()
+
+
+def chat_turn(agent, text):
+    """Let the first model response promote this turn without replaying it."""
+    # Explicit schedules already went through chat_hours. Don't let the model
+    # silently replace an invalid duration or clock time with a valid one.
+    explicit = SCHEDULE.match(text.strip())
+    if explicit and (explicit["hours"] or explicit["minute"] or explicit["period"]):
+        return agent.turn(text)
+    with ExitStack() as stack:
+        def start(request, schedule):
+            if not isinstance(request, str) or not request.strip() or request not in text:
+                raise ValueError("quote the current user's instruction exactly")
+            if not isinstance(schedule, str) or not SCHEDULE.fullmatch("work " + schedule):
+                raise ValueError("expected 'for N hours' or 'until HH:MM'")
+            hours = chat_hours("work " + schedule)
+            if not hours:
+                raise ValueError("invalid deadline or duration outside (0, 168] hours")
+            job = Watch(agent, hours, None, None)
+            stack.enter_context(keep_awake(agent.ui.warn))
+            agent.watch = job
+            agent.tools.deadline = job.deadline
+            job.report(f"Long work until {time.ctime(job.ends)} local time; normal chat budget and approvals apply")
+            return "Long work active. Continue the requested task and end with WATCH status."
+
+        agent.tools.long_work = start
+        agent.tools.first_chat_call = True
+        try:
+            reply = agent.turn(text)
+            if agent.watch:
+                agent.watch._run(text, reply)
+        finally:
+            agent.tools.first_chat_call = False
+            agent.tools.long_work = agent.watch = agent.tools.deadline = None
 
 
 class Watch:
@@ -157,7 +191,7 @@ class Watch:
         with keep_awake(self.agent.ui.warn):
             self._run(text)
 
-    def _run(self, text):
+    def _run(self, text, first_reply=None):
         agent = self.agent
         agent.watch = self
         agent.tools.deadline = self.deadline
@@ -166,11 +200,14 @@ class Watch:
             while True:
                 self.check()
                 before = self.stamp()
-                if self.limit is None:
+                if first_reply is not None:
+                    reply, first_reply = first_reply, None
+                elif self.limit is None:
                     self.report(f"Long work until {time.ctime(self.ends)} local time; normal chat budget and approvals apply")
+                    reply = agent.turn(text)
                 else:
                     self.report(f"Working; {self.limit - agent.spent.fresh:,} fresh tokens left in watch budget")
-                reply = agent.turn(text)
+                    reply = agent.turn(text)
                 line = reply.strip().split("\n")[-1].strip()
                 if line == "WATCH DONE":
                     self.report("Agent reported completion")

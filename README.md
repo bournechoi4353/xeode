@@ -173,6 +173,14 @@ When the whole design stands, xeode goes through it once more piece by piece, wi
 
 Update with `uv tool upgrade xeode`. Requests count toward your ChatGPT plan's limits.
 
+In interactive chat, ask for Xeode commands in any language the model understands.
+For example, “이번 세션 비용을 보여줘” opens `/cost`, and “Cambia el nombre de este
+chat a Migración” proposes `/rename Migración`. Ask for one action per message.
+The model can propose any built-in or installed custom command. Except for simple
+reports, Xeode asks you to confirm the exact command, even in Auto. The normal
+command checks still apply. Recognition uses a model request; direct slash commands
+still work without interpretation. Command names, options and UI text aren't translated.
+
 ### Auto without permission prompts
 
 Press **Shift-Tab once** from Ask first, type `/mode auto`, or launch `xeode --auto`. Auto can edit project files and run sandboxed commands, including downloads and other network requests, without pausing. Commands start offline unless the agent requests network access. Automatic checks stay offline.
@@ -189,8 +197,12 @@ While idle, press **Shift-Tab twice** from Ask first, or type `/mode full`. Conf
 
 ### Unattended work and benchmark monitoring
 
-In chat, start a message with **“Keep working until 2:00pm. Finish the migration and test it.”**
-or **“Work for 4 hours on the failing tests.”** Use the next occurrence of a local time
+In chat, ask naturally, in any language: **“I'll be gone until 2pm, keep making progress
+on the migration until then.”** The model can start long work from the first response
+without a command. Give a clear deadline or duration (“a few hours” means three).
+Recognition depends on the model; check for the displayed deadline. For deterministic
+activation, start with **“Work for 4 hours on the failing tests.”** or **“Keep working
+until 2:00pm.”** Xeode uses the next occurrence of a local time
 (`14:00` also works), or up to 168 hours. Xeode shows the deadline, continues across
 step limits, and requests idle-sleep prevention on macOS and Windows for the run.
 The display can still lock. Keep the terminal open, laptop plugged in and lid open.

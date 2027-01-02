@@ -24,12 +24,12 @@ from .agent import Agent, Stopped
 from .api import ApiError, Client
 from .auth import Auth, AuthError
 from .config import WINDOWS, Config, home, load_state, lock, log_error, save_state, write_atomic
-from .context import AUTO, message, text_of
+from .context import AUTO, arguments, message, text_of
 from .credentials import system_store
 from .journal import UndoConflict, git_root
 from .mcp import McpError, Refused
 from .output import clip_line, estimate
-from .prompts import TOOLS
+from .prompts import TOOLS, chat_command
 from .render import replay
 from .servers import ACTIONS, Server, Servers, typed
 from .session import DESIGN, Session, project_dir, saved_events, saved_totals
@@ -37,7 +37,7 @@ from .tools import MAX_OUTPUT, ToolError
 from .ui import Terminal, short
 from .usage import USAGE_URL
 from .viewer import designs
-from .watch import Watch, chat_hours
+from .watch import Watch, chat_hours, chat_turn
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive")
 FULL_MODE = ("Full access", "runs commands without a sandbox or approval, including network access")
@@ -820,12 +820,16 @@ class App:
             parts.pop(-2)  # the mode always stays
         return " " + " | ".join(parts)
 
-    def work(self, text: str, action=None, *, hours=None) -> bool:
+    def work(self, text: str, action=None, *, hours=None, chat=False) -> bool:
         """Run one turn, then say what it used. Returns whether it finished."""
         before, kept, began = self.agent.spent, insight.saved(self.agent), time.monotonic()
         self.ui.waiting_since = began
         self.in_turn = action is None
         try:
+            if hours and not self.agent.tools.planning:
+                action = Watch(self.agent, hours, None, None).run
+            elif chat and not self.agent.tools.planning:
+                action = lambda line: chat_turn(self.agent, line)
             done = self.ask(text, action)
         finally:
             self.in_turn = False
@@ -833,14 +837,31 @@ class App:
             self.ui.summary(f"{insight.receipt(self.agent, before, kept)}, {time.monotonic() - began:.0f}s")
         if done and not action and self.agent.tools.planning:
             self.ui.summary("Plan mode: /go carries this out, or reply to change it.")
-            if hours and not self.agent.tools.planning:
-                action = Watch(self.agent, hours, None, None).run
         self.ui.alert("Finished" if done else "Stopped")
         return done
 
     def names(self) -> dict[str, str]:
         """Every slash command and what it does."""
         return {n: c.about for n, c in self.custom.items()} | {n: about for n, (_, about) in COMMANDS.items()}
+
+    def _chat_command(self, text, call) -> bool:
+        try:
+            args = arguments(call)
+        except (TypeError, ValueError):
+            args = None
+        quote = args.get("request") if isinstance(args, dict) else None
+        line = args.get("line") if isinstance(args, dict) else None
+        if (not isinstance(quote, str) or not quote.strip() or quote not in text
+                or not isinstance(line, str) or not line.isprintable() or not line.startswith("/")
+                or line[1:].partition(" ")[0] not in self.names()):
+            self.ui.warn("Rejected an invalid chat command. Ask again or use /help.")
+            return True
+        # Never let a model-generated command inherit Auto approval, even in full access.
+        if line not in ("/cost", "/why", "/context", "/help", "/budget", "/agents"):
+            if not self.ui.confirm(f"Apply this Xeode command?\n{line}", key=None, auto=False)[0]:
+                self.ui.warn("Chat command cancelled.")
+                return True
+        return self.command(line)
 
     def handle(self, line: str) -> bool:
         """Do what one line of input asks. Returns False to quit."""
@@ -850,7 +871,19 @@ class App:
         if line.startswith("!"):
             self.shell(line)
         elif line:
-            self.work(line, hours=chat_hours(line))
+            agent = self.agent
+            hours = chat_hours(line)
+            if not hours:
+                catalog = "\n".join(f"/{name} {args} — {about}" for name, (args, about) in COMMANDS.items())
+                custom = "".join(f"\n/{name}" for name in sorted(self.custom) if name not in COMMANDS)
+                agent.chat_tool = chat_command(catalog + custom)
+            try:
+                done = self.work(line, hours=hours, chat=True)
+            finally:
+                call = agent.pending_command
+                agent.chat_tool = agent.pending_command = None
+            if done and call:
+                return self._chat_command(line, call)
         return True
 
     def loop(self) -> None:

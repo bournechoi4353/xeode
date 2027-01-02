@@ -49,6 +49,9 @@ def receipt(agent: Agent, before: usage.Usage, kept: int) -> str:
 def why(agent: Agent) -> str:
     """What the last turn used, what added the most, and what would cut it."""
     turn = agent.session.turn
+    # A natural-language command costs tokens but isn't the work /why refers to.
+    if turn in agent.session.routed_turns:
+        turn = next((n for n, _ in reversed(agent.session.asked) if n not in agent.session.routed_turns), 0)
     rows = usage.read(session=agent.session.id, turn=turn) if turn else []
     if not rows:
         return "Nothing to explain yet."
@@ -61,7 +64,8 @@ def why(agent: Agent) -> str:
 
     entries = agent.context.entries
     start = next((i for i, e in enumerate(entries) if e.turn == turn), 0)
-    added = sorted((e for e in entries[start:] if e.item.get("type") != "reasoning" and e.tokens > 200),
+    end = next((i for i in range(start, len(entries)) if entries[i].turn > turn), len(entries))
+    added = sorted((e for e in entries[start:end] if e.item.get("type") != "reasoning" and e.tokens > 200),
                    key=lambda e: -e.tokens)[:4]
     if added:
         lines += ["Largest additions still in context (estimates):",

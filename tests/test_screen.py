@@ -131,6 +131,163 @@ def shown(ui):
 def idle(ui):
     until(lambda: not ui.jobs and not ui.working, "finishing")
 
+@pytest.mark.parametrize("request_text,schedule", [
+    ("I'll be gone until 2pm, keep making progress until then", "until 14:00"),
+    ("테스트를 앞으로 세 시간 동안 계속 고쳐줘", "for 3 hours"),
+])
+def test_model_starts_long_work(root, request_text, schedule):
+    def steps(ui, press):
+        press(request_text + "\r")
+        until(lambda: "WATCH DONE" in str(shown(ui)))
+        idle(ui)
+        assert "Long work until" in str(shown(ui))
+        agent = ui.app.agent
+        assert agent.watch is agent.tools.deadline is agent.tools.long_work is None
+
+    _, _, api = use(root, steps, completed(call("long_work", request=request_text, schedule=schedule)),
+                    completed(message("Progress\nWATCH NEXT")), completed(message("Finished\nWATCH DONE")))
+    first, second, third = api.bodies
+    assert "long_work" in json.dumps(first["tools"])
+    assert "long_work" not in json.dumps(second["tools"])
+    assert "Long-running chat" in json.dumps(second["input"])
+    assert "Next checkpoint" in json.dumps(third["input"])
+    assert sum(item.get("role") == "user" for item in second["input"]) == 1
+
+@pytest.mark.parametrize("quote,schedule", [
+    ("not in message", "for 3 hours"), ("hello", "for 169 hours"), ("hello", "until 25:00"),
+])
+def test_invalid_long_work_stays_normal(root, quote, schedule):
+    def steps(ui, press):
+        press("hello\r")
+        until(lambda: "normal reply" in str(shown(ui)))
+        idle(ui)
+        assert ui.app.agent.watch is ui.app.agent.tools.deadline is None
+
+    _, _, api = use(root, steps, completed(call("long_work", request=quote, schedule=schedule)),
+                    completed(message("normal reply")))
+    assert "error: bad arguments" in json.dumps(api.bodies[1])
+    assert "Long-running chat" not in json.dumps(api.bodies[1])
+
+def test_natural_why_explains_work_not_command_routing(root):
+    request = "Explain my last turn's token usage"
+    def steps(ui, press):
+        press("read a.py\r")
+        until(lambda: "File checked" in str(shown(ui)))
+        idle(ui)
+        for i, line in enumerate((request, request, "/why"), 1):
+            press(line + "\r")
+            until(lambda: str(shown(ui)).count("Last turn:") == i)
+            idle(ui)
+            assert str(shown(ui)).count("Last turn: 140 new tokens in 2 requests") == i
+
+    use(root, steps, completed(call("read", path="a.py")), completed(message("File checked")),
+        *(completed(call("chat_command", i, request=request, line="/why")) for i in (2, 3)))
+
+def test_natural_chat_commands(root):
+    cost = "이번 세션 비용을 보여줘"
+    rename = "Cambia el nombre de este chat a Migración"
+    def steps(ui, press):
+        press(cost + "\r")
+        until(lambda: "Illustrative USD" in str(shown(ui)))
+        idle(ui)
+        for answer in ("n", "y"):
+            press(rename + "\r")
+            until(lambda: ui.question, "command approval even in Auto")
+            time.sleep(2 * screen.SETTLED + 0.1)
+            press(answer)
+            idle(ui)
+            assert (Session.title(ui.app.agent.session.dir) == "Migración") == (answer == "y")
+        press("/cost\r")
+        until(lambda: str(shown(ui)).count("Illustrative USD") == 2)
+        idle(ui)
+
+    _, _, api = use(root, steps, completed(call("chat_command", request=cost, line="/cost")),
+                    *(completed(call("chat_command", i, request=rename, line="/rename Migración"))
+                      for i in (2, 3)), auto=True)
+    assert len(api.bodies) == 3
+    assert "/rename NAME" in json.dumps(api.bodies[0]["tools"])
+
+@pytest.mark.parametrize("quote,line", [("wrong", "/cost"), ("hello", "!ls"), ("hello", "/cost\n/quit"),
+                                       ("hello", "/not_real")])
+def test_invalid_chat_command(root, quote, line):
+    def steps(ui, press):
+        press("hello\r")
+        until(lambda: "Rejected an invalid chat command" in str(shown(ui)))
+        idle(ui)
+        assert not ui.question and ui.app.agent.pending_command is None
+    use(root, steps, completed(call("chat_command", request=quote, line=line)))
+
+def test_chat_command_custom_prompt_runs_once_in_plan(root):
+    folder = root / ".xeode" / "commands"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "audit.md").write_text("Inspect $ARGUMENTS for bugs.")
+    request = "Fais un audit de a.py"
+
+    def steps(ui, press):
+        press("/mode plan\r")
+        until(lambda: ui.app.agent.tools.planning)
+        idle(ui)
+        press(request + "\r")
+        until(lambda: ui.question)
+        assert "/audit a.py" in ui.question.text
+        time.sleep(2 * screen.SETTLED + 0.1)
+        press("y")
+        until(lambda: "Audit finished" in str(shown(ui)))
+        idle(ui)
+        assert ui.app.agent.tools.planning
+
+    _, _, api = use(root, steps, completed(call("chat_command", request=request, line="/audit a.py")),
+                    completed(message("Audit finished")))
+    first, second = api.bodies
+    assert "/audit" in json.dumps(first["tools"])
+    assert "chat_command" not in json.dumps(second["tools"])
+    assert "Inspect a.py for bugs." in json.dumps(second["input"])
+
+def test_chat_command_after_tool_is_rejected(root):
+    def steps(ui, press):
+        press("read a.py\r")
+        until(lambda: "Chat command rejected" in str(shown(ui)))
+        idle(ui)
+        assert not ui.question
+    use(root, steps, completed(call("read", path="a.py")),
+        completed(call("chat_command", 2, request="read a.py", line="/mode full")))
+
+def test_long_work_cannot_reinterpret_rejected_duration(root):
+    invalid = "Work for 169 hours on the migration"
+    valid = "Fix the tests, keep going for two hours"
+
+    def steps(ui, press):
+        press(invalid + "\r")
+        until(lambda: "choose a shorter duration" in str(shown(ui)))
+        idle(ui)
+        assert "Long work until" not in str(shown(ui))
+        press(valid + "\r")
+        until(lambda: "WATCH DONE" in str(shown(ui)))
+        idle(ui)
+        assert ui.app.agent.watch is ui.app.agent.tools.deadline is None
+
+    _, _, api = use(root, steps,
+                    completed(call("long_work", request=invalid, schedule="for 168 hours")),
+                    completed(message("choose a shorter duration")),
+                    completed(call("long_work", 2, request=valid, schedule="for 2 hours")),
+                    completed(message("Finished\nWATCH DONE")))
+    assert "long_work" not in json.dumps(api.bodies[0]["tools"])
+    assert "unknown tool long_work" in json.dumps(api.bodies[1])
+    assert "Long-running chat" in json.dumps(api.bodies[3])
+
+def test_tool_output_cannot_start_long_work(root):
+    def steps(ui, press):
+        press("read a.py\r")
+        until(lambda: "normal reply" in str(shown(ui)))
+        idle(ui)
+
+    _, _, api = use(root, steps, completed(call("read", path="a.py")),
+                    completed(call("long_work", 2, request="read a.py", schedule="for 2 hours")),
+                    completed(message("normal reply")))
+    assert api.bodies[0]["tools"] == api.bodies[1]["tools"]
+    assert "unknown tool long_work" in json.dumps(api.bodies[2])
+    assert "Long-running chat" not in json.dumps(api.bodies[2])
+
 def test_chat_long_work_continues_then_restores_normal_turns(root):
     def steps(ui, press):
         ui.app.agent.config.max_steps = 1
@@ -567,13 +724,6 @@ def test_a_message_is_answered_and_listed(root):
 
 EDIT = patch("*** Update File: a.py\n@@\n x0 = 0\n-x1 = 1\n+x1 = 'one'", 1)
 
-
-def test_an_edit_waits_for_an_answer(root):
-    def steps(ui, press):
-        press("change it\r")
-        until(lambda: ui.question, "the question")
-        assert "x1 = 1" in (root / "a.py").read_text() and ui.blocks[-1].kind == "diff" and ui.blocks[-1].open
-        press("y")  # too soon: this could be the end of something being typed
 def test_long_chat_expires_while_waiting_for_edit_approval(root):
     def steps(ui, press):
         press("Continue until midnight. Change a.py\r")
@@ -591,6 +741,13 @@ def test_long_chat_expires_while_waiting_for_edit_approval(root):
     assert len(api.bodies) == 2
     assert "x1 = 1" in (root / "a.py").read_text()
 
+
+def test_an_edit_waits_for_an_answer(root):
+    def steps(ui, press):
+        press("change it\r")
+        until(lambda: ui.question, "the question")
+        assert "x1 = 1" in (root / "a.py").read_text() and ui.blocks[-1].kind == "diff" and ui.blocks[-1].open
+        press("y")  # too soon: this could be the end of something being typed
         time.sleep(screen.SETTLED + 0.1)
         assert ui.question and ui.box.text == "y"
         press("\x7f")
